@@ -160,3 +160,89 @@ test("triageQueue keeps merged, unaddressed MUST FIX findings only", async () =>
   assert.equal(triageQueue([{ ...base, severity: "SHOULD FIX" }]).length, 0);
   assert.equal(triageQueue([{ ...base, source: "local" }]).length, 0);
 });
+
+test("decode unescapes entities once, never twice", async () => {
+  const { decode } = await import("./ledger-github.mjs");
+  assert.equal(decode("a&#46;js &#91;PASS&#93; &lt;b&gt; &quot;q&quot; &amp;"), 'a.js [PASS] <b> "q" &');
+  assert.equal(decode("&#38;lt;"), "&lt;");
+  assert.equal(decode("&amp;lt;"), "&lt;");
+  assert.equal(decode("&#x3c;"), "<");
+  assert.equal(decode("&#99999999;"), "&#99999999;");
+  assert.equal(decode(null), "");
+});
+
+test("roundVerdicts folds aliases from structured verdicts and summary tables", async () => {
+  const { roundVerdicts } = await import("./ledger-github.mjs");
+  const round = { outputs: [
+    { kind: "review", lens: "Blind Hunter", verdict: "BLOCK" },
+    { kind: "inline", lens: "Viper", verdict: "BLOCK" },
+    { kind: "comment", lens: null, verdict: "PASS", lensVerdicts: [{ lens: "Edge Cases", verdict: "PASS" }, { lens: "Cold Read", verdict: "PASS" }] },
+  ] };
+  assert.deepEqual(roundVerdicts(round), { cold_read: "BLOCK", edge_case: "PASS" });
+});
+
+test("blocked matches whole verdicts only", async () => {
+  const { blocked } = await import("./analyze.mjs");
+  assert.equal(blocked("BLOCK"), true);
+  assert.equal(blocked(" block "), true);
+  assert.equal(blocked("CHANGES_REQUESTED"), true);
+  assert.equal(blocked("NON-BLOCKING"), false);
+  assert.equal(blocked("UNBLOCKED"), false);
+  assert.equal(blocked("PASS"), false);
+  assert.equal(blocked(null), false);
+});
+
+test("report renders totals, per-lens rows and the triage count", async () => {
+  const { metrics, report } = await import("./analyze.mjs");
+  const rows = [{ id: "1", source: "github", lens: "edge_case", severity: "MUST FIX", outcome: "changed", project: "p", acPass: false, detail: "d", at: "2026-01-02" }];
+  const m = metrics({ rows, labels: [], localRuns: [], githubRuns: [], prs: [] });
+  const md = report(m);
+  assert.match(md, /\*\*1\*\* findings/);
+  assert.match(md, /\| edge_case \| 1 \| 1\/0\/0 \|/);
+  assert.match(md, /Triage queue .*: 0 findings/);
+});
+
+test("mergeArchive creates the archive on a first empty run, dedupes, and replaces runs that finished later", async () => {
+  const { mergeArchive } = await import("./run.mjs");
+  const { readJsonl } = await import("./lib/ledger.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "archive-"));
+  const archive = join(dir, "local-runs.jsonl"), fresh = join(dir, "fresh.jsonl");
+  writeFileSync(fresh, "\n");
+  assert.equal(mergeArchive(archive, fresh), 0);
+  assert.deepEqual(readJsonl(archive), []);
+  writeFileSync(fresh, JSON.stringify({ runId: "a", finishedAt: "1" }) + "\n");
+  assert.equal(mergeArchive(archive, fresh), 1);
+  assert.equal(mergeArchive(archive, fresh), 0);
+  writeFileSync(fresh, JSON.stringify({ runId: "a", finishedAt: "2", findings: [1] }) + "\n");
+  assert.equal(mergeArchive(archive, fresh), 1);
+  assert.deepEqual(readJsonl(archive), [{ runId: "a", finishedAt: "2", findings: [1] }]);
+});
+
+test("readJsonl skips a torn line instead of throwing", async () => {
+  const { readJsonl } = await import("./lib/ledger.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "jsonl-"));
+  writeFileSync(join(dir, "x.jsonl"), '{"a":1}\n{"b":\n{"c":3}\n');
+  assert.deepEqual(readJsonl(join(dir, "x.jsonl")), [{ a: 1 }, { c: 3 }]);
+});
+
+test("validLabels drops foreign ids, duplicates, out-of-enum values and extra fields", async () => {
+  const { validLabels } = await import("./classify.mjs");
+  const ok = { id: "a", category: "logic", quality: "actionable", severity_fit: "right" };
+  assert.deepEqual(validLabels([ok, { ...ok }, { ...ok, id: "zz" }, { ...ok, id: "b", quality: "great" }, { id: "c", category: "logic", quality: "vague", severity_fit: "right", extra: "<script>" }], ["a", "b", "c"]),
+    [ok, { id: "c", category: "logic", quality: "vague", severity_fit: "right" }]);
+  assert.deepEqual(validLabels(null, ["a"]), []);
+});
+
+test("outcome edge cases: range locations, rounds without a SHA, basename-only edits", async () => {
+  const { outcomeFor, snapshotRows } = await import("./ledger-github.mjs");
+  assert.equal(outcomeFor({ location: "src/a.js:12-15" }, [{ filename: "src/a.js", patch: "@@ -10,3 +10,4 @@" }]), "changed");
+  const snapshot = { number: 1, state: "MERGED", mergedAt: "x", commits: [], rounds: [{ headSha: null, reviewedAt: "1", outputs: [{ kind: "inline", lens: "Cold Read", path: "a.js", line: 1, body: "[MUST FIX] bad" }] }] };
+  assert.equal(snapshotRows(snapshot, { repo: "o/r" }).rows[0].outcome, "unknown");
+  assert.equal(actedOn({ location: "src/a/index.ts:1" }, [{ path: "/r/other/index.ts", at: "2" }], "1"), false);
+  assert.equal(actedOn({ location: "src/a/index.ts:1" }, [{ path: "/r/src/a/index.ts", at: "2" }], "1"), true);
+  assert.equal(actedOn({ location: "a.ts:1" }, [{ path: "/r/a.ts", at: "2" }], null), null);
+});
+
+test("lensRuns yields nothing when the projects directory does not exist", () => {
+  assert.deepEqual([...lensRuns(join(tmpdir(), "no-such-projects-dir-" + Date.now()))], []);
+});

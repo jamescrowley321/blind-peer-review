@@ -3,7 +3,7 @@
 // runs on a Claude subscription rather than per-token provider credits.
 //
 //   node evals/insights/classify.mjs --local <dir> --github <dir> --out <labels.jsonl> \
-//        [--sample N] [--seed S] [--batch 40] [--model sonnet] [--dry-run]
+//        [--sample N] [--seed S] [--batch 40] [--model claude-sonnet-5-5] [--dry-run]
 //
 // Resumable: ids already in --out are skipped, so an interrupted run continues.
 // Each call runs with no tools, no MCP, no settings and no session persistence:
@@ -30,6 +30,7 @@ export const QUALITY = [
   "vague",             // no concrete failure scenario or location
 ];
 
+const FITS_ENUM = ["right", "too_high", "too_low"];
 export const SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -45,7 +46,7 @@ export const SCHEMA = {
           id: { type: "string" },
           category: { enum: CATEGORIES },
           quality: { enum: QUALITY },
-          severity_fit: { enum: ["right", "too_high", "too_low"] },
+          severity_fit: { enum: FITS_ENUM },
         },
       },
     },
@@ -78,16 +79,31 @@ function sample(rows, n, seed) {
 
 function callClaude(batch, model) {
   const payload = batch.map((f) => ({ id: f.id, lens: f.lens, severity: f.severity, location: f.location, detail: f.detail.slice(0, 1200), recommendation: (f.recommendation ?? "").slice(0, 400) }));
+  // The prompt goes on stdin, not argv: finding text can be private, and argv is
+  // visible to every local user through the process table.
   const raw = execFileSync("claude", [
-    "-p", `${PROMPT}\n\nFindings:\n${JSON.stringify(payload, null, 1)}`,
+    "-p",
     "--model", model, "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA),
     "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-  ], { encoding: "utf8", maxBuffer: 32 << 20, stdio: ["ignore", "pipe", "pipe"], timeout: 600_000 });
+  ], { input: `${PROMPT}\n\nFindings:\n${JSON.stringify(payload, null, 1)}`, encoding: "utf8", maxBuffer: 32 << 20, stdio: ["pipe", "pipe", "pipe"], timeout: 600_000 });
   const res = JSON.parse(raw);
   const out = res.structured_output ?? (typeof res.result === "string" ? JSON.parse(res.result) : res.result);
-  const want = new Set(batch.map((f) => f.id));
-  const labels = (out?.labels ?? []).filter((l) => want.has(l.id));
-  return { labels, costUsd: res.total_cost_usd ?? null };
+  return { labels: validLabels(out?.labels, batch.map((f) => f.id)), costUsd: res.total_cost_usd ?? null };
+}
+
+/**
+ * Keep only labels for ids in this batch, each id once, with every field in its
+ * enum. --json-schema constrains the model, but nothing downstream should rely on that.
+ */
+export function validLabels(labels, ids) {
+  const want = new Set(ids);
+  const seen = new Set();
+  return (Array.isArray(labels) ? labels : []).filter((l) => {
+    if (!l || !want.has(l.id) || seen.has(l.id)) return false;
+    if (!CATEGORIES.includes(l.category) || !QUALITY.includes(l.quality) || !FITS_ENUM.includes(l.severity_fit)) return false;
+    seen.add(l.id);
+    return true;
+  }).map(({ id, category, quality, severity_fit }) => ({ id, category, quality, severity_fit }));
 }
 
 function main(argv) {
@@ -100,7 +116,9 @@ function main(argv) {
   const done = new Set(readJsonl(out).map((l) => l.id));
   const todo = rows.filter((r) => !done.has(r.id));
   const size = Number(arg("--batch", "40"));
-  const model = arg("--model", "sonnet");
+  // A full model id, not an alias: an alias silently moves to a new model and
+  // breaks comparability between cycles. Recorded on every label.
+  const model = arg("--model", "claude-sonnet-5-5");
   console.error(`${rows.length} selected, ${done.size} already labelled, ${todo.length} to go, ${Math.ceil(todo.length / size)} calls (prompt ${promptSha256().slice(0, 12)})`);
   if (argv.includes("--dry-run")) return;
   for (let i = 0; i < todo.length; i += size) {

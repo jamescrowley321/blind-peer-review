@@ -2,7 +2,7 @@
 // Normalize review-corpus harvest snapshots (evals/corpus/harvest.mjs output)
 // into the findings ledger, and link each finding to a git outcome.
 //
-//   node evals/insights/ledger-github.mjs --harvest <dir> --out <new-dir> [--repo-owner <owner>] [--cache <dir>] [--no-git]
+//   node evals/insights/ledger-github.mjs --harvest <dir> --out <new-dir> --repo-owner <owner> [--cache <dir>] [--no-git]
 //
 // Outcome per finding (evidence, not ground truth):
 //   changed    the flagged lines (±WINDOW) changed between the reviewed head and
@@ -37,9 +37,17 @@ export const canonicalLens = (name) => {
   return "other";
 };
 
-const decode = (s) => String(s ?? "")
-  .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-  .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"');
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+/**
+ * Decode HTML entities in ONE pass. Chained replaces double-unescape: `&#38;lt;`
+ * would become `&lt;` and then `<`, so text would not round-trip.
+ */
+export const decode = (s) => String(s ?? "").replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m, dec, hex, name) => {
+  if (name) return ENTITIES[name.toLowerCase()];
+  const code = dec ? Number(dec) : parseInt(hex, 16);
+  return code <= 0x10ffff ? String.fromCodePoint(code) : m;
+});
 
 const SEV = /\[(MUST FIX|SHOULD FIX|NITPICK)\]/;
 
@@ -192,7 +200,7 @@ export function outcomeFor(finding, compare) {
   if (!file) return "unknown";
   const hit = compare.find((c) => c.filename === file || c.filename.endsWith("/" + file) || c.previous_filename === file);
   if (!hit) return "untouched";
-  const line = Number(lineStr);
+  const line = Number.parseInt(lineStr, 10); // "12-15" → 12, not NaN
   if (!line || !hit.patch) return "file_only";
   return oldRanges(hit.patch).some(([a, b]) => line >= a - WINDOW && line <= b + WINDOW) ? "changed" : "file_only";
 }
@@ -221,7 +229,8 @@ export function snapshotRows(snapshot, { repo, compare = () => null }) {
   const rounds = [...snapshot.rounds].sort((a, b) => String(a.reviewedAt).localeCompare(String(b.reviewedAt)));
   const later = rounds.map((_, i) => new Set(rounds.slice(i + 1).flatMap((r) => roundFindings(r).map((f) => topicKey(f.lens, f)))));
   rounds.forEach((round, i) => {
-    const files = round.headSha && finalHead && round.headSha !== finalHead ? compare(repo, round.headSha, finalHead) : (round.headSha === finalHead ? [] : null);
+    // [] = reviewed the final head (nothing followed); null = can't tell (no SHA).
+    const files = !round.headSha || !finalHead ? null : round.headSha === finalHead ? [] : compare(repo, round.headSha, finalHead);
     for (const o of round.outputs) {
       const footer = o.kind !== "inline" ? parseFooter(o.body) : null;
       if (footer) runs.push({ source: "github", repo, pr: snapshot.number, round: i, lens: canonicalLens(o.lens), ...footer, at: o.createdAt });
@@ -253,8 +262,8 @@ export function snapshotRows(snapshot, { repo, compare = () => null }) {
 function main(argv) {
   const arg = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : null; };
   const harvest = arg("--harvest"), out = arg("--out");
-  const owner = arg("--repo-owner") ?? "jamescrowley321";
-  if (!harvest || !out) throw new Error("Use --harvest <dir> --out <new-dir>");
+  const owner = arg("--repo-owner");
+  if (!harvest || !out || !owner) throw new Error("Use --harvest <dir> --out <new-dir> --repo-owner <owner>");
   if (existsSync(out)) throw new Error(`Refusing to overwrite ${out}; use a new directory`);
   // Compares are immutable (SHA to SHA), so a shared cache makes reruns free.
   const cache = arg("--cache") ?? join(out, "compare-cache");

@@ -57,8 +57,10 @@ export function parseLocation(location) {
 /** Did a later edit in the parent session touch this finding's file? */
 export function actedOn(finding, edits, after) {
   const { file } = parseLocation(finding.location);
-  if (!file) return null;
-  return edits.some((e) => e.at > after && (e.path.endsWith("/" + file) || e.path === file || basename(e.path) === basename(file) && file.includes(basename(e.path))));
+  if (!file || !after) return null;
+  // Path-suffix match only: a bare basename match would credit an edit to
+  // other/index.ts against a finding in src/a/index.ts.
+  return edits.some((e) => e.at > after && (e.path === file || e.path.endsWith("/" + file)));
 }
 
 /**
@@ -129,6 +131,7 @@ export function harvestRun(agentFile, meta, parent) {
 }
 
 export function* lensRuns(projectsDir) {
+  if (!existsSync(projectsDir)) return; // fresh machine: no transcripts yet
   for (const project of readdirSync(projectsDir)) {
     const pdir = join(projectsDir, project);
     if (!statSync(pdir).isDirectory()) continue;

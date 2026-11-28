@@ -3,9 +3,16 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export const readJsonl = (path) => existsSync(path)
-  ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
-  : [];
+/** Malformed lines (a torn append after an interrupted run) are skipped with a warning, not fatal. */
+export function readJsonl(path) {
+  if (!existsSync(path)) return [];
+  const out = [];
+  readFileSync(path, "utf8").split("\n").forEach((l, i) => {
+    if (!l.trim()) return;
+    try { out.push(JSON.parse(l)); } catch { console.error(`${path}:${i + 1}: skipping malformed line`); }
+  });
+  return out;
+}
 
 const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 

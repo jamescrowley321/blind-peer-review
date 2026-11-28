@@ -6,7 +6,7 @@
 // --config is the review-corpus config (evals/corpus/harvest.mjs), kept outside
 // the repo. --home (default ~/.local/share/review-insights) holds everything:
 //
-//   <home>/archive/local-runs.jsonl   cumulative local lens runs, deduped by runId.
+//   <home>/archive/local-runs.jsonl   cumulative local lens runs, keyed by runId.
 //                                     Claude Code deletes transcripts after
 //                                     cleanupPeriodDays (30 by default), so this
 //                                     archive is the only durable copy.
@@ -15,7 +15,7 @@
 //
 // Nothing here writes to the repository; outputs include private sources.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
@@ -25,12 +25,25 @@ import { readJsonl } from "./lib/ledger.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const node = (script, args) => execFileSync(process.execPath, [join(HERE, script), ...args], { stdio: ["ignore", "inherit", "inherit"] });
 
-/** Fold a fresh local harvest into the archive; returns how many runs were new. */
+/**
+ * Fold a fresh local harvest into the archive, keyed by runId. A run harvested
+ * while it was still in progress is replaced when a later harvest sees it finish
+ * later; otherwise the archived copy wins (its transcript may since be deleted).
+ * Returns how many runs were added or updated. Always leaves the archive file in place.
+ */
 export function mergeArchive(archiveFile, freshFile) {
-  const known = new Set(readJsonl(archiveFile).map((r) => r.runId));
-  const fresh = readJsonl(freshFile).filter((r) => !known.has(r.runId));
-  if (fresh.length) appendFileSync(archiveFile, fresh.map((r) => JSON.stringify(r)).join("\n") + "\n");
-  return fresh.length;
+  const rows = new Map(readJsonl(archiveFile).map((r) => [r.runId, r]));
+  let changed = 0;
+  for (const r of readJsonl(freshFile)) {
+    const old = rows.get(r.runId);
+    if (!old || String(r.finishedAt ?? "") > String(old.finishedAt ?? "")) { rows.set(r.runId, r); changed++; }
+  }
+  if (changed || !existsSync(archiveFile)) {
+    const tmp = `${archiveFile}.tmp`;
+    writeFileSync(tmp, [...rows.values()].map((r) => JSON.stringify(r)).join("\n") + (rows.size ? "\n" : ""));
+    renameSync(tmp, archiveFile);
+  }
+  return changed;
 }
 
 function main(argv) {
@@ -47,7 +60,7 @@ function main(argv) {
   const added = mergeArchive(join(archive, "local-runs.jsonl"), join(run, "local-fresh", "local-runs.jsonl"));
   mkdirSync(join(run, "local"), { recursive: true });
   writeFileSync(join(run, "local", "local-runs.jsonl"), readFileSync(join(archive, "local-runs.jsonl")));
-  console.error(`   ${added} new local runs archived`);
+  console.error(`   ${added} local runs added or updated in the archive`);
 
   let github = null;
   if (!argv.includes("--skip-github")) {

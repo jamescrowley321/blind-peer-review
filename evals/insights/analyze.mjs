@@ -20,7 +20,8 @@ const group = (xs, key) => xs.reduce((m, x) => { (m[x[key]] ??= []).push(x); ret
 const ADDRESSED = new Set(["changed"]);
 const IGNORED = new Set(["untouched", "final_unaddressed", "reraised"]);
 const FOLLOWED = new Set(["changed", "file_only", "untouched", "reraised"]);
-const blocked = (v) => /BLOCK|REQUEST|FAIL/i.test(String(v ?? ""));
+// Exact match: a substring test would also hit "NON-BLOCKING" or "UNBLOCKED".
+export const blocked = (v) => /^(BLOCK|FAILED|FAIL|REQUEST_CHANGES|CHANGES_REQUESTED)$/i.test(String(v ?? "").trim());
 
 /**
  * MUST FIX findings on merged PRs that nothing addressed. Each one is either a

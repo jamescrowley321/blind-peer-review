@@ -284,6 +284,11 @@ jobs:
       - name: Unit-test the review corpus harvester, filters, screening and lens gate
         run: node --test evals/corpus/harvest.test.mjs evals/corpus/lib/pseudonymize.test.mjs evals/corpus/lib/review-formats.test.mjs evals/corpus/lib/snapshot.test.mjs evals/corpus/lib/filters.test.mjs evals/corpus/lib/github.test.mjs evals/corpus/lib/screening.test.mjs evals/corpus/lib/gate.test.mjs
 
+      # Review-insights pipeline: local + GitHub findings ledger, outcome linking,
+      # metrics. Pure functions and fixture transcripts only; no network, no model.
+      - name: Unit-test the review insights pipeline
+        run: node --test evals/insights/insights.test.mjs
+
       - name: Syntax-check the lens dispatcher
         run: node --check scripts/dispatch.mjs
 

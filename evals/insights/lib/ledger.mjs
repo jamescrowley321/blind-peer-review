@@ -1,0 +1,61 @@
+// One findings ledger over both sources, so every later stage reads one shape.
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+export const readJsonl = (path) => existsSync(path)
+  ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
+  : [];
+
+const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+/** Stable id: same finding, same id, across reruns of the harvest. */
+export const findingId = (f) => hash([f.source, f.scope, f.round ?? "", f.lens, f.severity, f.location ?? "", f.detail.slice(0, 200)].join("|"));
+
+/** AC passes rendered as findings ("AC-2 [PASS]: …") are reports, not defects. */
+export const isAcPass = (f) => f.lens === "acceptance" && /^\W*AC[-\s]?\d+[a-z]?\s*\[?\s*PASS\b/i.test(f.detail);
+
+export function loadLedger({ local, github }) {
+  const rows = [];
+  for (const run of local ? readJsonl(join(local, "local-runs.jsonl")) : []) {
+    for (const f of run.findings) {
+      rows.push({
+        source: "local",
+        scope: `${run.project}/${run.session}/${run.runId}`,
+        project: run.project,
+        lens: run.lens,
+        model: run.model,
+        at: run.finishedAt,
+        severity: f.severity,
+        location: f.location,
+        detail: f.detail,
+        recommendation: f.recommendation,
+        // Transcript edit matching over- and under-counts (Bash edits, delegated
+        // fixes); kept as a weak signal only. GitHub's git outcome is the strong one.
+        outcome: f.acted === true ? "touched_weak" : f.acted === false ? "untouched_weak" : "unknown",
+      });
+    }
+  }
+  for (const f of github ? readJsonl(join(github, "github-findings.jsonl")) : []) {
+    rows.push({
+      source: "github",
+      scope: `${f.repo}#${f.pr}`,
+      project: f.repo,
+      round: f.round,
+      rounds: f.rounds,
+      prState: f.prState,
+      lens: f.lens ?? "unknown",
+      at: f.reviewedAt,
+      severity: f.severity,
+      location: f.location,
+      detail: f.detail,
+      recommendation: f.recommendation,
+      outcome: f.outcome,
+    });
+  }
+  for (const r of rows) {
+    r.id = findingId(r);
+    r.acPass = isAcPass(r);
+  }
+  return rows;
+}

@@ -40,7 +40,7 @@
 // is the same escape hatch as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -61,7 +61,7 @@ import { isFatalChainError, LensChainError, resolveMaxAttempts, runLensChain } f
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession } = ledgerTools;
+const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -193,13 +193,23 @@ console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 // removed) first: the sandbox's handler re-raises the signal, and a listener
 // still attached at that moment would swallow it.
 const live = new Set();
+// The private pi session dirs of the attempts in flight (#213). Each is removed
+// in its attempt's finally; these handlers cover the ways out that never reach
+// it (a signal, an uncaught error, process.exit), so no transcript is left in
+// the temp dir.
+const liveSessions = new Set();
+const dropSessions = () => {
+  for (const dir of liveSessions) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+  liveSessions.clear();
+};
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
-const forward = (sig) => { for (const child of live) child.kill(sig); };
+const forward = (sig) => { for (const child of live) child.kill(sig); dropSessions(); };
 for (const sig of SIGNALS) process.once(sig, forward);
 // And on a way out with no signal (an uncaught error, process.exit): an "exit"
-// listener can only do synchronous work, which kill() is. Registered before the
-// sandbox's own exit handler, so pi is stopped before its config is deleted.
-process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); });
+// listener can only do synchronous work, which kill() and rmSync are.
+// Registered before the sandbox's own exit handler, so pi is stopped before its
+// config is deleted.
+process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); dropSessions(); });
 
 // Every attempt of every lens's chain, in the attempt ledger (#213).
 const ledger = createLedger();
@@ -318,14 +328,26 @@ async function reviewLens(key, log, signal) {
   // failure class (and, for a failure no model can fix, stop/fatal).
   const attempt = async (model, n) => {
     const label = planned > 1 ? `attempt ${n}/${planned} ${model}` : model;
-    // A private session dir, read for the attempt ledger and then removed: pi's
-    // session holds the served model and the cost (#213).
-    const sessionDir = mkdtempSync(join(OUT, ".pi-session-"));
-    const started = performance.now();
-    const res = await runPi(prompt, model, sessionDir);
-    const session = readPiSessionDir(sessionDir)?.text;
-    const meta = { elapsedMs: performance.now() - started, usage: usageFromPiSession(session) };
-    rmSync(sessionDir, { recursive: true, force: true });
+    // A private 0700 session dir outside the repo, read for the attempt ledger
+    // and then removed: pi's session holds the served model and the cost
+    // (#213). Outside the repo, because every lens's read tools are rooted
+    // there. Null means no session is kept and the ledger reads "unknown".
+    // Removed in a finally, so an attempt that throws leaves nothing behind.
+    const sessionDir = privateSessionDir(repo);
+    if (sessionDir) liveSessions.add(sessionDir);
+    let res, session = "", meta;
+    try {
+      const started = performance.now();
+      res = await runPi(prompt, model, sessionDir);
+      const elapsedMs = performance.now() - started;
+      try { session = sessionDir ? readPiSessionDir(sessionDir)?.text ?? "" : ""; } catch { session = ""; }
+      let usage;
+      try { usage = usageFromPiSession(session); } catch { usage = usageFromPiSession(""); }
+      meta = { elapsedMs, usage };
+    } finally {
+      removeSessionDir(sessionDir, (m) => log(`  ! warning: ${m}`));
+      liveSessions.delete(sessionDir);
+    }
     if (res.error && res.status === undefined) {
       // pi could not be started: every lens and every model would fail the
       // same way, so this is a config error that stops the run.

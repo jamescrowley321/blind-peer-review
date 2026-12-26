@@ -248,6 +248,9 @@ verdict.
 - **Served model** comes from pi's `responseModel`, which pi sets when the
   provider reports a model other than the one requested. A difference is
   flagged as **MISMATCH**, and a line outside the collapsed table counts them.
+  A provider prefix (`openrouter/…`), a thinking suffix (`:high`) or a partial
+  id that pi resolved is not a mismatch; a glob pattern shows `unknown`.
+- **Elapsed** is `unknown` when the runner has no duration, never 0 ms.
 - **Cost** is labelled `reported` when pi marks it as the provider's billed
   cost (`usage.cost.totalFromProvider`, from OpenRouter's `usage.cost`), and
   `estimate` when pi priced it from its catalogue. It is `unknown` when it's
@@ -256,7 +259,13 @@ verdict.
   is always empty.
 
 To read these fields, the runners pass pi `--session-dir` with a private
-temporary directory, and delete it after the run. `run-local.mjs` therefore no
+mode-0700 directory under the system temp dir, never inside the reviewed repo,
+and delete it after the run, even if reading it fails. Lenses run in parallel
+with read tools rooted at the repo, so a session written inside it could be read
+by another lens. If no such directory can be made (for example `TMPDIR` points
+into the repo), pi runs with `--no-session` and the served model and cost read
+`unknown`. In CI the gate reads only each expected lens's own
+`bpr-attempt-ledger-<lens>/<lens>.json`, and keeps only that lens's attempts. `run-local.mjs` therefore no
 longer leaves sessions in `~/.pi/agent/sessions/`. Reviewers other than pi
 (`codex`, `command`) record elapsed time and outcome, with unknown served model
 and cost.

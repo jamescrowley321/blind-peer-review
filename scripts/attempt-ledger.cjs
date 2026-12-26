@@ -29,6 +29,7 @@
 // per lens, and nothing here assumes one.
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { FAILURE_CLASSES, classifyFailure } = require("./reviewer-failure.cjs");
 const { writeOutput } = require("./safe-output.cjs");
@@ -128,22 +129,87 @@ function outcomeFromPiSession(text) {
   return null;
 }
 
-/** The newest *.jsonl pi wrote under a --session-dir, or null. Bounded and symlink-free. */
+/**
+ * The newest *.jsonl pi wrote under a --session-dir, or null. Bounded and
+ * symlink-free. Never throws: a session that vanished or cannot be read is
+ * null, so the ledger reads "unknown" and the lens result is untouched.
+ */
 function readPiSessionDir(dir) {
-  const found = [];
-  const walk = (d, depth) => {
-    let entries;
-    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-    for (const e of entries) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory() && depth < 3) walk(p, depth + 1);
-      else if (e.isFile() && e.name.endsWith(".jsonl")) found.push(p);
-    }
+  try {
+    const found = [];
+    const walk = (d, depth) => {
+      let entries;
+      try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory() && depth < 3) walk(p, depth + 1);
+        else if (e.isFile() && e.name.endsWith(".jsonl")) found.push(p);
+      }
+    };
+    walk(dir, 0);
+    const stat = (p) => { try { return { p, s: fs.lstatSync(p) }; } catch { return null; } };
+    const newest = found.map(stat).filter((f) => f && f.s.isFile() && f.s.size <= MAX_SESSION_BYTES)
+      .sort((a, b) => b.s.mtimeMs - a.s.mtimeMs)[0];
+    return newest ? { path: newest.p, text: fs.readFileSync(newest.p, "utf8") } : null;
+  } catch {
+    return null;
+  }
+}
+
+const inside = (root, p) => { const rel = path.relative(root, p); return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)); };
+
+/**
+ * A fresh mode-0700 directory for one lens's pi session, under the system temp
+ * dir and never inside the reviewed repo. Lenses run in parallel with read and
+ * grep tools rooted at the repo, so a session written there could be read by
+ * another lens, which breaks lens independence. Returns null (no session is
+ * persisted; the ledger reads "unknown") if no such directory can be made, for
+ * example when TMPDIR points into the repo. The caller removes it.
+ */
+function privateSessionDir(repo, { tmp = os.tmpdir() } = {}) {
+  let dir = null;
+  try {
+    dir = fs.mkdtempSync(path.join(tmp, "bpr-pi-session-"));
+    fs.chmodSync(dir, 0o700);
+    const real = fs.realpathSync(dir);
+    let root = path.resolve(repo);
+    try { root = fs.realpathSync(root); } catch { /* compare unresolved */ }
+    if (inside(root, real) || inside(path.resolve(repo), path.resolve(dir))) throw new Error("session dir inside the repo");
+    return dir;
+  } catch {
+    if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    return null;
+  }
+}
+
+/** Remove a session dir; a failure is a warning, never a lens failure. */
+function removeSessionDir(dir, warn = () => {}) {
+  if (!dir) return;
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { warn(`could not remove pi session dir ${dir}: ${e.message}`); }
+}
+
+const THINKING = /:(off|minimal|low|medium|high|xhigh)$/i;
+
+/**
+ * Whether the served model differs from the one asked for: true, false, or
+ * null when it cannot be judged. The request may carry pi's provider prefix
+ * (`openrouter/z-ai/glm-5.2`), a thinking suffix (`:high`), or be a partial id
+ * pi resolved (`glm-5.2`); none of those is routing. A glob cannot be judged.
+ */
+function servedDiffers(requested, served, provider) {
+  if (!requested || !served.length) return null;
+  if (/[*?[\]]/.test(requested)) return null;
+  let want = requested.replace(THINKING, "").toLowerCase();
+  const prov = provider ? `${provider.toLowerCase()}/` : null;
+  if (prov && want.startsWith(prov)) want = want.slice(prov.length);
+  const same = (m) => {
+    const got = m.replace(THINKING, "").toLowerCase();
+    if (got === want) return true;
+    if (prov && got.startsWith(prov) && got.slice(prov.length) === want) return true;
+    // A partial id with no vendor part: pi matched it against the catalogue.
+    return !want.includes("/") && got.split("/").at(-1).includes(want);
   };
-  walk(dir, 0);
-  const newest = found.map((p) => ({ p, s: fs.lstatSync(p) })).filter((f) => f.s.isFile() && f.s.size <= MAX_SESSION_BYTES)
-    .sort((a, b) => b.s.mtimeMs - a.s.mtimeMs)[0];
-  return newest ? { path: newest.p, text: fs.readFileSync(newest.p, "utf8") } : null;
+  return served.some((m) => !same(m));
 }
 
 /**
@@ -169,7 +235,7 @@ function normalizeAttempt(a = {}) {
     requestedModel,
     servedModel,
     servedModels: all,
-    mismatch: requestedModel && all.length ? all.some((m) => m !== requestedModel) : null,
+    mismatch: servedDiffers(requestedModel, all, id(a.provider !== undefined ? a.provider : u.provider)),
     provider: id(a.provider !== undefined ? a.provider : u.provider),
     api: id(a.api !== undefined ? a.api : u.api),
     endpoint: id(a.endpoint !== undefined ? a.endpoint : u.endpoint),
@@ -220,26 +286,49 @@ function ledgerLines(attempts) {
   return lines;
 }
 
+const ARTIFACT_PREFIX = "bpr-attempt-ledger-";
+
 /**
  * Ledger files the lens jobs uploaded, for the gate. Display only: anything
  * unreadable, for another commit, or failing validation is skipped.
+ *
+ * Each artifact is bound to its lens. `lenses` (key -> display name) is the
+ * trusted list of expected lenses; only <dir>/bpr-attempt-ledger-<key>/<key>.json
+ * is read for each, only attempts whose `lens` is that key are kept, and the
+ * display name comes from `lenses`, never from the file. With no list, nothing
+ * is trusted.
  */
-function readLedgerDir(dir, { headSha } = {}) {
-  let names;
-  try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort(); } catch { return []; }
+function readLedgerDir(dir, { headSha, lenses } = {}) {
   const out = [];
-  for (const n of names) {
+  const entries = lenses instanceof Map ? [...lenses] : lenses && typeof lenses === "object" ? Object.entries(lenses) : [];
+  for (const [key, name] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (!KEY.test(key)) continue;
     try {
-      const file = path.join(dir, n);
+      const sub = path.join(dir, `${ARTIFACT_PREFIX}${key}`);
+      if (!fs.lstatSync(sub).isDirectory()) continue;
+      const file = path.join(sub, `${key}.json`);
       const st = fs.lstatSync(file);
       if (!st.isFile() || st.size > 256 * 1024) continue;
       const doc = JSON.parse(fs.readFileSync(file, "utf8"));
       if (!doc || doc.version !== LEDGER_VERSION || !Array.isArray(doc.attempts)) continue;
       if (headSha && doc.headSha !== headSha) continue;
-      for (const a of doc.attempts.slice(0, 50)) if (out.length < MAX_ATTEMPTS) out.push(normalizeAttempt(a));
+      for (const a of doc.attempts.slice(0, 50)) {
+        if (!a || a.lens !== key || out.length >= MAX_ATTEMPTS) continue;
+        out.push(normalizeAttempt({ ...a, lensName: name }));
+      }
     } catch { /* skipped: display only */ }
   }
   return out;
+}
+
+/** key -> name for the given lens display names, from the shipped manifest. */
+function lensKeysFor(names) {
+  const map = new Map();
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "lenses", "manifest.json"), "utf8"));
+    for (const l of manifest.lenses || []) if (names.includes(l.name) && KEY.test(l.key)) map.set(l.key, l.name);
+  } catch { /* no manifest: no ledger is trusted */ }
+  return map;
 }
 
 /**
@@ -265,7 +354,9 @@ async function run({ core, env }) {
       // post step rejected is invalid output; nothing at all is unknown.
       outcome = outcomeFromPiSession(text) || (usage.calls && env.PI_OUTCOME === "success" ? "invalid_output" : "unknown");
     }
-    const seconds = Number(env.DURATION_SECONDS);
+    // Blank when pi's step did not run or did not report it: unknown, not 0.
+    const raw = String(env.DURATION_SECONDS ?? "").trim();
+    const seconds = raw ? Number(raw) : NaN;
     const ledger = createLedger();
     ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: env.MODEL, usage,
       elapsedMs: Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined, outcome });
@@ -281,6 +372,6 @@ async function run({ core, env }) {
 
 module.exports = {
   LEDGER_VERSION, OUTCOMES, COST_SOURCES,
-  usageFromPiSession, outcomeFromPiSession, readPiSessionDir,
-  normalizeAttempt, createLedger, summarizeLedger, ledgerLines, readLedgerDir, run,
+  usageFromPiSession, outcomeFromPiSession, readPiSessionDir, privateSessionDir, removeSessionDir,
+  normalizeAttempt, createLedger, summarizeLedger, ledgerLines, readLedgerDir, lensKeysFor, run,
 };

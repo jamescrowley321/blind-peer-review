@@ -267,6 +267,8 @@ test("run-local: pi gets a private agent dir with retries/compaction off; ~/.pi/
   // attempt ledger reads it, #213), never pi's default session store.
   assert.ok(!r.rec.argv.includes("--no-session"));
   assert.ok(r.rec.argv.includes("--session-dir"), `run-local pi argv lacks --session-dir: ${r.rec.argv.join(" ")}`);
+  const sessionDir = r.rec.argv[r.rec.argv.indexOf("--session-dir") + 1];
+  assert.ok(sessionDir.startsWith(r.tmp), `session dir ${sessionDir} is not under the temp root`);
   assert.equal(r.rec.argv[r.rec.argv.indexOf("--tools") + 1], "read,grep,find,ls");
   // Gone afterwards.
   assert.equal(existsSync(r.rec.agent), false);

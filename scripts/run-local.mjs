@@ -12,6 +12,12 @@
 //   node scripts/run-local.mjs --lens security --lens red_team   # repeatable
 //   PI_BIN=pi MODEL=z-ai/glm-5.2 node scripts/run-local.mjs
 //   node scripts/run-local.mjs --preset budget      # or BPR_PRESET=budget; per-lens models from presets/
+//   node scripts/run-local.mjs --slots 1           # at most 1 model call at a time
+//   node scripts/run-local.mjs --private-diagnostics   # raw reviewer output to this terminal only
+//
+// Lenses run in parallel through one pool of model-call slots: at most N pi
+// processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
+// printed first. The transcript still reads lens by lens, in lens order.
 //
 // Requires: git, the `pi` CLI on PATH, and a provider key in OPENROUTER_API_KEY.
 // Adjust the pi argv below for your pi version if needed.
@@ -22,7 +28,7 @@
 // allowlist as the action's `models_config` input); ALLOW_UNFLOORED_MODEL=true
 // is the same escape hatch as `allow_unfloored_model`.
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +43,9 @@ const { writeLocalReport } = reportTools;
 import { scopeDiff } from "./scope-diff.mjs";
 import { localModelChooser } from "./presets.mjs";
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
+import failureTools from "./reviewer-failure.cjs";
+const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -84,6 +93,10 @@ if (process.env.BPR_PRESET !== undefined && process.env.BPR_PRESET !== "" && !PR
   process.exit(1);
 }
 let THINKING = process.env.THINKING || "medium";
+let slotsFlag = null;
+// Raw reviewer output is printed to this terminal only, never into a report.
+let privateDiagnostics = false;
+const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
 
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
@@ -115,6 +128,11 @@ for (let i = 0; i < argv.length; i++) {
     if (!PRESET) { console.error("error: --preset requires a value"); process.exit(1); }
   }
   else if (a === "--provider") PROVIDER = argv[++i];
+  else if (a === "--slots") {
+    slotsFlag = argv[++i];
+    if (slotsFlag === undefined) { console.error("error: --slots requires a value"); process.exit(2); }
+  }
+  else if (a === "--private-diagnostics") privateDiagnostics = true;
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
 }
@@ -131,6 +149,11 @@ if (models.preset && modelExplicit) {
     "Its routing floors (models_config) are not applied to local runs yet (#239); " +
     "set MODELS_CONFIG to floor them.");
 }
+
+let slots;
+try { slots = resolveSlots({ flag: slotsFlag, env: process.env }); }
+catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
+console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 
 let lenses;
 try { lenses = chooseLenses(manifest, lensOverride?.join(",") ?? null); }
@@ -154,6 +177,20 @@ try {
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 
+// pi runs in the background now, several at once. A signal to this process
+// alone must not leave them running against a deleted sandbox, so pass it on.
+// Registered BEFORE the sandbox's handler, so it runs (and, being `once`, is
+// removed) first: the sandbox's handler re-raises the signal, and a listener
+// still attached at that moment would swallow it.
+const live = new Set();
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+const forward = (sig) => { for (const child of live) child.kill(sig); };
+for (const sig of SIGNALS) process.once(sig, forward);
+// And on a way out with no signal (an uncaught error, process.exit): an "exit"
+// listener can only do synchronous work, which kill() is. Registered before the
+// sandbox's own exit handler, so pi is stopped before its config is deleted.
+process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); });
+
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
 let sandbox;
@@ -166,19 +203,64 @@ try {
 for (const w of sandbox.warnings) console.error(`warning: ${w}`);
 const piEnv = sandbox.env(process.env);
 
-const verdicts = [];
-
-for (const key of lenses) {
+// One pi process, asynchronously, so several can share the slot pool. Same
+// contract as the spawnSync call it replaces: the prompt on stdin, stdout and
+// stderr collected (64 MiB cap each), `error` set if pi could not be run.
+const MAX_BUFFER = 64 * 1024 * 1024;
+function runPi(input, model) {
+  return new Promise((resolvePi) => {
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
+    // PI_ISOLATION_ARGS (shared with dispatch.mjs): read-only tools, no session,
+    // and nothing from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
+    // extensions or MCP servers. --no-approve also matters for the sandbox: a repo's
+    // .pi/settings.json overrides agent-dir settings, and could turn retries or
+    // compaction back on. The lens still reads the patch and source files, so the
+    // read tools stay; --no-tools would leave it unable to review.
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...PI_ISOLATION_ARGS], {
+      cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
+    });
+    live.add(child);
+    const out = { stdout: [], stderr: [], bytes: { stdout: 0, stderr: 0 } };
+    let overflow = null;
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].on("data", (d) => {
+        out.bytes[stream] += d.length;
+        if (out.bytes[stream] > MAX_BUFFER) {
+          overflow ??= new Error(`${stream} maxBuffer length exceeded`);
+          child.kill("SIGTERM");
+          return;
+        }
+        out[stream].push(d);
+      });
+    }
+    child.on("error", (error) => { live.delete(child); done({ error }); });
+    child.on("close", (status, signal) => {
+      live.delete(child);
+      done({
+        status, signal, error: overflow,
+        stdout: Buffer.concat(out.stdout).toString("utf8"),
+        stderr: Buffer.concat(out.stderr).toString("utf8"),
+      });
+    });
+    // pi may exit without reading all of stdin; that is its exit status's story.
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  });
+}
+// Review one lens inside its slot. `log` collects its transcript lines, which
+// are printed in lens order however the slots finish.
+async function reviewLens(key, log) {
   // Registry membership is also the path guard: `key` is about to be joined into
   // a filename, and only keys the manifest declares get that far, so a traversal
   // sequence never reaches the filesystem.
   const name = NAMES[key];
-  if (!name) { console.log(`skip: unknown lens '${key}' (not in lenses/manifest.json)`); continue; }
+  if (!name) { log(`skip: unknown lens '${key}' (not in lenses/manifest.json)`); return null; }
   // A committed local override wins over the base persona (trusted, static tuning).
   const overridePath = join(OVERRIDE_DIR, `${key}.md`);
   const personaPath = existsSync(overridePath) ? overridePath : join(LENS_DIR, `${key}.md`);
-  if (!existsSync(personaPath)) { verdicts.push({ key, name, state: "FAILED", note: `missing ${personaPath}` }); continue; }
-  if (personaPath === overridePath) console.log(`  (local override: ${overridePath})`);
+  if (!existsSync(personaPath)) return { key, name, state: "FAILED", note: `missing ${personaPath}` };
+  if (personaPath === overridePath) log(`  (local override: ${overridePath})`);
 
   const persona = readFileSync(personaPath, "utf8").split("__PR_NUMBER__").join("N/A (local review)");
   // The shared contract carries the trust boundary, the severity terms and the
@@ -197,34 +279,26 @@ for (const key of lenses) {
     "your entire output — no prose, no markdown fences.",
   ].join("\n");
 
-  console.log(`── ${name} ──`);
-  // PI_ISOLATION_ARGS (shared with dispatch.mjs): read-only tools, no session,
-  // and nothing from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
-  // extensions or MCP servers. --no-approve also matters for the sandbox: a repo's
-  // .pi/settings.json overrides agent-dir settings, and could turn retries or
-  // compaction back on. The lens still reads the patch and source files, so the
-  // read tools stay; --no-tools would leave it unable to review.
-  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", models.modelFor(key), "--thinking", THINKING, ...PI_ISOLATION_ARGS], {
-    cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: piEnv,
-  });
+  log(`── ${name} ──`);
+  const res = await runPi(prompt, models.modelFor(key));
   if (res.error) {
-    console.log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}` });
-    continue;
+    log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
+    diagnose(name, res.error.message);
+    return { key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}`, failure: classifyFailure({ code: res.error.code, signal: res.signal, text: res.stderr }) };
   }
   const out = res.stdout || "";
   try {
     writeOutput(join(OUT, `${key}.json`), out);
     if (res.status !== 0) writeOutput(join(OUT, `${key}.err`), res.stderr || "");
   } catch (e) {
-    console.log(`  ! could not safely write review output: ${e.message}`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: e.message });
-    continue;
+    log(`  ! could not safely write review output: ${e.message}`);
+    return { key, name, state: "FAILED", must: 0, note: e.message };
   }
   if (res.status !== 0) {
-    console.log(`  ! exit ${res.status} (see ${join(OUT, `${key}.err`)})`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: `exit ${res.status}` });
-    continue;
+    log(`  ! exit ${res.status} (see ${join(OUT, `${key}.err`)})`);
+    diagnose(name, res.stderr);
+    const failure = classifyFailure({ text: res.stderr, signal: res.signal });
+    return { key, name, state: "FAILED", must: 0, note: `exit ${res.status}, ${failure.class}`, failure };
   }
   // Adjudicate on the parsed severity, never on the text. A lens that writes
   // "no MUST FIX findings" is a pass, and substring matching would block it.
@@ -232,14 +306,46 @@ for (const key of lenses) {
   try { parsed = JSON.parse(out.trim()); } catch { /* handled below */ }
   const invalid = reviewError(parsed, name);
   if (invalid) {
-    console.log(`  ! ${join(OUT, `${key}.json`)} is not the contract object — lens FAILED`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: invalid });
-    continue;
+    log(`  ! ${join(OUT, `${key}.json`)} is not the contract object — lens FAILED`);
+    diagnose(name, `${invalid}\n${out}`);
+    return { key, name, state: "FAILED", must: 0, note: "invalid_output", failure: classifyFailure({ kind: "invalid_output" }), leads: salvageLeads(parsed) };
   }
   const must = parsed.findings.filter((f) => f && f.severity === "MUST FIX").length;
-  verdicts.push({ key, name, state: must ? "BLOCK" : "PASS", must, findings: parsed.findings });
-  console.log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX)`);
+  log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX)`);
+  return { key, name, state: must ? "BLOCK" : "PASS", must, findings: parsed.findings };
 }
+
+// No fatal classifier is wired in yet (#216/#212), so the pool's default
+// applies: only an error marked `fatal: true` cancels the queued lenses.
+const pool = createSlotPool({ size: slots.slots });
+const logs = lenses.map(() => []);
+const finished = lenses.map(() => false);
+let flushed = 0;
+const flush = () => {
+  while (flushed < lenses.length && finished[flushed]) {
+    for (const line of logs[flushed]) console.log(line);
+    flushed++;
+  }
+};
+const outcomes = await Promise.all(lenses.map((key, i) => {
+  const log = (line) => logs[i].push(line);
+  return pool.schedule(() => reviewLens(key, log))
+    .catch((e) => {
+      // Cancelled by a fatal error elsewhere, or a bug in this runner: either
+      // way the lens has not passed.
+      const name = NAMES[key] || key;
+      if (e instanceof SlotsCancelledError) {
+        log(`── ${name} ──`);
+        log(`  ! not started: ${e.message}`);
+        return { key, name, state: "FAILED", must: 0, note: e.message };
+      }
+      log(`  ! ${name}: ${e.message}`);
+      return { key, name, state: "FAILED", must: 0, note: e.message };
+    })
+    .then((v) => { finished[i] = true; flush(); return v; });
+}));
+const verdicts = outcomes.filter(Boolean);
+for (const sig of SIGNALS) process.removeListener(sig, forward);
 
 sandbox.cleanup();
 console.log(`\nDone. Findings in ${OUT}/. Review MUST FIX items before pushing.`);
@@ -252,8 +358,10 @@ for (const v of verdicts) {
   console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
 const blocked = verdicts.filter((v) => v.state !== "PASS");
+// A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
+const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), blocked.length ? "BLOCK" : "PASS");
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall);
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }
@@ -263,7 +371,7 @@ if (blocked.length) {
       console.log(`\n  [${v.name}] ${f.location}\n    ${f.detail}`);
     }
   }
-  console.log(`\nBLOCK — ${blocked.length} lens(es) blocked or failed.`);
+  console.log(`\n${overall} — ${blocked.length} lens(es) blocked or failed.`);
   process.exit(1);
 }
 console.log("\nPASS — no MUST FIX findings.");

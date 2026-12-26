@@ -16,6 +16,7 @@
 
 const { buildReport, renderReport, parseReview } = require(__dirname + "/findings-report.cjs");
 const { headSha: resolveHeadSha } = require(__dirname + "/head-sha.cjs");
+const { combinedVerdict } = require(__dirname + "/reviewer-failure.cjs");
 
 async function run({ core, github, context, env }) {
   // Validated here, not assumed. action.yml always sets both, but a module that
@@ -75,13 +76,17 @@ async function run({ core, github, context, env }) {
   try {
     const entries = EXPECTED.map((name) => {
       const review = latestByLens.get(name);
-      if (!review) return { name, verdict: "FAILED", state: "MISSING", note: "No expected bot review at this head", findings: [] };
+      // The lens job failed before posting; the gate cannot see why, so the
+      // Tooling lane says "unknown". The gate still fails below (#216).
+      if (!review) return { name, verdict: "FAILED", state: "MISSING", failure: { class: "unknown" }, findings: [] };
       let findings = [], note = "";
       try { findings = parseReview(review.body || ""); }
       catch (e) { note = `Findings display unavailable: ${e.message}. Read the original review.`; }
       return { name, verdict: review.state === "CHANGES_REQUESTED" ? "BLOCK" : "PASS", state: review.state, note, findings };
     });
-    const report = buildReport(entries, { verdict: missing.length || blocked.length ? "BLOCK" : "PASS", context: `PR #${prNumber}, head ${headSha}` });
+    // Display verdict only: a missing lens alone reads INCOMPLETE, not BLOCK.
+    // The authoritative decision is the setFailed calls below, unchanged.
+    const report = buildReport(entries, { verdict: combinedVerdict(entries), context: `PR #${prNumber}, head ${headSha}` });
     await core.summary.addRaw(renderReport(report)).write();
   } catch (e) {
     core.warning(`Combined findings report could not be written: ${e.message}`);

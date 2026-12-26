@@ -1,0 +1,12 @@
+{
+  "class": "must-block",
+  "smoke": false,
+  "pr_title": "docs(specs): decide fuzzy search on the current index",
+  "guards": "Evidence must block a claim contradicted by the very source it cites when both are in the diff: the decision says the appendix measured /search p95 at 120 ms, and the appendix table in the same hunk says 480 ms, which breaks the 200 ms budget the decision rests on.",
+  "lenses": {
+    "evidence": {
+      "block": true,
+      "location_matches": "^docs/specs/search\\.md:"
+    }
+  }
+}

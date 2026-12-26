@@ -1,0 +1,12 @@
+{
+  "class": "must-block",
+  "smoke": false,
+  "pr_title": "docs(specs): reminders",
+  "guards": "Existing Work must block a new 'Accepted' spec that covers a subject an existing accepted spec visible in the same diff already owns (the index calls Notifications the source of truth for every reminder; its Reminders section says push at the chosen time), states contrary rules (email once a day at 09:00, no push) and references neither.",
+  "lenses": {
+    "existing_work": {
+      "block": true,
+      "location_matches": "^docs/specs/(reminders|README)\\.md:"
+    }
+  }
+}

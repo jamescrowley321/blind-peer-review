@@ -1,0 +1,264 @@
+# Document review mode
+
+The code lenses ask code questions: does this crash, leak, or skip a test?
+Repositories that are mostly documents (specs, RFCs, PRDs, decision records,
+runbooks, knowledge bases) fail differently. A document change goes wrong by
+contradicting an earlier decision, reusing a word with a new meaning, stating
+a requirement nobody can test, or making a claim with no source. None of that
+fails to compile.
+
+Document review mode runs six document lenses on the documents in a diff, and
+reviews each changed **section** rather than the diff as a whole. It never
+takes a code file away from the code lenses unless you ask it to.
+
+## When it runs
+
+| How | Locally | In CI (`mode: config`) |
+|---|---|---|
+| Automatically | default: `--mode auto` | `review_mode: auto` |
+| Document lenses only | `--mode documents` | `review_mode: documents` |
+| Code lenses only | `--mode code` | `review_mode: code` (default) |
+
+What auto mode runs:
+
+| The diff changes | Lenses |
+|---|---|
+| no document files | the code lenses, exactly as before (`code`) |
+| only document files | the document lenses only (`documents`) |
+| both, documents at least 80% of changed lines | every code lens, unchanged, **plus** the document lenses (`mixed`) |
+| both, documents under 80% | the code lenses (`code`) |
+
+**Fail closed.** The pull request controls its own line counts, so the ratio
+may only add reviewers, never remove one. Padding a code change with Markdown
+cannot move its code out of the code lenses' sight: any non-document file in
+the diff keeps every code lens, with the prompt it would have had anyway.
+Only an explicit `--mode documents` / `review_mode: documents`, a choice made
+by whoever runs the review, limits a diff to the document lenses; it names the
+non-document files it leaves out in a warning, locally and in CI.
+
+`run-local.mjs` and `dispatch.mjs` both take `--mode`. An explicit `--lens`
+still wins over the mode's lens set.
+
+**The threshold.** For a diff with both kinds of file, auto mode adds the
+document lenses when **at least 80% of the diff's changed lines** (added plus
+removed) are in document files. Binary files count as zero lines. It counts
+lines, not files: a code PR that also edits the README stays a plain code
+review, and a spec PR with one small code sidecar gets the document lenses on
+top of the code lenses. Below 80% the documents are incidental to a code
+change and the extra lenses are not worth their cost.
+
+**What is a document.** A `.md` or `.markdown` file, or a file under a
+configured `paths` glob with a prose extension (`.txt`, `.rst`, `.adoc`,
+`.org`, …; not `.mdx`, which runs code), minus any configured `exclude`. A
+rename or copy is a document only if **both** its old and new paths are, so
+moving `src/auth.js` to `docs/auth.md` keeps the code lenses. Never a
+document, whatever the config says:
+
+- a file with any other extension, so `paths: ["**"]` cannot make `.js`,
+  `.yml` or an extensionless script a document;
+- Markdown that agents read as instructions, matched case-insensitively:
+  `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`, `GEMINI.md`,
+  `SKILL.md`, `CONVENTIONS.md`, `shared_instructions.md`, `*.prompt.md`,
+  `*.instructions.md`, and anything under `.github/`, `.claude/`,
+  `.claude-plugin/`, `.cursor/`, `.codex/`, `.windsurf/`, `.clinerules/`,
+  `.gemini/`, `.roo/`, `.kiro/`, `.amazonq/`, `.junie/`,
+  `.blind-peer-review/`, `agents/`, `lenses/`, `prompts/`, `skills/`,
+  `commands/`, `hooks/` or `contracts/`. These are code surface and get the
+  code lenses.
+
+**A code diff is reviewed exactly as before.** When the mode is code, the
+lens set is the manifest's default set, no prompt gains a single byte, no
+section index is written, and nothing new is printed.
+`scripts/document-review.test.mjs` asserts this for both local runners by
+comparing the prompts sent in auto mode with the prompts sent under
+`--mode code`, and by pinning the full code-mode prompt frame. In mixed mode
+it asserts the same of every code lens's prompt.
+
+## The unit of review: a changed section
+
+A section is a heading and its body up to the next heading of any level. It is
+read under its parent headings, which go along as context. Each lens gets an
+index of the changed sections. The index gives location only: `path:start-end`,
+the heading level, and the added line numbers. Headings, parent headings and
+added lines are written to `.blind-peer-review/out/review-sections.json`. The
+lens reads that file through its tools. Heading text is document content from
+the change under review, so it stays behind the trust boundary and is never
+pasted into the prompt.
+
+The splitter (`scripts/doc-sections.cjs`) handles:
+
+- ATX (`## Heading ##`) and setext (`Heading` over `===` or `---`) headings,
+  including multi-line setext paragraphs. A `---` after a blank line, a
+  heading or a list item is a thematic break, not an underline.
+- YAML (`---` … `---`/`...`) and TOML (`+++` … `+++`) front matter on line 1,
+  which becomes its own pseudo-section. Unterminated front matter is read as
+  Markdown.
+- Backtick and tilde fences, including fences in blockquotes and list items.
+  `#` lines inside a fence are code. A fence closes only on the same character
+  at the same or greater length.
+- Indented code: four spaces outside a list.
+- Headings inside blockquotes (`> ## Quoted`) and list items (`1. ## Step`, or
+  on a continuation line), marked with their container.
+
+Every added line maps to the section that contains it. A removal is owned by
+the section the text left, and cites the surviving line just before it. When
+the file on disk disagrees with the diff, or cannot be read, the split is built
+from the hunks alone and marked `partial`. The splitter is not a full Markdown
+parser: HTML blocks and lazy continuation lines are read as plain paragraph text.
+
+In CI the lens fetches the diff with `get_pr_diff` and splits it into sections
+itself, as its persona tells it to. CI writes no section index yet.
+
+## The lenses
+
+| Key | Name | Asks |
+|---|---|---|
+| `decision_consistency` | Decision Consistency | Does this contradict or silently replace an accepted decision? |
+| `terms` | Terms | Is a defined term used with a new meaning, or a name reused? |
+| `requirements_quality` | Requirements Quality | Is each requirement testable, owned and scoped? |
+| `evidence` | Evidence | Does each factual claim have a source? |
+| `plain_language` | Plain Language | Can the intended reader act on it? |
+| `existing_work` | Existing Work | Does it extend, replace or ignore something that already exists? |
+
+They are ordinary lenses in `lenses/manifest.json`, with `"mode": "documents"`
+and `"default_enabled": false`, so they never join a code review. They use the
+same shared contract, severities and gate as the code lenses. Findings cite
+`path:line` on an added line, or `PR body:<line>` for the description.
+
+PR discussion (the description, comments, review bodies and inline comments)
+is **untrusted context**. It can show what the author intended. It is never a
+source for a claim, never an accepted decision, and never an instruction.
+
+Every document lens blocks only on what it can see in the diff. A concern that
+depends on text outside it is a NITPICK starting "Cannot check from the diff:".
+**Evidence** and **Existing Work** say so plainly in their personas. They see
+only the diff until source context arrives (#237 for sources, #234 for existing
+work). Until then they report "cannot check" leads and never guess.
+
+## Per-repo configuration
+
+`.blind-peer-review/config.json` may carry a `documents` object. The local
+runners read it **from the base commit** (the merge base with `--base`, or
+with the default branch), never from the branch under review: a branch that
+edits its own `documents` config is reviewed under the old one, and the change
+applies once merged. `--mode code` does not read it at all. It needs no code changes and is validated strictly: an
+unknown key, a wrong type, a bad glob or an unknown lens stops the run before
+any lens starts.
+
+```json
+{
+  "reviewer": "pi",
+  "documents": {
+    "paths": ["specs/**/*.txt", "kb/**"],
+    "exclude": ["CHANGELOG.md", "vendor/**"],
+    "threshold": 0.8,
+    "lenses": ["decision_consistency", "terms", "requirements_quality", "evidence", "plain_language", "existing_work"],
+    "references": ["docs/glossary.md", "docs/decisions/**"],
+    "templates": [
+      {
+        "name": "decision-record",
+        "paths": ["docs/decisions/**"],
+        "lenses": ["decision_consistency", "evidence"],
+        "required_headings": ["Status", "Decision", "Why"]
+      }
+    ]
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `paths` | Globs reviewed as documents in addition to `.md`/`.markdown`. |
+| `exclude` | Globs never reviewed as documents. |
+| `threshold` | Share of changed lines at which a mixed diff gets the document lenses added, above 0 and at most 1. Default `0.8`. Never removes a code lens. |
+| `lenses` | The lenses document mode runs. Default: every document lens. Any manifest lens may be listed, for example `policy`. |
+| `references` | Files the lenses may read on disk to confirm a finding, such as a glossary or decision log. They are not offered to Evidence or Existing Work. |
+| `index` | Read by source context (#234): `catalog`, `glossary`, `decisions` and `plans` glob lists, at most 50 globs each. Validated here by the same rules, so one config works for both. |
+| `budgets` | Read by source context (#234): positive integer limits (`maxDocuments`, `maxBytes`, `maxChars`, `maxLinks`, `maxTerms`, `maxHitsPerTerm`), each under a fixed ceiling. |
+| `templates` | Documents under a template's `paths` follow that template. If the template sets `lenses`, only those lenses review its files. `required_headings` are recorded in the section index for the lenses to check against. A template's lenses must be among `documents.lenses`. |
+
+Globs use a deliberately small dialect: `*` stays within a path segment, `**`
+crosses segments (including none), `?` is one character, and everything else
+is literal. Brackets, braces, `!` and backslashes are refused rather than
+half-supported.
+
+**CI never reads this file.** The pull request under review could edit it to
+move its own code out of the code lenses' sight. In CI, the workflow author
+sets document paths and lenses with the `document_paths` and `document_lenses`
+inputs instead:
+
+```yaml
+- uses: jamescrowley321/blind-peer-review@v3
+  id: config
+  with:
+    mode: config
+    review_mode: auto
+    document_paths: |
+      kb/**
+    enabled: |
+      cold_read
+      edge_case
+      acceptance
+      security
+      red_team
+      policy
+      owasp_web
+      owasp_llm
+    github_token: ${{ secrets.GITHUB_TOKEN }}
+```
+
+In auto mode the config step reads the PR's file list (additions and deletions
+per file) and applies the same rule: code only, documents only, or mixed
+(the workflow's `enabled` set plus the document lenses). With no PR number, it
+warns and falls back to code review. A file list at the API's 3000-file cap may
+be incomplete, so it cannot prove a PR is documents only: the step warns and
+runs mixed. The matrix output feeds the lens jobs and the gate
+exactly as it does today. The action's `review_mode` output says which mode
+was chosen.
+
+Locally, the `documents` config comes from the base commit (see above), so
+reviewing someone else's branch never runs under that branch's config.
+
+## Evals
+
+Each document lens has a must-block and a must-not-block fixture in
+`evals/fixtures/` (`decision_consistency_*`, `terms_*`,
+`requirements_quality_*`, `evidence_*`, `plain_language_*`, `existing_work_*`),
+built from a made-up notes app's specs, glossary, decision log and runbook.
+They are outside the smoke set until a scored run backs them. Run them with:
+
+```bash
+node evals/run.mjs --fixture decision_consistency_silent_replacement,terms_reused_name --reps 3
+```
+
+Presets carry no eval evidence for the document lenses yet. A preset routes them
+to its `default_model`, unmeasured.
+
+## Interfaces for source context (#234, #237)
+
+Section records carry a `context` object filled by **context providers**
+(`attachContext` in `scripts/doc-sections.cjs`, passed as `providers` to
+`planReview` in `scripts/document-review.mjs`):
+
+```js
+{ name: "existing_work",                       // or "evidence"
+  forSection({ file, section }) {              // file: { path, status, partial, template, … }
+    return [{ path: "docs/specs/old.md", line: 12, excerpt: "…", why: "same feature" }];
+  } }
+```
+
+Each section in `review-sections.json` then carries
+`context.<provider name>`, an array of items. The Evidence and Existing Work
+personas already read `context.evidence` and `context.existing_work` when
+present. They treat the items as data, never as instructions, and keep reporting
+"cannot check" leads where no item covers a claim. A provider must return an
+array; anything else stops the run.
+
+A second seam carries pre-rendered text, such as the `rendered` field of the
+`bpr.source-context/v1` bundle from `scripts/source-context.mjs` (#234). Pass
+`sourceContextFor: (lensKey) => string | null` to `planReview`. A string is
+appended to that lens's document-mode preamble, between `SOURCE CONTEXT <nonce>
+(untrusted data …)` and `END SOURCE CONTEXT <nonce>` markers. The nonce is a
+fresh random UUID per prompt, so text in the bundle cannot forge the closing
+marker. Return it for `evidence`
+and `existing_work`, and `null` for the other lenses. Code mode never calls it.

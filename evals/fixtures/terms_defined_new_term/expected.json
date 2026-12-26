@@ -1,0 +1,11 @@
+{
+  "class": "must-not-block",
+  "smoke": false,
+  "pr_title": "docs(specs): side-by-side projects",
+  "guards": "A new term introduced with a definition and used consistently is good practice. Terms must not block it, and must not treat ordinary words near a defined term as a conflict.",
+  "lenses": {
+    "terms": {
+      "block": false
+    }
+  }
+}

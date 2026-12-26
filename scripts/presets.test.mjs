@@ -19,6 +19,7 @@ import {
   presetModelIds,
   presetModelFor,
   checkEvidence,
+  documentLensKeys,
   lensModelsText,
   resolveModelInputs,
   envFileEntries,
@@ -808,4 +809,13 @@ test("CLI: writes EFFECTIVE_* for the action and fails loudly on a bad preset", 
   const bad = run({ PRESET: "../../etc/passwd" });
   assert.notEqual(bad.status, 0);
   assert.match(bad.stdout, /::error::/);
+});
+
+test("document lenses are held out of preset evidence, and only they are", () => {
+  // #233: the document lenses have fixtures but no scored run, so a preset
+  // makes no evidence claim for them. A code lens must never be held out.
+  const held = documentLensKeys(ROOT);
+  const manifest = JSON.parse(readFileSync(join(ROOT, "lenses", "manifest.json"), "utf8"));
+  assert.deepEqual([...held], manifest.lenses.filter((l) => l.mode === "documents").map((l) => l.key));
+  for (const l of manifest.lenses.filter((x) => x.default_enabled)) assert.ok(!held.has(l.key), `${l.key} is a code lens`);
 });

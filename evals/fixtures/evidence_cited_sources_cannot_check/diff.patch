@@ -1,0 +1,19 @@
+DIFFGIT a/docs/specs/offline.md b/docs/specs/offline.md
+index 5c6c349..cdb5309 100644
+--- a/docs/specs/offline.md
++++ b/docs/specs/offline.md
+@@ -1,5 +1,14 @@
+ # Offline mode
+ 
+ ## Problem
+ 
+ Members on trains and planes cannot read their notes.
++
++## Why now
++
++- In the 2026 member survey, 41% of respondents asked for offline reading
++  ([survey results](https://example.com/research/member-survey-2026)).
++- Offline reading was the second most requested feature in support tickets in
++  Q3 (support report NB-SUP-0931).
++- The mobile platform team estimates four weeks of work for read-only offline
++  mode (estimate in ticket NB-2210).

@@ -1790,6 +1790,7 @@ describe("extracted step modules stay wired to action.yml", () => {
     ["Resolve context and lens names", "scripts/resolve-context.cjs"],
     ["Compose lens prompt", "scripts/compose-prompt.cjs"],
     ["Parse findings + post review", "scripts/parse-and-post.cjs"],
+    ["Record attempt ledger", "scripts/attempt-ledger.cjs"],
   ]) {
     test(`"${step}" requires ${mod}`, () => {
       const i = yml.indexOf(`- name: ${step}`);

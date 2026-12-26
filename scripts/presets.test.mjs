@@ -347,8 +347,10 @@ process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findin
   });
   const argv = readFileSync(log, "utf8").trim().split("\n");
   assert.equal(argv.length, 2, res.stdout + res.stderr);
-  assert.match(argv[0], /--model z-ai\/glm-5\.2/);
-  assert.match(argv[1], /--model google\/gemini-3\.8-flash/);
+  // Lenses run in parallel through the slot pool (#217), so pi's calls can land
+  // in either order: compare the set of models, not the sequence.
+  const models = argv.map((line) => line.match(/--model (\S+)/)?.[1]).sort();
+  assert.deepEqual(models, ["google/gemini-3.8-flash", "z-ai/glm-5.2"]);
   assert.match(res.stdout + res.stderr, /preset 'budget'/);
 });
 

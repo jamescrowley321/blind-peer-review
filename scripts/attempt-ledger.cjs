@@ -1,0 +1,286 @@
+// Attempt ledger (#213): one row per model attempt a lens makes.
+//
+// A lens result used to say nothing about which model actually answered, how
+// long it took or what it cost. OpenRouter can route to another endpoint or a
+// fallback, and spend was invisible. Each attempt now records:
+//
+//   requested model   from config (what the runner asked pi for)
+//   served model      AssistantMessage.responseModel, else .model (pi sets
+//                     responseModel only when the provider's `model` differs
+//                     from the requested id)
+//   provider / api    AssistantMessage.provider / .api (pi's provider id)
+//   endpoint          null: pi does not record OpenRouter's upstream provider
+//   elapsed ms        measured by the runner around the call
+//   cost (USD)        usage.cost.total: `reported` when pi marks it
+//                     usage.cost.totalFromProvider (the billed cost OpenRouter
+//                     returned), `estimate` when pi priced it from its
+//                     catalogue, `unknown` when absent. Never a made-up 0.
+//   outcome           "ok" or a #216 failure class
+//
+// The fields come from pi's session JSONL (`--session-dir`) or its
+// `--mode json` events; see docs/session-format.md, docs/message-types.md and
+// pi-ai's utils/openrouter-cost.js in the installed pi package.
+//
+// No raw provider text is kept. Error text is classified and dropped; model and
+// provider ids must match a strict allowlist or become null; numbers must be
+// finite. The summary renders every cell through findings-report's escaping.
+//
+// Several attempts per lens are expected (#212 fallback): record() numbers them
+// per lens, and nothing here assumes one.
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { FAILURE_CLASSES, classifyFailure } = require("./reviewer-failure.cjs");
+const { writeOutput } = require("./safe-output.cjs");
+
+const LEDGER_VERSION = 1;
+const OUTCOMES = Object.freeze(["ok", ...FAILURE_CLASSES]);
+const COST_SOURCES = Object.freeze(["reported", "estimate", "unknown"]);
+const REVIEWERS = Object.freeze(["pi", "codex", "command"]);
+const MAX_SESSION_BYTES = 64 * 1024 * 1024;
+const MAX_ATTEMPTS = 500;
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}$/;
+const KEY = /^[a-z][a-z0-9_]{0,63}$/;
+const NAME = /^[A-Za-z0-9][A-Za-z0-9 &()+.,_-]{0,99}$/;
+const SHA = /^[0-9a-f]{40}$/;
+
+const id = (v) => (typeof v === "string" && ID.test(v) && !v.includes("..") ? v : null);
+const finite = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+
+function costOf(u) {
+  const total = finite(u?.cost?.total);
+  if (total === null) return { usd: null, source: "unknown" };
+  if (u.cost.totalFromProvider === true) return { usd: total, source: "reported" };
+  // A catalogue with no price for the model makes pi write 0. That is not a
+  // cost anyone reported, so it is unknown rather than free.
+  if (total > 0) return { usd: total, source: "estimate" };
+  return { usd: null, source: "unknown" };
+}
+
+/** Sum per-call costs: any unknown makes the total unknown; any estimate makes it an estimate. */
+function sumCosts(costs) {
+  if (!costs.length || costs.some((c) => c.source === "unknown" || c.usd === null)) return { usd: null, source: "unknown" };
+  const usd = costs.reduce((s, c) => s + c.usd, 0);
+  return { usd, source: costs.every((c) => c.source === "reported") ? "reported" : "estimate" };
+}
+
+function parseLines(text) {
+  const out = [];
+  for (const line of String(text ?? "").split("\n")) {
+    const l = line.replace(/\r$/, "").trim();
+    if (!l) continue;
+    try { const v = JSON.parse(l); if (v && typeof v === "object") out.push(v); } catch { /* not a record */ }
+  }
+  return out;
+}
+
+// Session entries are `message`; --mode json repeats each message in
+// turn_end/agent_end, so only `message_end` counts there.
+function assistantMessages(records) {
+  return records.filter((r) => (r.type === "message" || r.type === "message_end") && r.message?.role === "assistant").map((r) => r.message);
+}
+
+/**
+ * Usage, served model and cost from pi's session JSONL or --mode json events.
+ * Returns only allowlisted ids and numbers; message content and error text are
+ * never part of the result.
+ */
+function usageFromPiSession(text) {
+  const records = parseLines(text);
+  const messages = assistantMessages(records).filter((m) => m.stopReason !== "pending");
+  const extra = records.filter((r) => ["usage", "compaction", "branch_summary"].includes(r.type) && r.usage && typeof r.usage === "object");
+  const usages = [...messages.map((m) => m.usage), ...extra.map((r) => r.usage)].filter((u) => u && typeof u === "object");
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  for (const u of usages) {
+    tokens.input += count(u.input); tokens.output += count(u.output);
+    tokens.cacheRead += count(u.cacheRead); tokens.cacheWrite += count(u.cacheWrite); tokens.total += count(u.totalTokens);
+  }
+  // A call that errored before any tokens moved costs nothing to judge; it is
+  // left out of the sum so it cannot turn a known total unknown on its own.
+  const billed = usages.filter((u) => count(u.totalTokens) > 0 || finite(u?.cost?.total) > 0 || u?.cost?.totalFromProvider === true);
+  // A response that errored before any token moved was served by no model.
+  const answered = messages.filter((m) => !(["error", "aborted"].includes(m.stopReason) && !count(m.usage?.totalTokens)));
+  const served = [...new Set(answered.map((m) => id(m.responseModel) || id(m.model)).filter(Boolean))];
+  const last = messages.at(-1);
+  return {
+    calls: messages.length,
+    servedModel: served.length === 1 ? served[0] : served.length ? served.at(-1) : null,
+    servedModels: served,
+    provider: id(last?.provider),
+    api: id(last?.api),
+    endpoint: null,
+    tokens,
+    cost: sumCosts(billed.map(costOf)),
+  };
+}
+
+/**
+ * The failure class the session shows, or null when its last response ended
+ * cleanly. The provider's error text is read here and discarded.
+ */
+function outcomeFromPiSession(text) {
+  const last = assistantMessages(parseLines(text)).filter((m) => m.stopReason !== "pending").at(-1);
+  if (!last) return null;
+  if (last.stopReason === "aborted") return "timeout";
+  if (last.stopReason === "error") return classifyFailure({ text: String(last.errorMessage ?? "") }).class;
+  return null;
+}
+
+/** The newest *.jsonl pi wrote under a --session-dir, or null. Bounded and symlink-free. */
+function readPiSessionDir(dir) {
+  const found = [];
+  const walk = (d, depth) => {
+    let entries;
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory() && depth < 3) walk(p, depth + 1);
+      else if (e.isFile() && e.name.endsWith(".jsonl")) found.push(p);
+    }
+  };
+  walk(dir, 0);
+  const newest = found.map((p) => ({ p, s: fs.lstatSync(p) })).filter((f) => f.s.isFile() && f.s.size <= MAX_SESSION_BYTES)
+    .sort((a, b) => b.s.mtimeMs - a.s.mtimeMs)[0];
+  return newest ? { path: newest.p, text: fs.readFileSync(newest.p, "utf8") } : null;
+}
+
+/**
+ * One attempt, reduced to allowlisted fields. Also the reader for untrusted
+ * ledger files (the gate), so it accepts anything and keeps only what passes.
+ */
+function normalizeAttempt(a = {}) {
+  const u = a.usage && typeof a.usage === "object" ? a.usage : {};
+  const servedModels = (Array.isArray(a.servedModels) ? a.servedModels : u.servedModels || []).map(id).filter(Boolean).slice(0, 10);
+  const servedModel = id(a.servedModel !== undefined ? a.servedModel : u.servedModel);
+  const requestedModel = id(a.requestedModel);
+  const cost = a.cost ?? u.cost;
+  const source = COST_SOURCES.includes(cost?.source) ? cost.source : "unknown";
+  const usd = source === "unknown" ? null : finite(cost?.usd);
+  const t = a.tokens ?? u.tokens ?? {};
+  const elapsed = finite(typeof a.elapsedMs === "number" ? a.elapsedMs : NaN);
+  const all = servedModels.length ? servedModels : servedModel ? [servedModel] : [];
+  return {
+    lens: typeof a.lens === "string" && KEY.test(a.lens) ? a.lens : null,
+    lensName: typeof a.lensName === "string" && NAME.test(a.lensName) ? a.lensName : null,
+    attempt: Number.isSafeInteger(a.attempt) && a.attempt > 0 ? a.attempt : 1,
+    reviewer: REVIEWERS.includes(a.reviewer) ? a.reviewer : null,
+    requestedModel,
+    servedModel,
+    servedModels: all,
+    mismatch: requestedModel && all.length ? all.some((m) => m !== requestedModel) : null,
+    provider: id(a.provider !== undefined ? a.provider : u.provider),
+    api: id(a.api !== undefined ? a.api : u.api),
+    endpoint: id(a.endpoint !== undefined ? a.endpoint : u.endpoint),
+    elapsedMs: elapsed === null ? null : Math.round(elapsed),
+    tokens: { input: count(t.input), output: count(t.output), cacheRead: count(t.cacheRead), cacheWrite: count(t.cacheWrite), total: count(t.total) },
+    cost: { usd: usd === null ? null : usd, source: usd === null ? "unknown" : source },
+    outcome: OUTCOMES.includes(a.outcome) ? a.outcome : "unknown",
+  };
+}
+
+/** An in-memory ledger. record() numbers attempts per lens, so N per lens is normal. */
+function createLedger() {
+  const rows = [];
+  return {
+    record(input) {
+      const lens = input?.lens;
+      const attempt = rows.filter((r) => r.lens === lens).length + 1;
+      const row = normalizeAttempt({ ...input, attempt });
+      rows.push(row);
+      return row;
+    },
+    attempts: () => rows.map((r) => ({ ...r })),
+    forLens: (lens) => rows.filter((r) => r.lens === lens).map((r) => ({ ...r })),
+  };
+}
+
+function summarizeLedger(attempts) {
+  const rows = (attempts || []).map(normalizeAttempt);
+  return {
+    attempts: rows.length,
+    failed: rows.filter((r) => r.outcome !== "ok").length,
+    mismatches: rows.filter((r) => r.mismatch === true).length,
+    elapsedMs: rows.every((r) => r.elapsedMs !== null) ? rows.reduce((s, r) => s + r.elapsedMs, 0) : null,
+    cost: sumCosts(rows.map((r) => r.cost)),
+  };
+}
+
+/** Plain console lines for the local runners. Every value is already allowlisted. */
+function ledgerLines(attempts) {
+  const rows = (attempts || []).map(normalizeAttempt);
+  if (!rows.length) return [];
+  const t = summarizeLedger(rows);
+  const cost = t.cost.usd === null ? "unknown" : `$${t.cost.usd.toFixed(6)} (${t.cost.source})`;
+  const lines = [`Attempt ledger: ${t.attempts} attempt(s), cost ${cost}`];
+  for (const r of rows.filter((x) => x.mismatch)) {
+    lines.push(`  ! ${r.lensName || r.lens} attempt ${r.attempt}: served ${r.servedModels.join(", ")}, requested ${r.requestedModel}`);
+  }
+  return lines;
+}
+
+/**
+ * Ledger files the lens jobs uploaded, for the gate. Display only: anything
+ * unreadable, for another commit, or failing validation is skipped.
+ */
+function readLedgerDir(dir, { headSha } = {}) {
+  let names;
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort(); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    try {
+      const file = path.join(dir, n);
+      const st = fs.lstatSync(file);
+      if (!st.isFile() || st.size > 256 * 1024) continue;
+      const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!doc || doc.version !== LEDGER_VERSION || !Array.isArray(doc.attempts)) continue;
+      if (headSha && doc.headSha !== headSha) continue;
+      for (const a of doc.attempts.slice(0, 50)) if (out.length < MAX_ATTEMPTS) out.push(normalizeAttempt(a));
+    } catch { /* skipped: display only */ }
+  }
+  return out;
+}
+
+/**
+ * CI lens job step (action.yml "Record attempt ledger"). Writes
+ * <LEDGER_DIR>/<lens>.json for the gate and a collapsed table to this job's
+ * summary. Never fails the job: the post step already decided it.
+ */
+async function run({ core, env }) {
+  try {
+    const lens = KEY.test(env.LENS_KEY || "") ? env.LENS_KEY : null;
+    if (!lens) { core.warning("attempt ledger: no valid LENS_KEY; nothing recorded"); return; }
+    let text = "";
+    if (env.SESSION_JSONL_PATH) {
+      try {
+        const st = fs.lstatSync(env.SESSION_JSONL_PATH);
+        if (st.isFile() && st.size <= MAX_SESSION_BYTES) text = fs.readFileSync(env.SESSION_JSONL_PATH, "utf8");
+      } catch { /* no session: unknown */ }
+    }
+    const usage = usageFromPiSession(text);
+    let outcome = "ok";
+    if (env.POST_OUTCOME !== "success") {
+      // The session says why the call failed; a clean session whose review the
+      // post step rejected is invalid output; nothing at all is unknown.
+      outcome = outcomeFromPiSession(text) || (usage.calls && env.PI_OUTCOME === "success" ? "invalid_output" : "unknown");
+    }
+    const seconds = Number(env.DURATION_SECONDS);
+    const ledger = createLedger();
+    ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: env.MODEL, usage,
+      elapsedMs: Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined, outcome });
+    const headSha = SHA.test(env.HEAD_SHA || "") ? env.HEAD_SHA : null;
+    const attempts = ledger.attempts();
+    if (env.LEDGER_DIR) writeOutput(path.join(env.LEDGER_DIR, `${lens}.json`), JSON.stringify({ version: LEDGER_VERSION, headSha, attempts }, null, 2) + "\n");
+    const { renderLedger } = require("./findings-report.cjs");
+    await core.summary.addRaw(renderLedger(attempts).join("\n") + "\n").write();
+  } catch (e) {
+    core.warning(`attempt ledger could not be recorded: ${e.message}`);
+  }
+}
+
+module.exports = {
+  LEDGER_VERSION, OUTCOMES, COST_SOURCES,
+  usageFromPiSession, outcomeFromPiSession, readPiSessionDir,
+  normalizeAttempt, createLedger, summarizeLedger, ledgerLines, readLedgerDir, run,
+};

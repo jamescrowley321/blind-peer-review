@@ -29,7 +29,7 @@
 // is the same escape hatch as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,6 +46,8 @@ import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 import { localModelChooser } from "./presets.mjs";
+import ledgerTools from "./attempt-ledger.cjs";
+const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -172,6 +174,8 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 const forward = (sig) => { for (const child of live) child.kill(sig); };
 for (const sig of SIGNALS) process.once(sig, forward);
 
+const attempts = new Map(); // key -> { elapsedMs, usage } for the attempt ledger (#213)
+
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
 let sandbox;
@@ -188,13 +192,13 @@ const piEnv = sandbox.env(process.env);
 // contract as the spawnSync call it replaces: the prompt on stdin, stdout and
 // stderr collected (64 MiB cap each), `error` set if pi could not be run.
 const MAX_BUFFER = 64 * 1024 * 1024;
-function runPi(input, model) {
+function runPi(input, model, sessionDir) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
     // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
     // would otherwise be able to turn retries or compaction back on.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, "--no-approve"], {
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, "--no-approve", "--session-dir", sessionDir], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     live.add(child);
@@ -257,7 +261,13 @@ async function reviewLens(key, log) {
   ].join("\n");
 
   log(`── ${name} ──`);
-  const res = await runPi(prompt, models.modelFor(key));
+  // A private session dir, read for the attempt ledger and then removed: pi's
+  // session holds the served model and the cost (#213).
+  const sessionDir = mkdtempSync(join(OUT, ".pi-session-"));
+  const started = performance.now();
+  const res = await runPi(prompt, models.modelFor(key), sessionDir);
+  attempts.set(key, { elapsedMs: performance.now() - started, usage: usageFromPiSession(readPiSessionDir(sessionDir)?.text) });
+  rmSync(sessionDir, { recursive: true, force: true });
   if (res.error) {
     log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
     diagnose(name, res.error.message);
@@ -334,11 +344,17 @@ for (const v of verdicts) {
   const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX)`;
   console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
+const ledger = createLedger();
+for (const v of verdicts) {
+  if (attempts.has(v.key)) ledger.record({ lens: v.key, lensName: v.name, reviewer: "pi", requestedModel: models.modelFor(v.key), ...attempts.get(v.key),
+    outcome: v.state === "FAILED" ? v.failure?.class || "unknown" : "ok" });
+}
+for (const line of ledgerLines(ledger.attempts())) console.log(line);
 const blocked = verdicts.filter((v) => v.state !== "PASS");
 // A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
 const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall);
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts() });
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }

@@ -46,9 +46,27 @@ export function mergeArchive(archiveFile, freshFile) {
   return changed;
 }
 
+/**
+ * The one public source this cycle harvests. Checked before any harvest starts,
+ * so a bad config fails in a second rather than after the whole GitHub pass.
+ * One source means one owner; the ledger names repos owner/name.
+ */
+export function publicSource(cfg) {
+  if (!Array.isArray(cfg?.sources)) throw new Error("corpus config has no sources array");
+  const pub = cfg.sources.filter((s) => s.visibility === "public");
+  if (pub.length !== 1) throw new Error(`expected exactly one public source, got ${pub.length}`);
+  return pub[0];
+}
+
 function main(argv) {
   const arg = (k, d = null) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
   const home = arg("--home", join(homedir(), ".local", "share", "review-insights"));
+  // Validate the GitHub config before any harvesting, local or remote.
+  const skipGithub = argv.includes("--skip-github");
+  const config = skipGithub ? null : arg("--config");
+  if (!skipGithub && !config) throw new Error("Use --config <corpus-config.json> or --skip-github");
+  const cfg = config ? JSON.parse(readFileSync(config, "utf8")) : null;
+  const pub = cfg ? publicSource(cfg) : null;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const run = join(home, "runs", stamp);
   const archive = join(home, "archive");
@@ -63,21 +81,16 @@ function main(argv) {
   console.error(`   ${added} local runs added or updated in the archive`);
 
   let github = null;
-  if (!argv.includes("--skip-github")) {
-    const config = arg("--config");
-    if (!config) throw new Error("Use --config <corpus-config.json> or --skip-github");
+  if (pub) {
+    // Redirect the source's output into this run so the corpus config stays untouched.
+    const source = { ...pub, out: join(run, "harvest", pub.name) };
     console.error("2/4 harvest GitHub PRs (evals/corpus/harvest.mjs)");
-    // Redirect every source's output into this run so the corpus config stays untouched.
-    const cfg = JSON.parse(readFileSync(config, "utf8"));
     const cycleConfig = join(run, "corpus-config.json");
-    writeFileSync(cycleConfig, JSON.stringify({ ...cfg, sources: cfg.sources.filter((s) => s.visibility === "public").map((s) => ({ ...s, out: join(run, "harvest", s.name) })) }));
+    writeFileSync(cycleConfig, JSON.stringify({ ...cfg, sources: [source] }));
     execFileSync(process.execPath, [join(HERE, "..", "corpus", "harvest.mjs"), "--config", cycleConfig], { stdio: ["ignore", "inherit", "inherit"] });
     console.error("3/4 build GitHub ledger and git outcomes");
-    const sources = JSON.parse(readFileSync(cycleConfig, "utf8")).sources;
-    // One public source (one owner) per cycle; the ledger names repos owner/name.
-    if (sources.length !== 1) throw new Error(`expected exactly one public source, got ${sources.length}`);
     github = join(run, "github");
-    node("ledger-github.mjs", ["--harvest", sources[0].out, "--out", github, "--repo-owner", sources[0].owner, "--cache", join(archive, "compare-cache")]);
+    node("ledger-github.mjs", ["--harvest", source.out, "--out", github, "--repo-owner", source.owner, "--cache", join(archive, "compare-cache")]);
   }
 
   const sample = arg("--classify-sample");

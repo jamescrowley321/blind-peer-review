@@ -57,6 +57,7 @@ Outcomes are **evidence, not ground truth**. Every report says which signal it i
 | `untouched` | GitHub + git | The file didn't change after the review, even though later commits landed. Probably dismissed. |
 | `reraised` | GitHub | The same lens raised a matching finding in a later round. It wasn't fixed (or the fix didn't satisfy the lens). |
 | `final_unaddressed` | GitHub | Raised on the final head; nothing followed it. If the PR merged, the finding shipped unaddressed. |
+| `unknown` | GitHub | No reviewed SHA, no location, a failed compare, or a PR with more than 100 commits (the harvest's cap, so the final head isn't known). |
 | `touched_weak` / `untouched_weak` | transcripts | Some later edit in the session tree mentioned the file. **Weak.** Agents edit through Bash as often as through Edit, and they delegate fixes, so this over- and under-counts. Never use it for decisions on its own. |
 
 ### The taxonomy (classify)
@@ -69,7 +70,7 @@ Each finding gets three labels from a frozen prompt (its hash is stored with eve
 
 Acceptance-criterion passes reported as findings (`AC-n [PASS]: ...`) are labelled deterministically (`isAcPass`) and not sent to the model.
 
-Run classification on a **deterministic sample** (`--sample N --seed S`) rather than everything. Proportions stabilise at a few hundred labels, and the sample is reproducible. Labels accumulate in the archive, and reruns skip ids already labelled.
+Run classification on a **deterministic sample** (`--sample N --seed S`) rather than everything; labelling the whole ledger needs an explicit `--all`. `--max-cost-usd` stops the run once the reported cost reaches the ceiling, and a run where any batch failed exits non-zero (rerun to resume). Proportions stabilise at a few hundred labels, and the sample is reproducible. Labels accumulate in the archive, and reruns skip ids already labelled.
 
 Before trusting the labels for a decision, hand-label 50 of them blind and measure agreement. This is the same discipline as `docs/superpowers/specs/2026-10-15-review-corpus-design.md` §5.
 
@@ -115,5 +116,7 @@ Transcripts and PRs include private repositories. Everything the pipeline writes
 
 - **Outcome is inferred.** A `changed` finding might have been fixed for another reason; an `untouched` one might have been wrong *or* deferred to a follow-up PR.
 - **Local outcome is weak.** See the table above. The fix is to have the orchestrating session record its adjudication (fixed / dismissed + reason) in a machine-readable line, which would make local outcome as strong as GitHub's. That's a proposed change to `skills/check`.
+- **Merges from the base branch.** The compare runs from the reviewed head to the final head, so when main is merged into the PR in between, files main changed can count as `changed` / `file_only`. Those rows carry the `merge_in_range` flag; filter on it when the addressed rate matters. (Compares cached before the flag existed don't record it.)
+- **Some formats are recognised by their text alone.** Local per-lens posts, summary comments and lens JSON pastes have no fixed author, so anyone who can comment on a public PR can post text in those formats and it is counted. Each GitHub row records the comment's `author`; check it before acting on a surprising triage item.
 - **Harvest gaps.** `evals/corpus/harvest.mjs` stops a repo on any API error and marks it `incomplete`. Re-run it for those repos.
 - **Lens names drifted.** Historical names are folded via `LENS_ALIASES` in `ledger-github.mjs`. Add new aliases there when a lens is renamed.

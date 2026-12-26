@@ -246,3 +246,83 @@ test("outcome edge cases: range locations, rounds without a SHA, basename-only e
 test("lensRuns yields nothing when the projects directory does not exist", () => {
   assert.deepEqual([...lensRuns(join(tmpdir(), "no-such-projects-dir-" + Date.now()))], []);
 });
+
+test("sample is deterministic per seed, caps at n, and promptSha256 is stable", async () => {
+  const { sample, promptSha256 } = await import("./classify.mjs");
+  const rows = Array.from({ length: 50 }, (_, i) => ({ id: `id${i}` }));
+  const ids = (r) => r.map((x) => x.id);
+  assert.deepEqual(ids(sample(rows, 10, "1")), ids(sample([...rows].reverse(), 10, "1")));
+  assert.notDeepEqual(ids(sample(rows, 50, "1")), ids(sample(rows, 50, "2")));
+  assert.equal(sample(rows, 10, "1").length, 10);
+  assert.equal(sample(rows, 500, "1").length, 50);
+  assert.match(promptSha256(), /^[0-9a-f]{64}$/);
+  assert.equal(promptSha256(), promptSha256());
+});
+
+test("positiveInt rejects zero, negatives and non-numbers", async () => {
+  const { positiveInt } = await import("./classify.mjs");
+  assert.equal(positiveInt("40", "--batch"), 40);
+  for (const bad of ["0", "-3", "abc", "1.5", ""]) assert.throws(() => positiveInt(bad, "--batch"), /--batch/);
+});
+
+test("runBatches counts failures, sums cost and stops at the cost ceiling", async () => {
+  const { runBatches } = await import("./classify.mjs");
+  const todo = Array.from({ length: 5 }, (_, i) => ({ id: `id${i}` }));
+  const appended = [];
+  let n = 0;
+  const call = (batch) => { if (n++ === 1) throw new Error("auth expired"); return { labels: batch.map((f) => ({ id: f.id })), costUsd: 0.5 }; };
+  const r = runBatches(todo, 2, { call, append: (ls) => appended.push(...ls), log: () => {} });
+  assert.deepEqual(r, { batches: 3, failed: 1, labelled: 3, costUsd: 1, stoppedAtCap: false });
+  assert.deepEqual(appended.map((l) => l.id), ["id0", "id1", "id4"]);
+  const capped = runBatches(todo, 2, { call: (b) => ({ labels: b.map((f) => ({ id: f.id })), costUsd: 1 }), append: () => {}, log: () => {}, maxCostUsd: 1.5 });
+  assert.equal(capped.batches, 2);
+  assert.equal(capped.stoppedAtCap, true);
+});
+
+test("publicSource validates the corpus config before any harvest", async () => {
+  const { publicSource } = await import("./run.mjs");
+  assert.throws(() => publicSource({}), /sources/);
+  assert.throws(() => publicSource({ sources: [{ visibility: "private", name: "p" }] }), /exactly one public source/);
+  assert.throws(() => publicSource({ sources: [{ visibility: "public", name: "a" }, { visibility: "public", name: "b" }] }), /exactly one public source/);
+  assert.deepEqual(publicSource({ sources: [{ visibility: "public", name: "a", owner: "o" }, { visibility: "private", name: "p" }] }), { visibility: "public", name: "a", owner: "o" });
+});
+
+test("snapshotRows does not trust the last commit of a truncated commit list as the final head", () => {
+  const snapshot = { number: 1, state: "MERGED", mergedAt: "x", flags: ["commits_truncated"], commits: ["h1"], rounds: [
+    { headSha: "h1", reviewedAt: "1", outputs: [{ kind: "inline", lens: "Cold Read", path: "a.js", line: 1, body: "[MUST FIX] bad thing" }] },
+  ] };
+  assert.equal(snapshotRows(snapshot, { repo: "o/r", compare: () => [] }).rows[0].outcome, "unknown");
+});
+
+test("parseMarkdownFindings drops the lens at a heading that names no lens", async () => {
+  const { parseMarkdownFindings } = await import("./ledger-github.mjs");
+  const body = "## Cold Read\n### MUST FIX\n- `a.js:1` null deref\n## Other notes\n### SHOULD FIX\n- `b.js:2` stale doc";
+  assert.deepEqual(parseMarkdownFindings(body).map((f) => f.lens ?? null), ["Cold Read", null]);
+});
+
+test("roundFindings reads JSON-envelope findings and keeps the inline copy of a duplicate", () => {
+  const round = { outputs: [
+    { kind: "inline", lens: "Edge Cases", path: "a.js", line: 3, body: "[MUST FIX] crash on empty list\n\nFix: guard" },
+    { kind: "comment", lens: "Edge Cases", author: "someone", body: "{}", findings: [
+      { severity: "MUST FIX", location: "a.js:3", detail: "crash on empty list", recommendation: "guard" },
+      { severity: "SHOULD FIX", location: "b.js:9", detail: "retry has no cap &amp; no backoff", recommendation: "cap it" },
+    ] },
+  ] };
+  const rows = roundFindings(round);
+  assert.deepEqual(rows.map((r) => [r.via, r.severity, r.location]), [["inline", "MUST FIX", "a.js:3"], ["json", "SHOULD FIX", "b.js:9"]]);
+  assert.equal(rows[1].detail, "retry has no cap & no backoff");
+  assert.equal(rows[1].lens, "edge_case");
+  assert.equal(rows[1].author, "someone");
+});
+
+test("snapshotRows flags rounds whose compare range includes a merge commit", () => {
+  const snapshot = { number: 1, state: "MERGED", mergedAt: "x", commits: ["h1", "h2"], rounds: [
+    { headSha: "h1", reviewedAt: "1", flags: [], outputs: [{ kind: "inline", lens: "Cold Read", path: "a.js", line: 1, body: "[MUST FIX] bad thing" }] },
+  ] };
+  const merged = snapshotRows(snapshot, { repo: "o/r", compare: () => ({ files: [{ filename: "a.js", patch: "@@ -1,2 +1,2 @@" }], merged: true }) }).rows[0];
+  assert.equal(merged.outcome, "changed");
+  assert.ok(merged.flags.includes("merge_in_range"));
+  const plain = snapshotRows(snapshot, { repo: "o/r", compare: () => [{ filename: "a.js", patch: "@@ -1,2 +1,2 @@" }] }).rows[0];
+  assert.equal(plain.outcome, "changed");
+  assert.ok(!plain.flags.includes("merge_in_range"));
+});

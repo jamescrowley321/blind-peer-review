@@ -11,7 +11,7 @@
 | | |
 |---|---|
 | PRs scanned / with review output | 1,353 / 497 |
-| Findings (deduped across inline, JSON, rendered and markdown copies) | 5,573: 672 MUST FIX · 2,178 SHOULD FIX · 2,709 NITPICK |
+| Findings (deduped across inline, JSON, rendered and markdown copies) | 5,573: 672 MUST FIX · 2,178 SHOULD FIX · 2,709 NITPICK · 14 posted with a non-standard severity (8 PASS, 4 PARTIAL, 2 SCOPE CREEP) |
 | Window | 2026-03-27 → 2026-11-28 |
 | Cycle run | `runs/2026-11-28-first` in the local archive (not committed); GitHub sources filtered to `visibility: public` by `run.mjs` |
 | Labelled with the taxonomy (deterministic sample, Sonnet via `claude -p`) | 447 public findings |

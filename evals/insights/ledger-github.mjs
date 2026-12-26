@@ -11,7 +11,9 @@
 //   untouched  the file did not change after the review.
 //   reraised   the same lens raised a matching finding in a later round.
 //   final_unaddressed  raised on the PR's final head; nothing followed it.
-//   unknown    no reviewed SHA, no location, or the compare failed.
+//   unknown    no reviewed SHA, no location, the compare failed, or the
+//              commit list was truncated (final head not known).
+// A round whose compare range contains a merge commit is flagged merge_in_range.
 // Compare results are cached under <out>/compare-cache so reruns are free.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -93,7 +95,8 @@ export function parseMarkdownFindings(body) {
     if (/^#{1,6}\s/.test(line)) {
       flush(); sev = null;
       const name = line.replace(/^#+\s*/, "").replace(/\*\*/g, "").replace(/^(?:Review:|Blind peer review\s*—)\s*/i, "").trim();
-      if (canonicalLens(name) !== "other") lens = name;
+      // A heading that names no lens ends the previous lens's section.
+      lens = canonicalLens(name) !== "other" ? name : null;
       continue;
     }
     const tagged = line.match(/^\s*[-*]\s*\*\*(MUST FIX|SHOULD FIX|NITPICK)\*\*\s*(.*)$/i);
@@ -142,34 +145,34 @@ const topicKey = (lens, f) => `${lens}|${(f.location ?? "").split(":")[0]}|${f.d
 export function roundFindings(round) {
   const seen = new Set();
   const rows = [];
-  const add = (lens, f, via) => {
+  const add = (lens, f, via, author) => {
     const lensId = canonicalLens(lens);
     const key = `${lensId}|${fingerprint(f)}`;
     if (seen.has(key) || !f.detail) return;
     seen.add(key);
-    rows.push({ lens: lensId, lensName: lens, via, ...f });
+    rows.push({ lens: lensId, lensName: lens, via, author: author ?? null, ...f });
   };
   // Most structured first, so duplicates resolve to the richest copy.
   for (const o of round.outputs) {
     if (o.kind === "inline") {
       const p = parseInline(o.body);
-      if (p) add(o.lens, { ...p, location: o.path ? `${o.path}${o.line ? `:${o.line}` : ""}` : null }, "inline");
+      if (p) add(o.lens, { ...p, location: o.path ? `${o.path}${o.line ? `:${o.line}` : ""}` : null }, "inline", o.author);
     }
   }
   for (const o of round.outputs) {
-    for (const f of o.findings ?? []) add(o.lens ?? f.lens, { severity: f.severity, location: f.location ?? null, detail: decode(f.detail ?? ""), recommendation: decode(f.recommendation ?? "") }, "json");
+    for (const f of o.findings ?? []) add(o.lens ?? f.lens, { severity: f.severity, location: f.location ?? null, detail: decode(f.detail ?? ""), recommendation: decode(f.recommendation ?? "") }, "json", o.author);
   }
   for (const o of round.outputs) {
     if (o.kind === "inline") continue;
     const lens = o.lens ?? decode(o.body).match(/^##\s+(.+)$/m)?.[1];
-    for (const f of parseRendered(o.body)) add(lens, f, "rendered");
+    for (const f of parseRendered(o.body)) add(lens, f, "rendered", o.author);
   }
   for (const o of round.outputs) {
     if (o.kind === "inline" || o.findings) continue;
     const body = decode(o.body);
     const heading = body.match(/^#{2,3}\s+(?:Review:\s*|Blind peer review\s*—\s*)(.+)$/m)?.[1] ?? null;
     const outputLens = o.lens ?? (canonicalLens(heading) !== "other" ? heading : null);
-    for (const { lens: sectionLens, ...f } of parseMarkdownFindings(body)) add(findingLens(f.detail) ?? sectionLens ?? outputLens, f, "markdown");
+    for (const { lens: sectionLens, ...f } of parseMarkdownFindings(body)) add(findingLens(f.detail) ?? sectionLens ?? outputLens, f, "markdown", o.author);
   }
   return rows;
 }
@@ -213,7 +216,9 @@ function compareFiles(repo, base, head, cacheDir) {
   }
   let files = null;
   try {
-    const raw = execFileSync("gh", ["api", `repos/${repo}/compare/${base}...${head}`, "--jq", "[.files[] | {filename, previous_filename, patch}]"], { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "ignore"] });
+    // `merged`: a merge commit in the range means files from the base branch
+    // can show up as changed, so outcomes for that round are flagged.
+    const raw = execFileSync("gh", ["api", `repos/${repo}/compare/${base}...${head}`, "--jq", "{files: [.files[] | {filename, previous_filename, patch}], merged: any(.commits[]; (.parents | length) > 1)}"], { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "ignore"] });
     files = JSON.parse(raw);
   } catch {
     return null; // transient (network, rate limit) or gone (force-pushed SHA): never cache a failure
@@ -225,12 +230,16 @@ function compareFiles(repo, base, head, cacheDir) {
 export function snapshotRows(snapshot, { repo, compare = () => null }) {
   const rows = [];
   const runs = [];
-  const finalHead = snapshot.commits?.at(-1) ?? null;
+  // The harvest fetches at most 100 commits; past that the last one is not the head.
+  const finalHead = snapshot.flags?.includes("commits_truncated") ? null : snapshot.commits?.at(-1) ?? null;
   const rounds = [...snapshot.rounds].sort((a, b) => String(a.reviewedAt).localeCompare(String(b.reviewedAt)));
   const later = rounds.map((_, i) => new Set(rounds.slice(i + 1).flatMap((r) => roundFindings(r).map((f) => topicKey(f.lens, f)))));
   rounds.forEach((round, i) => {
     // [] = reviewed the final head (nothing followed); null = can't tell (no SHA).
-    const files = !round.headSha || !finalHead ? null : round.headSha === finalHead ? [] : compare(repo, round.headSha, finalHead);
+    const cmp = !round.headSha || !finalHead ? null : round.headSha === finalHead ? [] : compare(repo, round.headSha, finalHead);
+    // Older cache entries are a bare file list; newer ones also say whether the range has a merge.
+    const files = Array.isArray(cmp) || cmp === null ? cmp : cmp.files;
+    const flags = [...(round.flags ?? []), ...(cmp?.merged ? ["merge_in_range"] : [])];
     for (const o of round.outputs) {
       const footer = o.kind !== "inline" ? parseFooter(o.body) : null;
       if (footer) runs.push({ source: "github", repo, pr: snapshot.number, round: i, lens: canonicalLens(o.lens), ...footer, at: o.createdAt });
@@ -247,7 +256,7 @@ export function snapshotRows(snapshot, { repo, compare = () => null }) {
         finalRound: i === rounds.length - 1,
         reviewedAt: round.reviewedAt,
         headSha: round.headSha,
-        flags: round.flags,
+        flags,
         ...f,
         // A finding in the last round was never followed by more commits: if the
         // PR merged anyway, it shipped unaddressed (overridden or a false positive).

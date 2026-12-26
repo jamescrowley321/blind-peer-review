@@ -58,6 +58,8 @@ export function loadLedger({ local, github }) {
       detail: f.detail,
       recommendation: f.recommendation,
       outcome: f.outcome,
+      author: f.author ?? null,
+      flags: f.flags ?? [],
     });
   }
   for (const r of rows) {

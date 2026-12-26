@@ -30,7 +30,7 @@ export const blocked = (v) => /^(BLOCK|FAILED|FAIL|REQUEST_CHANGES|CHANGES_REQUE
 export function triageQueue(rows) {
   return rows
     .filter((r) => r.source === "github" && r.prState === "merged" && r.severity === "MUST FIX" && ["untouched", "final_unaddressed"].includes(r.outcome) && !r.acPass)
-    .map((r) => ({ id: r.id, pr: r.scope, lens: r.lens, location: r.location, detail: r.detail.slice(0, 400), quality: r.quality ?? null, severityFit: r.severityFit ?? null, verdict: null /* fill: false_positive | escaped_defect | deferred */ }));
+    .map((r) => ({ id: r.id, pr: r.scope, lens: r.lens, author: r.author ?? null, location: r.location, detail: r.detail.slice(0, 400), quality: r.quality ?? null, severityFit: r.severityFit ?? null, verdict: null /* fill: false_positive | escaped_defect | deferred */ }));
 }
 
 export function metrics({ rows, labels, localRuns, githubRuns, prs }) {

@@ -22,8 +22,8 @@
 //   {
 //     "name": "<name>",                       // must equal the file name
 //     "summary": "<one line>",
-//     "default_model": "<slug>",
-//     "lens_models": { "<lens>": "<slug>" },   // a string per lens; #212 widens this to a list
+//     "default_model": "<slug>" | ["<slug>", ...],
+//     "lens_models": { "<lens>": "<slug>" | ["<slug>", ...] },   // a fallback chain (#212)
 //     "models_config": { "providers": { "openrouter": { "modelOverrides": { ... } } } },
 //     "evidence": { "<slug>": { "results": ["evals/results/.../<run>.json"], "zdr": "<what is known about its ZDR / data-policy routing>" } }
 //   }
@@ -38,6 +38,7 @@ import { randomBytes } from "node:crypto";
 
 import { validateModelsConfig, overriddenModelIds } from "./models-config.mjs";
 import { readRegistry } from "./lens-matrix.mjs";
+import { parseModelChain } from "./lens-chain.mjs";
 
 export const PRESET_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const KEYS = ["name", "summary", "default_model", "lens_models", "models_config", "evidence"];
@@ -101,20 +102,30 @@ export function validatePreset(p, { names, catalogue }) {
     if (!KEYS.includes(k)) throw new Error(`${where}: unknown key '${k}' (allowed: ${KEYS.join(", ")})`);
   }
   if (typeof p.name !== "string" || !PRESET_NAME.test(p.name)) throw new Error(`${where}: 'name' must be a preset slug`);
-  if (typeof p.default_model !== "string" || !p.default_model.trim()) {
-    throw new Error(`${where}: default_model must be a non-empty model slug`);
-  }
+  // A model is a slug or a fallback chain of them (#212); a string stays a
+  // string, so a one-model preset reads as it always did.
+  // A JSON string is one slug, a JSON array is a chain; the comma form is only
+  // the text that lens-matrix parses.
+  const model = (v, field) => {
+    if (typeof v === "string") {
+      const chain = parseModelChain(v, `${where}: ${field}`);
+      if (chain.length !== 1) throw new Error(`${where}: ${field} must be one model slug, or a JSON list for a chain`);
+      return chain[0];
+    }
+    if (!Array.isArray(v)) throw new Error(`${where}: ${field} must be a model slug or a list of them`);
+    const chain = parseModelChain(v, `${where}: ${field}`);
+    if (!chain.length) throw new Error(`${where}: ${field} must name at least one model`);
+    return chain;
+  };
+  const dm = model(p.default_model, "default_model");
   const lensModels = p.lens_models ?? {};
-  if (!isObj(lensModels)) throw new Error(`${where}: lens_models must be an object of <lens>: <model>`);
+  if (!isObj(lensModels)) throw new Error(`${where}: lens_models must be an object of <lens>: <model or list>`);
   const lm = {};
-  for (const [lens, model] of Object.entries(lensModels)) {
+  for (const [lens, m] of Object.entries(lensModels)) {
     if (RESERVED.has(lens) || !own(names, lens)) {
       throw new Error(`${where}: lens_models names an unknown lens: ${lens} (known: ${Object.keys(names).join(", ")})`);
     }
-    if (typeof model !== "string" || !model.trim()) {
-      throw new Error(`${where}: lens_models.${lens} must be one model slug`);
-    }
-    lm[lens] = model.trim();
+    lm[lens] = model(m, `lens_models.${lens}`);
   }
   if (!isObj(p.models_config)) throw new Error(`${where}: models_config must be an object`);
   let config;
@@ -133,7 +144,7 @@ export function validatePreset(p, { names, catalogue }) {
       throw new Error(`${where}: ${id} sets sort by price, which disables Auto Exacto tool-call routing; presets must not sort by price`);
     }
   }
-  const out = { name: p.name, summary: p.summary ?? "", default_model: p.default_model.trim(), lens_models: lm, models_config: config };
+  const out = { name: p.name, summary: p.summary ?? "", default_model: dm, lens_models: lm, models_config: config };
 
   const models = presetModelIds(out);
   const unknown = models.filter((m) => !catalogue.has(m));
@@ -156,19 +167,28 @@ export function loadPreset(name, actionPath) {
   });
 }
 
-/** Every model the preset can emit, deduped: default_model plus each lens's. */
+/** A preset model value (slug or list) as a chain. */
+const asChain = (v) => (Array.isArray(v) ? v : typeof v === "string" && v.trim() ? parseModelChain(v) : []);
+
+/** Every model the preset can emit, deduped: every entry of default_model and of each lens's chain. */
 export function presetModelIds(p) {
-  return [...new Set([p.default_model, ...Object.values(p.lens_models ?? {})].filter(Boolean))];
+  return [...new Set([p.default_model, ...Object.values(p.lens_models ?? {})].flatMap(asChain).filter(Boolean))];
 }
 
-/** The model the preset gives one lens. */
+/** The chain the preset gives one lens: its own entry, else default_model. */
+export function presetChainFor(p, lens) {
+  const own_ = own(p.lens_models ?? {}, lens) ? asChain(p.lens_models[lens]) : [];
+  return own_.length ? own_ : asChain(p.default_model);
+}
+
+/** The first model the preset gives one lens (what CI runs; #212). */
 export function presetModelFor(p, lens) {
-  return (own(p.lens_models ?? {}, lens) && p.lens_models[lens]) || p.default_model;
+  return presetChainFor(p, lens)[0];
 }
 
-/** lens_models object -> the `<lens> = <model>` text lens-matrix.mjs parses. */
+/** lens_models object -> the `<lens> = <model>[, <model>...]` text lens-matrix.mjs parses. */
 export function lensModelsText(lensModels) {
-  return Object.entries(lensModels ?? {}).map(([k, v]) => `${k} = ${v}`).join("\n");
+  return Object.entries(lensModels ?? {}).map(([k, v]) => `${k} = ${asChain(v).join(", ")}`).join("\n");
 }
 
 // ── Evidence ─────────────────────────────────────────────────────────────────
@@ -205,14 +225,28 @@ function recency(rel) {
  *     (the axis that replicates), and the lens clears every scorecard threshold
  *     in the most recent run and in a majority of runs (recall does not
  *     replicate at n=1 — docs/model-selection.md §6).
+ *
+ * Document lenses (`"mode": "documents"` in the manifest, #233) are held out:
+ * they have fixtures but no scored run yet, so a preset makes no evidence
+ * claim for them and routes them to its default_model unmeasured, as
+ * docs/document-review.md says. They are skipped, not given invented evidence.
  */
+export function documentLensKeys(root) {
+  try {
+    const m = JSON.parse(readFileSync(join(root, "lenses", "manifest.json"), "utf8"));
+    return new Set((m.lenses || []).filter((l) => l.mode === "documents").map((l) => l.key));
+  } catch { return new Set(); }
+}
+
 export function checkEvidence(p, { names, root }) {
   const problems = [];
   const resultsRoot = resolve(root, "evals", "results");
   const lensesFor = {};
-  for (const lens of Object.keys(names)) {
-    const m = presetModelFor(p, lens);
-    (lensesFor[m] ??= []).push(lens);
+  const unmeasured = documentLensKeys(root);
+  // Every entry of a lens's chain can end up reviewing it, so each must be
+  // backed by evidence for that lens — a fallback is not exempt.
+  for (const lens of Object.keys(names).filter((k) => !unmeasured.has(k))) {
+    for (const m of presetChainFor(p, lens)) (lensesFor[m] ??= []).push(lens);
   }
   // Every valid result per model, for the no-cherry-picking rule.
   const allValid = {};
@@ -291,7 +325,7 @@ export function resolveModelInputs({ preset = "", lensModels = "", defaultModel 
   return {
     preset: name,
     lensModels: pick(lensModels, "lens_models", lensModelsText(p.lens_models)),
-    defaultModel: pick(defaultModel, "default_model", p.default_model),
+    defaultModel: pick(defaultModel, "default_model", asChain(p.default_model).join(", ")),
     modelsConfig: pick(modelsConfig, "models_config", JSON.stringify(p.models_config)),
     fromPreset,
   };
@@ -300,16 +334,21 @@ export function resolveModelInputs({ preset = "", lensModels = "", defaultModel 
 /**
  * Local runs (scripts/run-local.mjs): which model each lens runs on.
  * An explicit model (--model / MODEL) wins over the preset; with neither, the
- * runner's fallback. Returns { preset, modelFor(lens) } — `preset` is the
- * validated preset (or null), whose models_config an isolated local pi config
- * (#215) writes; this module never touches ~/.pi.
+ * runner's fallback. Each may be a chain ("a/b, c/d"; #212). Returns
+ * { preset, chainFor(lens), modelFor(lens) } — `preset` is the validated
+ * preset (or null), whose models_config the isolated local pi config (#215)
+ * writes; this module never touches ~/.pi.
  */
 export function localModelChooser({ preset = "", model = null, fallback, root }) {
   const name = String(preset || "").trim();
   const p = name ? loadPreset(name, root) : null;
+  const explicit = model ? parseModelChain(model, "--model / MODEL") : [];
+  const dflt = parseModelChain(fallback, "--model / MODEL");
+  const chainFor = (lens) => (explicit.length ? explicit : p ? presetChainFor(p, lens) : dflt);
   return {
     preset: p,
-    modelFor: (lens) => model || (p ? presetModelFor(p, lens) : fallback),
+    chainFor,
+    modelFor: (lens) => chainFor(lens)[0],
   };
 }
 

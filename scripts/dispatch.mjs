@@ -24,6 +24,14 @@
 // someone else's branch must not run a program that branch chose.
 // BPR_REVIEWER_CMD (a JSON argv array) supplies it from the environment.
 //
+// A pi reviewer's routing floors come from MODELS_CONFIG, else
+// $XDG_CONFIG_HOME/blind-peer-review/models.json (default ~/.config), checked
+// against the action's allowlist and refused if others can write it. By the
+// same rule as `command`, they are never read from the repo under review: a
+// repo's .blind-peer-review/models.json is ignored with a warning.
+// --print-reviewer prints the floors in effect, and the models they cover, on
+// stderr; stdout is still the reviewer name alone.
+//
 // Two things are enforced here rather than asked for:
 //
 //   * One lens per PROCESS. A single agent session running five lenses carries
@@ -38,11 +46,19 @@
 //   node scripts/dispatch.mjs --diff <patch> [--reviewer codex|pi|command]
 //                             [--model <id>] [--lens a,b] [--out <dir>]
 //                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
-//                             [--private-diagnostics] [--mode auto|code|documents]
+//                             [--max-attempts <n>] [--private-diagnostics]
+//                             [--mode auto|code|documents]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
 // Lens processes share one pool of model-call slots: at most N run at once, N
 // from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
+//
+// --model may be a fallback chain, "a/b,c/d" (#212): a provider error, a
+// timeout, a rate limit or an invalid review (bad JSON, a schema failure, a
+// finding outside the changed lines) moves the lens to the next model, up to
+// --max-attempts (else BPR_MAX_ATTEMPTS, else 3); an exhausted budget or a bad
+// key stops the lens and cancels the lenses still queued. The first valid
+// review is final. Every attempt is in the attempt ledger.
 //
 // A lens that fails (provider error, invalid output) is reported in a Tooling
 // lane with a failure class, never as a finding; the raw error text is printed
@@ -53,8 +69,8 @@
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, isAbsolute } from "node:path";
 import { promisify } from "node:util";
 
@@ -65,14 +81,17 @@ import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
+import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
+import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 import { planReview, documentsFromConfig, repoReader } from "./document-review.mjs";
 
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
+const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
@@ -210,16 +229,6 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
 }
 
-/**
- * Strip one markdown fence wrapping the WHOLE output. Without a provider-side
- * schema, models often fence the object anyway; that is unambiguous. Prose
- * around a fence is not, and still fails to parse.
- */
-export function unfence(text) {
-  const m = text.trim().match(/^```(?:json)?\n([\s\S]*)\n```$/);
-  return m && !m[1].includes("```") ? m[1] : text.trim();
-}
-
 /** Why a reviewer process failed: timeout, signal or exit code, and its last stderr line. */
 export function failure(e) {
   const how = e.killed ? `killed (${e.signal || "timeout"})` : e.code != null ? `exit ${e.code}` : (e.message || String(e)).split("\n")[0];
@@ -237,32 +246,16 @@ export function onPath(bin, cwd, path = process.env.PATH || "") {
   return path.split(delimiter).some((dir) => executable(resolve(cwd, dir || ".", bin)));
 }
 
+// Validate the local JSON result even when the CLI ignores --output-schema.
+// Lives in review-output.mjs with the parser; re-exported for existing callers.
+export { reviewError };
+
 /**
  * Fail closed. A lens BLOCKS on any MUST FIX; a lens whose output could not be
  * read has FAILED, which also blocks — a review nobody could read has not
  * passed. Decided on the parsed `severity` field, never by searching text for
  * "MUST FIX": a lens reporting "no MUST FIX findings" is a pass.
  */
-/** Validate the local JSON result even when the CLI ignores --output-schema. */
-export function reviewError(result, expectedLens) {
-  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  if (!object(result)) return "review must be an object";
-  if (Object.keys(result).some((k) => !["lens", "summary", "findings"].includes(k))) return "unexpected review field";
-  if (typeof result.lens !== "string" || !result.lens.length) return "lens must be a nonempty string";
-  if (expectedLens && result.lens !== expectedLens) return `expected lens ${JSON.stringify(expectedLens)}, got ${JSON.stringify(result.lens)}`;
-  if (typeof result.summary !== "string") return "summary must be a string";
-  if (!Array.isArray(result.findings)) return "no `findings` array";
-  for (const [i, f] of result.findings.entries()) {
-    if (!object(f)) return `finding ${i} must be an object`;
-    if (Object.keys(f).some((k) => !["severity", "location", "detail", "recommendation"].includes(k))) return `unexpected field in finding ${i}`;
-    if (!["MUST FIX", "SHOULD FIX", "NITPICK"].includes(f.severity)) return `invalid severity in finding ${i}`;
-    for (const k of ["location", "detail", "recommendation"]) {
-      if (typeof f[k] !== "string" || !f[k].length) return `finding ${i} needs a nonempty ${k}`;
-    }
-  }
-  return null;
-}
-
 export function adjudicate(results) {
   if (!results.length) throw new Error("no lenses returned results");
   const rows = [];
@@ -280,11 +273,17 @@ export function adjudicate(results) {
       continue;
     }
     const mustFix = r.result.findings.filter((f) => f.severity === "MUST FIX");
+    // Findings outside the changed lines were dropped from the review (#239):
+    // flagged as leads, never adjudicated.
+    const leads = salvageLeads({ findings: r.outside || [] });
+    const carried = r.carriedFrom?.length ? `, MUST FIX carried from attempt ${r.carriedFrom.join(", ")}` : "";
+    const incomplete = r.incomplete ? `; the chain did not complete (${r.incomplete})` : "";
     rows.push({
       key: r.key,
       verdict: mustFix.length ? "BLOCK" : "PASS",
-      note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX`,
+      note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX${carried}${incomplete}`,
       mustFix,
+      ...(leads.length || r.leads?.length ? { leads: [...leads, ...(r.leads || [])] } : {}),
     });
   }
   // BLOCK only from a completed lens's MUST FIX; a failure alone is
@@ -304,15 +303,15 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, mode: undefined, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--mode"].includes(a)) {
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts", "--mode"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
-    opt[({ "--lens-dir": "lensDir" })[a] || a.slice(2)] = value;
+    opt[({ "--lens-dir": "lensDir", "--max-attempts": "maxAttempts" })[a] || a.slice(2)] = value;
   }
   else if (a === "-h" || a === "--help") {
     console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n")
@@ -335,13 +334,31 @@ try {
   });
 } catch (e) { die(e.message); }
 
+// Routing floors for a pi reviewer: MODELS_CONFIG, else the user's own
+// $XDG_CONFIG_HOME/blind-peer-review/models.json — never the repo's (#238).
+let floors = null;
+if (reviewer.reviewer === "pi") {
+  try { floors = resolveFloors({ env: process.env, repo }); }
+  catch (e) { die(e.message); }
+  for (const w of floors.warnings) console.error(`dispatch: warning: ${w}`);
+}
+
 if (opt.printReviewer) {
+  // stdout stays the reviewer name alone: callers read it. The floors go to stderr.
+  console.error(floors ? describeFloors(floors) : `Routing floors: not applied (reviewer is ${reviewer.reviewer}; floors apply to pi only)`);
   console.log(reviewer.reviewer);
   process.exit(0);
 }
 let slots;
 try { slots = resolveSlots({ flag: opt.slots, env: process.env }); }
 catch (e) { die(e.message); }
+let maxAttempts, chain;
+try {
+  ({ maxAttempts } = resolveMaxAttempts({ flag: opt.maxAttempts, env: process.env }));
+  // No model: one attempt on the reviewer's own default.
+  chain = reviewer.model ? parseModelChain(reviewer.model, `model (from ${reviewer.source})`) : [];
+} catch (e) { die(e.message); }
+if (!chain.length) chain = [null];
 
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
@@ -392,12 +409,15 @@ keys = plan.lenses;
 if (plan.mode === "documents") console.log(`Review mode: documents (${plan.selection.reason}); sections in ${plan.sectionsPath}`);
 
 // pi runs against a private, temporary config (retries and auto-compaction off,
-// routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
+// routing floors from MODELS_CONFIG, else the user floors file), never the
+// user's ~/.pi/agent. One per run,
 // shared by the lens processes; deleted on exit, failure or signal.
 let childEnv = process.env;
 if (reviewer.reviewer === "pi") {
   try {
-    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, reviewer.model), cleanupOnExit: true });
+    // Every model of the chain is checked against the floors (#212).
+    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, chain.filter(Boolean), { floors }), cleanupOnExit: true });
+    console.log(describeFloors(floors));
     for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
     childEnv = sandbox.env(process.env);
   } catch (e) { die(e.message); }
@@ -430,23 +450,33 @@ function prompt(key) {
   ].join("\n");
 }
 
-// key -> { elapsedMs, usage } for the attempt ledger (#213).
+// key -> that lens's attempts, in order, for the attempt ledger (#213).
 const attempts = new Map();
+// The lines the diff shows: a finding outside them is not a valid review (#212).
+const changed = changedLines(readFileSync(diffPath, "utf8"));
 
-async function dispatch(key) {
+/** One attempt of one lens on one model. Fills `meta` with what the ledger needs. */
+async function dispatch(key, model, meta = {}) {
   let privateOut, lastMsg, sessionDir, started;
   try {
     prepareOutput(join(outDir, `${key}.json`));
     rmSync(join(outDir, `${key}.json`), { force: true });
-    privateOut = mkdtempSync(join(outDir, ".reviewer-output-"));
+    // codex's final message goes to a private 0700 temp dir outside the repo,
+    // like the pi session dirs (#235): lenses run in parallel with read tools
+    // rooted at the repo, so a file under outDir could be read by another lens.
+    privateOut = mkdtempSync(join(tmpdir(), "bpr-reviewer-output-"));
+    chmodSync(privateOut, 0o700);
     lastMsg = join(privateOut, "last.json");
-  } catch (e) { return { key, ok: false, why: e.message, local: true }; }
+  } catch (e) {
+    if (privateOut) rmSync(privateOut, { recursive: true, force: true });
+    return { key, ok: false, why: e.message, local: true };
+  }
   // pi's session goes to a private 0700 temp dir outside the repo: lenses run
   // in parallel with read tools rooted at the repo, so a transcript under
   // outDir could be read by another lens. Null means no session is kept.
   if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
   try {
-    const [bin, args] = reviewerArgv(reviewer, { schemaPath, lastMsg, sessionDir });
+    const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath, lastMsg, sessionDir });
     let stdout;
     try {
       const input = prompt(key);
@@ -467,25 +497,27 @@ async function dispatch(key) {
       if (!existsSync(lastMsg)) return { key, ok: false, why: "codex wrote no final message", failure: { class: "invalid_output" } };
       text = readFileSync(lastMsg, "utf8");
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(unfence(text));
-    } catch (e) {
-      return { key, ok: false, why: `final message is not JSON (${e.message})`, failure: { class: "invalid_output" } };
-    }
-    writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(parsed, null, 2)}\n`);
+    // One parser for both runners (#230): bare JSON, or exactly one fenced
+    // block with or without prose around it, then the findings contract.
+    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name, changed });
+    const value = parsed.ok ? parsed.review : parsed.parsed;
+    if (value !== null && value !== undefined) writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(value, null, 2)}\n`);
     rmSync(lastMsg, { force: true });
-    const why = reviewError(parsed, byKey.get(key).name);
-    if (why) return { key, ok: false, why, failure: { class: "invalid_output" }, leads: salvageLeads(parsed) };
-    return { key, ok: true, result: parsed };
+    if (!parsed.ok) {
+      return { key, ok: false, why: value == null ? `final message is not a review (${parsed.why})` : parsed.why,
+        failure: { class: parsed.class }, leads: salvageLeads(value), carried: parsed.carried || [] };
+    }
+    return { key, ok: true, result: parsed.review, outside: parsed.outside || [] };
   } finally {
     try {
       if (started !== undefined) {
-        const elapsedMs = performance.now() - started;
-        let usage;
         // Display only: a session that cannot be read is unknown fields, never a lens failure.
-        try { usage = usageFromPiSession(sessionDir ? readPiSessionDir(sessionDir)?.text : ""); } catch { usage = usageFromPiSession(""); }
-        attempts.set(key, { elapsedMs, usage });
+        let session = "";
+        try { session = sessionDir ? readPiSessionDir(sessionDir)?.text ?? "" : ""; } catch { session = ""; }
+        let usage, sessionOutcome = null;
+        try { usage = usageFromPiSession(session); } catch { usage = usageFromPiSession(""); }
+        try { sessionOutcome = outcomeFromPiSession(session); } catch { sessionOutcome = null; }
+        Object.assign(meta, { elapsedMs: performance.now() - started, usage, sessionOutcome });
       }
     } finally {
       removeSessionDir(sessionDir, (m) => console.error(`dispatch: warning: ${m}`));
@@ -497,19 +529,63 @@ async function dispatch(key) {
 const label = reviewer.model ? `${reviewer.reviewer} (${reviewer.model})` : reviewer.reviewer;
 console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 console.log(`Dispatching ${keys.length} lens(es) to ${label}, one process each: ${keys.join(", ")}`);
-// One slot per lens process, held until it has finished. No fatal classifier is
-// wired in yet (#216/#212): the pool's default cancels queued lenses only on an
-// error marked `fatal: true`, and dispatch() reports failures as values today.
-const pool = createSlotPool({ size: slots.slots });
-const results = await Promise.all(keys.map((key) => pool.schedule(() => dispatch(key)).catch((e) => ({
-  key, ok: false, why: e instanceof SlotsCancelledError ? e.message : `dispatch failed: ${e.message}`,
-}))));
+if (chain.length > maxAttempts) console.log(`Fallback chain of ${chain.length}, at most ${maxAttempts} attempt(s) per lens: ${chain.slice(maxAttempts).join(", ")} will not run`);
+
+/** One lens's whole fallback chain, inside its one slot (#212, #217). Returns dispatch()'s result shape. */
+async function reviewLens(key, signal) {
+  const tried = [];
+  attempts.set(key, tried);
+  const r = await runLensChain({
+    chain, maxAttempts, signal,
+    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage }),
+    attempt: async (model) => {
+      const meta = {};
+      const result = await dispatch(key, model, meta);
+      if (result.ok) return { ok: true, value: result, meta };
+      // A provider failure pi reported in its session beats an unclassified exit.
+      let cls = result.failure?.class || "unknown";
+      if ((cls === "unknown" || cls === "invalid_output") && meta.sessionOutcome) cls = meta.sessionOutcome;
+      if (result.failure) result.failure = { ...result.failure, class: cls };
+      // A local refusal (an output symlink) is not the model's fault: stop.
+      return { ok: false, class: cls, stop: Boolean(result.local), value: result, carried: result.carried || [], meta };
+    },
+  });
+  return chainResult(key, r);
+}
+
+/**
+ * A chain's result as dispatch()'s result shape, with carried MUST FIX findings
+ * applied (lens-chain.mjs lensOutcome): a later PASS cannot clear one, and a
+ * chain that never completes still BLOCKs on it, as a review of the carried
+ * findings that says the chain did not complete.
+ */
+function chainResult(key, r) {
+  const o = lensOutcome(r, (v) => v.result.findings);
+  const carried = o.carried.length ? { carriedFrom: [...new Set(o.carried.map((c) => c.attempt))] } : {};
+  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried };
+  if (o.state === "BLOCK") {
+    return { key, ok: true, ...carried, incomplete: r.class, leads: r.last?.value?.leads || [],
+      result: { lens: byKey.get(key).name, summary: `MUST FIX carried from a failed attempt; the chain did not complete (${r.class}).`, findings: o.findings } };
+  }
+  return r.last?.value ?? { key, ok: false, why: "cancelled before its first attempt", failure: { class: r.class } };
+}
+
+// A chain stopped on an exhausted budget or a bad key is fatal (#216 classes,
+// #212): queued lenses are cancelled and never start; running ones stop
+// before their next attempt.
+const pool = createSlotPool({ size: slots.slots, isFatal: isFatalChainError });
+const results = await Promise.all(keys.map((key) => pool.schedule(({ signal }) => reviewLens(key, signal)).catch((e) => {
+  if (e instanceof LensChainError) return chainResult(key, e.result);
+  if (e instanceof SlotsCancelledError) {
+    return { key, ok: false, why: e.message, failure: { class: e.cause instanceof LensChainError ? e.cause.failureClass : "unknown" } };
+  }
+  return { key, ok: false, why: `dispatch failed: ${e.message}` };
+})));
 
 const { verdict, passed, rows } = adjudicate(results);
 const ledger = createLedger();
 for (const r of rows) {
-  if (attempts.has(r.key)) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, requestedModel: reviewer.model,
-    ...attempts.get(r.key), outcome: r.verdict === "FAILED" ? r.failure?.class || "unknown" : "ok" });
+  for (const a of attempts.get(r.key) || []) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, ...a });
 }
 try {
   const byResult = new Map(results.map((r) => [r.key, r]));

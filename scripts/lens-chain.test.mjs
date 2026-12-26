@@ -114,10 +114,10 @@ test("config job: every chain entry is checked against the models_config floors"
   assert.equal(configStep(t, { LENS_MODELS: "cold_read = a/b, c/d" }).status, 0);
 });
 
-test("config job: a chain prints that CI runs its first model only", (t) => {
+test("config job: a chain prints how to make the lens job fall back along it", (t) => {
   const run = configStep(t, { LENS_MODELS: "cold_read = a/b, c/d", DEFAULT_MODEL: "a/b" });
   assert.equal(run.status, 0, run.stdout);
-  assert.match(run.stdout, /::notice::.*cold_read.*first model/);
+  assert.match(run.stdout, /::notice::.*cold_read.*models to mode=lens.*up to 3 attempts/);
   assert.doesNotMatch(configStep(t, { DEFAULT_MODEL: "a/b" }).stdout, /::notice::/);
 });
 

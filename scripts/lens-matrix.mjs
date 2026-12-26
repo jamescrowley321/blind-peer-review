@@ -22,7 +22,9 @@
 // A model is a fallback chain (#212): `<lens> = a/b, c/d`, and default_model
 // takes the same list. `model` is the chain's first entry, which is what the
 // lens job runs; `models` (only for a chain of more than one) is the whole
-// chain. CI runs the first model only for now: see docs/model-selection.md.
+// chain. A lens job given the entry's `models` falls back along it, up to 3
+// attempts (#240); one given only `model` runs that model. See
+// docs/model-selection.md, "Fallback chains".
 
 import { readFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -162,7 +164,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const chained = matrix.include.filter((i) => i.models);
     if (chained.length) {
       console.log(`::notice::Fallback chains are set for ${chained.map((i) => i.lens).join(", ")}. ` +
-        "In CI each lens job runs its chain's first model only; the fallback runs in local reviews (run-local.mjs, dispatch.mjs). See docs/model-selection.md.");
+        "Pass each matrix entry's models to mode=lens (as examples/caller-workflow.yml does) and the lens job falls back along the chain, up to 3 attempts; " +
+        "a lens job given only model runs the chain's first model. See docs/model-selection.md, \"Fallback chains\".");
     }
     const used = [...new Set(matrix.include.flatMap(entryChain))].filter(Boolean);
     console.log(

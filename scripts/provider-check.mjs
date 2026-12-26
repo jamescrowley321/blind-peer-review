@@ -130,6 +130,26 @@ export async function probe({ model, key, provider = "openrouter", modelsConfig 
 }
 
 /**
+ * A probe result as an attempt of a fallback chain (#240): the reviewer-failure
+ * class, and whether the agent should run. A fatal 402/401/403 would fail the
+ * same way on every model, so it is quota/auth and stops the chain. A 404 is
+ * this model being unavailable to the account (ZDR, allowed providers), which
+ * another model may well not be: provider_error, and the chain moves on.
+ * Anything else non-fatal lets the agent try, as before.
+ */
+export function probeClass(r, { strict = false } = {}) {
+  if (r?.ok) return { class: "ok", run: true };
+  // require_successful_probe: any non-success skips this model's agent run;
+  // in a chain that is this attempt failing, so the next model is tried.
+  if (!r?.fatal) return strict ? { class: "provider_error", run: false } : { class: "ok", run: true };
+  if (r.status === 402) return { class: "quota", run: false };
+  if (r.status === 401 || r.status === 403) return { class: "auth", run: false };
+  // 404, and a fatal result with no status (this model's routing floor could
+  // not be verified): this model cannot run, another may.
+  return { class: "provider_error", run: false };
+}
+
+/**
  * What the CLI reports and exits with for a probe result. Strict mode
  * (`require_successful_probe: true`) stops the lens on ANY non-success, but only
  * a fatal result is an account condition a re-run cannot fix — a timeout, 5xx
@@ -157,6 +177,31 @@ export function probeOutcome(r, model, strict) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const model = process.env.LENS_MODEL;
+  // In a fallback-chain attempt the result is an output, not an exit code:
+  // the "Validate lens output" step classifies the attempt and the chain
+  // decides whether the next model runs. The step never fails the job.
+  if (process.env.PROBE_CHAIN === "true") {
+    const { appendFileSync } = await import("node:fs");
+    const out = (name, value) => { if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`); };
+    const key = process.env.OPENROUTER_API_KEY;
+    if (!key || !model) {
+      console.log(`::error::provider-check: ${!key ? "OPENROUTER_API_KEY" : "LENS_MODEL"} is not set`);
+      out("class", !key ? "auth" : "unknown"); out("run", "false");
+      process.exit(0);
+    }
+    const strict = process.env.REQUIRE_SUCCESSFUL_PROBE === "true";
+    const r = await probe({ model, key, provider: process.env.LENS_PROVIDER || "openrouter",
+      modelsConfig: process.env.MODELS_CONFIG || "",
+      allowUnflooredModel: process.env.ALLOW_UNFLOORED_MODEL === "true" });
+    const c = probeClass(r, { strict });
+    if (r.ok) console.log(`provider-check: ${model} reachable`);
+    else if (c.run) console.log(`provider-check: ${r.reason || "non-fatal provider response"}${r.status ? ` (${r.status})` : ""} — continuing; the agent tries.`);
+    else if (c.class === "provider_error") console.log(`::warning::Provider unavailable for "${model}": ${r.reason}. Trying the next model in the chain, if any.`);
+    else console.log(`::error::Provider unavailable for "${model}": ${r.reason}. No model can run, so the chain stops; this is NOT a review result.`);
+    out("class", c.class); out("run", c.run ? "true" : "false");
+    out("status", Number.isInteger(r.status) ? String(r.status) : "");
+    process.exit(0);
+  }
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) { console.error("provider-check: OPENROUTER_API_KEY is not set"); process.exit(1); }
   if (!model) { console.error("provider-check: LENS_MODEL is not set"); process.exit(1); }

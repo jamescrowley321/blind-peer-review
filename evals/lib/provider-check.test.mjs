@@ -213,8 +213,11 @@ test("strict mode fails every non-success, but only a fatal result says re-runni
 
 test("the action passes the lens's provider to the probe", () => {
   const action = readFileSync(new URL("../../action.yml", import.meta.url), "utf8");
-  const step = action.split("- name: Check the provider can be reached")[1].split("\n    - name:")[0];
-  assert.match(step, /LENS_PROVIDER: \$\{\{ inputs\.provider \}\}/);
+  // One probe per fallback-chain attempt (#240); each must get the provider.
+  for (const n of [1, 2, 3]) {
+    const step = action.split(`- name: Check the provider can be reached (attempt ${n})`)[1].split("\n    - name:")[0];
+    assert.match(step, /LENS_PROVIDER: \$\{\{ inputs\.provider \}\}/, `attempt ${n}`);
+  }
 });
 
 test("the probe reads the same preset-resolved models_config as the lens's models.json step", () => {
@@ -225,9 +228,11 @@ test("the probe reads the same preset-resolved models_config as the lens's model
     return { config: line("MODELS_CONFIG"), allow: line("ALLOW_UNFLOORED_MODEL") };
   };
   const lens = stepEnv("Write pi models.json (provider routing guardrails)");
-  const probeStep = stepEnv("Check the provider can be reached");
   assert.equal(lens.config, "${{ env.EFFECTIVE_MODELS_CONFIG }}");
-  assert.deepEqual(probeStep, lens, "a preset's routing would reach the lens but not the probe");
+  for (const n of [1, 2, 3]) {
+    const probeStep = stepEnv(`Check the provider can be reached (attempt ${n})`);
+    assert.deepEqual(probeStep, lens, `attempt ${n}: a preset's routing would reach the lens but not the probe`);
+  }
 });
 
 test("a preset's routing floor is sent with the probe, exactly as the lens gets it", async () => {

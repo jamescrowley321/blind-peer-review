@@ -1784,12 +1784,15 @@ describe("preflight — missing check names", () => {
 describe("extracted step modules stay wired to action.yml", () => {
   const yml = rf(pjoin(REPO_ROOT, "action.yml"), "utf8");
 
-  for (const [step, mod] of [
+  for (const [step, mod, fn = "run"] of [
     ["Aggregate lens results", "scripts/gate.cjs"],
     ["Wait for prerequisite checks", "scripts/preflight.cjs"],
     ["Resolve context and lens names", "scripts/resolve-context.cjs"],
     ["Compose lens prompt", "scripts/compose-prompt.cjs"],
-    ["Parse findings + post review", "scripts/parse-and-post.cjs"],
+    // The lens job's post step (#240): the fallback chain's records in, one
+    // review out. It calls runChainPost, which posts through the same
+    // postReview the harness's run() drives.
+    ["Post the lens review", "scripts/parse-and-post.cjs", "runChainPost"],
     ["Record attempt ledger", "scripts/attempt-ledger.cjs"],
   ]) {
     test(`"${step}" requires ${mod}`, () => {
@@ -1810,8 +1813,8 @@ describe("extracted step modules stay wired to action.yml", () => {
       // that list went stale the moment a third github-script step was extracted.
       if (/uses: actions\/github-script/.test(body)) {
         assert.match(
-          body, /await run\(\{ core, github, context, env: process\.env \}\)/,
-          `step "${step}" must call run({core, github, context, env})`,
+          body, new RegExp(`await ${fn}\\(\\{ core, github, context, env: process\\.env \\}\\)`),
+          `step "${step}" must call ${fn}({core, github, context, env})`,
         );
       } else {
         // `shell: node {0}` would run the COMMAND as JavaScript. These steps

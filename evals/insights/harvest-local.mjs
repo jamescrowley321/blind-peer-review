@@ -105,6 +105,9 @@ export function harvestRun(agentFile, meta, parent) {
     return acc;
   }, { input: 0, output: 0 });
   const finishedAt = stamps.at(-1) ?? null;
+  // One malformed finding (null, a bare string) must not abort the whole harvest.
+  const raw = Array.isArray(envelope?.findings) ? envelope.findings : [];
+  const good = raw.filter((f) => f && typeof f === "object" && !Array.isArray(f));
   return {
     source: "local",
     runId: basename(agentFile, ".jsonl"),
@@ -120,11 +123,12 @@ export function harvestRun(agentFile, meta, parent) {
     toolCalls: assistant.flatMap((d) => d.message?.content ?? []).filter((b) => b?.type === "tool_use").length,
     usage,
     parsed: Boolean(envelope),
-    findings: (envelope?.findings ?? []).map((f) => ({
+    skippedFindings: raw.length - good.length,
+    findings: good.map((f) => ({
       severity: f.severity ?? null,
-      location: f.location ?? null,
-      detail: f.detail ?? "",
-      recommendation: f.recommendation ?? "",
+      location: f.location == null ? null : String(f.location),
+      detail: String(f.detail ?? ""),
+      recommendation: String(f.recommendation ?? ""),
       acted: actedOn(f, parent.edits, finishedAt),
     })),
   };
@@ -150,7 +154,7 @@ export function* lensRuns(projectsDir) {
   }
 }
 
-function main(argv) {
+export function main(argv) {
   const arg = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : null; };
   const out = arg("--out");
   if (!out) throw new Error("Use --out <new-dir>");
@@ -158,13 +162,21 @@ function main(argv) {
   const projects = resolve(arg("--projects") ?? join(homedir(), ".claude", "projects"));
   const parents = new Map();
   const runs = [];
+  let failedRuns = 0;
   for (const { agentFile, meta, sessionFile } of lensRuns(projects)) {
-    if (!parents.has(sessionFile)) parents.set(sessionFile, sessionEdits(sessionFile));
-    runs.push(harvestRun(agentFile, meta, parents.get(sessionFile)));
+    // One unreadable transcript is skipped and counted: transcripts expire, so
+    // aborting the weekly harvest would lose every other run with it.
+    try {
+      if (!parents.has(sessionFile)) parents.set(sessionFile, sessionEdits(sessionFile));
+      runs.push(harvestRun(agentFile, meta, parents.get(sessionFile)));
+    } catch (e) {
+      failedRuns++;
+      console.error(`${agentFile}: skipped (${String(e.message).slice(0, 200)})`);
+    }
   }
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, "local-runs.jsonl"), runs.map((r) => JSON.stringify(r)).join("\n") + "\n");
-  const summary = { runs: runs.length, parsed: runs.filter((r) => r.parsed).length, findings: runs.reduce((n, r) => n + r.findings.length, 0), harvestedAt: new Date().toISOString() };
+  const summary = { runs: runs.length, parsed: runs.filter((r) => r.parsed).length, findings: runs.reduce((n, r) => n + r.findings.length, 0), skippedFindings: runs.reduce((n, r) => n + r.skippedFindings, 0), failedRuns, harvestedAt: new Date().toISOString() };
   writeFileSync(join(out, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
   return summary;
 }

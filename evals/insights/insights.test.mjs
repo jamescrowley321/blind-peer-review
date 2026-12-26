@@ -422,11 +422,12 @@ test("metrics counts AC passes in each lens's restates_pass share", () => {
   const rows = [ac(1), ac(2), { id: "n1", source: "github", lens: "acceptance", severity: "SHOULD FIX", outcome: "changed", project: "p", acPass: false, detail: "AC-3 untested" },
     { id: "n2", source: "github", lens: "acceptance", severity: "SHOULD FIX", outcome: "changed", project: "p", acPass: false, detail: "AC-4 fine" }];
   const labels = [{ id: "n1", category: "test_gap", quality: "actionable", severity_fit: "right" }, { id: "n2", category: "ac_traceability", quality: "restates_pass", severity_fit: "too_high" }];
+  const fresh = rows.map((r) => ({ ...r })); // metrics() writes labels onto rows
   const lens = metrics({ rows, labels, localRuns: [], githubRuns: [], prs: [] }).lenses[0];
   // 2 deterministic passes + half of the 2 unlabelled-pass findings = 3 of 4.
   assert.equal(lens.restatesPassPct, 75);
   assert.equal(lens.actionablePct, 50, "AC passes do not dilute the labelled sample");
-  const unlabelled = metrics({ rows: rows.map((r) => ({ ...r })), labels: [], localRuns: [], githubRuns: [], prs: [] }).lenses[0];
+  const unlabelled = metrics({ rows: fresh, labels: [], localRuns: [], githubRuns: [], prs: [] }).lenses[0];
   assert.equal(unlabelled.restatesPassPct, 50, "with no labels, AC passes alone");
 });
 

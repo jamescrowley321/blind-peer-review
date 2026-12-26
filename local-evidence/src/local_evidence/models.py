@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import re
-from importlib import resources
 from pathlib import Path
 
 MARKER = ".local-evidence-complete.json"
@@ -28,11 +27,8 @@ class SetupError(RuntimeError):
 
 
 def load_manifest(path=None):
-    if path is None:
-        text = resources.files("local_evidence").joinpath("data/models.json").read_text(encoding="utf-8")
-    else:
-        text = Path(path).read_text(encoding="utf-8")
-    return json.loads(text)
+    path = Path(__file__).with_name("data") / "models.json" if path is None else Path(path)
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def models_home(env=None):

@@ -10,7 +10,6 @@ quality is caught before anyone relies on the scores.
 """
 
 import json
-from importlib import resources
 from pathlib import Path
 
 from .nli import LABELS
@@ -21,7 +20,7 @@ class FixtureError(ValueError):
 
 
 def default_fixture_path():
-    return Path(str(resources.files("local_evidence").joinpath("data/benchmark.json")))
+    return Path(__file__).with_name("data") / "benchmark.json"
 
 
 def _req(obj, key, kind, where):

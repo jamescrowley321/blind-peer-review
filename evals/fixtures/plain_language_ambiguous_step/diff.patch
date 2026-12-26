@@ -1,0 +1,17 @@
+DIFFGIT a/docs/runbooks/restore.md b/docs/runbooks/restore.md
+index 60789dc..a6684f8 100644
+--- a/docs/runbooks/restore.md
++++ b/docs/runbooks/restore.md
+@@ -1,4 +1,12 @@
+ # Restoring a deleted notebook
+ 
+ Audience: help-desk staff. You have admin console access but no database
+ access of your own.
++
++## Steps
++
++1. Find the notebook ID in the admin console.
++2. Unless the notebook was not deleted more than 30 days ago, don't skip the
++   purge check.
++3. Run it against the other database first, then restore.
++4. Tell the member the notebook is back.

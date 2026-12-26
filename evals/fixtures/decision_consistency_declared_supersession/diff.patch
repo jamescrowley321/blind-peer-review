@@ -1,0 +1,33 @@
+DIFFGIT a/docs/decisions.md b/docs/decisions.md
+index b6a790e..1430c78 100644
+--- a/docs/decisions.md
++++ b/docs/decisions.md
+@@ -1,16 +1,27 @@
+ # Decision log
+ 
+ Each decision has an ID, a status and a date. A decision changes only through a
+ new entry that supersedes it; the old entry is then marked "Superseded by D-xxx".
+ 
+ ## D-003 Store attachments in object storage
+ 
+ - Status: Accepted (2026-03-02)
+ - Decision: Attachments are stored in object storage, never in the database.
+ 
+ ## D-004 Resolve sync conflicts per field
+ 
+-- Status: Accepted (2026-04-11)
++- Status: Superseded by D-007 (2026-11-20); accepted 2026-04-11
+ - Decision: When two devices edit the same note offline, changes merge field by
+   field and the last writer wins for each field. No edit is discarded.
+ - Why: Beta users lost work when a whole-note overwrite discarded their edits.
++
++## D-007 Server copy wins on offline conflicts
++
++- Status: Accepted (2026-11-20)
++- Supersedes: D-004
++- Decision: When two devices edit the same note offline, the server copy wins.
++  The other device's edits are kept as a "conflicted copy" note, so no edit is
++  lost, and the user is told which note to review.
++- Why: Per-field merge produced unreadable notes when both devices reordered
++  checklists; support tickets about merged checklists outnumbered lost-work
++  tickets four to one in the last quarter (support report, 2026-10).

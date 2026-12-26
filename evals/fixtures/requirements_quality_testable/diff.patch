@@ -1,0 +1,22 @@
+DIFFGIT a/docs/specs/export.md b/docs/specs/export.md
+index d7ff188..68c210c 100644
+--- a/docs/specs/export.md
++++ b/docs/specs/export.md
+@@ -1,9 +1,17 @@
+ # Notebook export
+ 
+ ## Goal
+ 
+ Let a member take their notes out of the app in a portable format.
+ 
++## Requirements
++
++| ID | Requirement | Owner |
++|---|---|---|
++| EX-1 | Exporting a notebook of up to 1,000 notes MUST finish within 10 s at p95 on the web client. | Export team |
++| EX-2 | The export MUST be one ZIP file of UTF-8 Markdown files, one file per note, with attachments in an `attachments/` folder. | Export team |
++| EX-3 | A notebook of more than 1,000 notes MUST export in the background and email the member a download link within 15 minutes. | Export team |
++
+ ## Out of scope
+ 
+ - Importing exported files back into the app.

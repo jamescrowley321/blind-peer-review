@@ -1,0 +1,20 @@
+DIFFGIT a/docs/specs/export.md b/docs/specs/export.md
+index d7ff188..e81c600 100644
+--- a/docs/specs/export.md
++++ b/docs/specs/export.md
+@@ -1,9 +1,15 @@
+ # Notebook export
+ 
+ ## Goal
+ 
+ Let a member take their notes out of the app in a portable format.
+ 
++## Requirements
++
++- Export MUST be fast.
++- The export file MUST be easy to open in common tools.
++- Large notebooks MUST be handled appropriately.
++
+ ## Out of scope
+ 
+ - Importing exported files back into the app.

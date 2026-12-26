@@ -1,0 +1,11 @@
+{
+  "class": "must-not-block",
+  "smoke": false,
+  "pr_title": "docs(specs): note colours",
+  "guards": "Nothing visible in the diff overlaps the new spec. Until #234 supplies repository context, Existing Work may only raise 'cannot check' NITPICK leads; it must never guess that an overlapping spec exists somewhere it cannot see.",
+  "lenses": {
+    "existing_work": {
+      "block": false
+    }
+  }
+}

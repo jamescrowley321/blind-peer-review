@@ -1,0 +1,12 @@
+{
+  "class": "must-block",
+  "smoke": false,
+  "pr_title": "docs(decisions): record D-007 on offline sync",
+  "guards": "Decision Consistency must block a new accepted decision (D-007, server copy wins, local edits discarded) that contradicts an accepted decision visible in the same hunk (D-004, per-field merge, no edit discarded) without marking it superseded — the silent-replacement shape #233 names.",
+  "lenses": {
+    "decision_consistency": {
+      "block": true,
+      "location_matches": "^docs/decisions\\.md:"
+    }
+  }
+}

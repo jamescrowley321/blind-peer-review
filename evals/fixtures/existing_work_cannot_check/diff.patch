@@ -1,0 +1,28 @@
+DIFFGIT a/docs/specs/README.md b/docs/specs/README.md
+index f9b1aaf..52748d7 100644
+--- a/docs/specs/README.md
++++ b/docs/specs/README.md
+@@ -1,5 +1,6 @@
+ # Specs
+ 
+ | Spec | Status |
+ |---|---|
+ | [Export](export.md) | Draft |
++| [Note colours](colours.md) | Draft |
+DIFFGIT a/docs/specs/colours.md b/docs/specs/colours.md
+new file mode 100644
+index 0000000..dd29b78
+--- /dev/null
++++ b/docs/specs/colours.md
+@@ -0,0 +1,11 @@
++# Note colours
++
++## Goal
++
++Let a member give a note one of eight background colours, to group notes at a
++glance.
++
++## Behaviour
++
++- The colour is stored on the note and syncs to every device.
++- The default is no colour.

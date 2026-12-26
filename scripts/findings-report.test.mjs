@@ -284,12 +284,30 @@ test("summary separates Tooling failures and Evidence gaps from findings", () =>
   assert.deepEqual(report.evidenceGaps, [{ lens: "Acceptance Criteria", location: "README.md:1", label: "UNVERIFIED" }]);
   const md = renderReport(report);
   const tooling = md.indexOf("## Tooling"), gap = md.indexOf("## Evidence gap"), findings = md.indexOf("## Findings");
-  assert.ok(tooling > 0 && gap > tooling && findings > gap, md);
-  assert.match(md.slice(tooling, gap), /Red Team \| quota/);
-  assert.match(md.slice(tooling, gap), /Cold Read \| unknown/);
-  assert.doesNotMatch(md.slice(tooling, gap), /real bug/);
-  assert.match(md.slice(gap, findings), /Acceptance Criteria/);
-  assert.match(md.slice(findings), /real bug/);
+  // Findings come before evidence gaps, so gap notes never spend the budget first.
+  assert.ok(tooling > 0 && findings > tooling && gap > findings, md);
+  assert.match(md.slice(tooling, findings), /Red Team \| quota/);
+  assert.match(md.slice(tooling, findings), /Cold Read \| unknown/);
+  assert.doesNotMatch(md.slice(tooling, findings), /real bug/);
+  assert.match(md.slice(gap), /Acceptance Criteria/);
+  assert.match(md.slice(findings, gap), /real bug/);
+});
+
+test("evidence-gap notes cannot crowd findings out of the bounded report", () => {
+  const big = "x".repeat(1800);
+  // Large gap notes, then small ones, so gap notes alone could fill the budget to the byte.
+  const gaps = [
+    ...Array.from({ length: 150 }, (_, i) => finding({ severity: "NITPICK", location: `gap/${i}/${big}`, detail: `[UNVERIFIED] ${i}` })),
+    ...Array.from({ length: 3000 }, (_, i) => finding({ severity: "NITPICK", location: `g${i}`, detail: `[UNVERIFIED] small ${i}` })),
+  ];
+  const report = buildReport([
+    entry("Acceptance Criteria", gaps),
+    entry("Security Review", [finding({ severity: "MUST FIX", location: "a.js:1", detail: "the real must fix" })], "BLOCK"),
+  ], { verdict: "BLOCK" });
+  const md = renderReport(report);
+  assert.match(md, /## Findings/);
+  assert.match(md, /the real must fix/);
+  assert.match(md, /evidence-gap note\(s\) omitted/);
 });
 
 test("a failed lane alone cannot produce a blocking verdict or a MUST FIX finding", () => {

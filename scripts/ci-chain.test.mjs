@@ -166,6 +166,9 @@ describe("judging an attempt (validate, posts nothing)", () => {
     assert.deepEqual(probeClass({ ok: false, fatal: true, status: 401 }), { class: "auth", run: false });
     assert.deepEqual(probeClass({ ok: false, fatal: true, status: 403 }), { class: "auth", run: false });
     assert.deepEqual(probeClass({ ok: false, fatal: true, status: 404 }), { class: "provider_error", run: false });
+    assert.deepEqual(probeClass({ ok: false, fatal: false, status: 503 }, { strict: true }), { class: "provider_error", run: false },
+      "require_successful_probe: a non-success skips this model, and the chain moves on");
+    assert.deepEqual(probeClass({ ok: false, fatal: true, reason: "provider routing configuration could not be verified" }), { class: "provider_error", run: false });
   });
 });
 

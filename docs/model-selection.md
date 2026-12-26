@@ -884,8 +884,9 @@ action cannot loop over, so `action.yml` unrolls the chain:
    `advance == 'true'`, meaning its class moves the chain on and attempts
    remain. In a chain, the provider check's 402 (quota) and 401/403 (auth) stop
    the chain. Its 404 (a model unavailable to the account) skips the agent run
-   for that model and moves on. Each attempt has its own `submit_findings`
-   file.
+   for that model and moves on. So does any non-success when
+   `require_successful_probe` is true, or a routing floor the probe cannot
+   verify for that model. Each attempt has its own `submit_findings` file.
 4. **Post the lens review** replays the recorded attempts through
    `runLensChain` and `lensOutcome` (`scripts/ci-chain.mjs`), so CI follows the
    local runners' rules, and posts **one** review for the final outcome. A

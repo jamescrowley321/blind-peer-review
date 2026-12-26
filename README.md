@@ -346,7 +346,7 @@ written to `.blind-peer-review/`.
 
 [`local-evidence/`](local-evidence/) is an optional, offline Python package
 (uv-managed) that uses small pinned Hugging Face models to rank passages for a
-claim, pre-screen support with NLI, and read table rows from PDFs. `setup`
+claim and pre-screen support with NLI. `setup`
 downloads the weights at pinned commit SHAs; every other command is offline.
 Its scores are advisory: they rank evidence and never block or clear a finding.
 Without it, reviews run and note that local scoring was skipped. See

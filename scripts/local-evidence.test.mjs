@@ -17,7 +17,6 @@ import {
   retrieve,
   runLocalEvidence,
   skipNote,
-  tables,
 } from "./local-evidence.mjs";
 
 // A package dir that looks installed, plus a stub uv whose behaviour is chosen
@@ -298,8 +297,8 @@ test("buildInvocation never asks for a shell and bounds the child", () => {
 });
 
 test("only known subcommands can be run; setup and benchmark are not reachable", async () => {
-  assert.deepEqual([...SUBCOMMANDS], ["retrieve", "nli", "tables"]);
-  for (const bad of ["setup", "benchmark", "nli; id", "--help", ""]) {
+  assert.deepEqual([...SUBCOMMANDS], ["retrieve", "nli"]);
+  for (const bad of ["setup", "benchmark", "tables", "nli; id", "--help", ""]) {
     await assert.rejects(runLocalEvidence(bad, {}, {}), /unknown local-evidence subcommand/);
     assert.throws(() => buildInvocation(bad, { dir: "/p", uv: "/u", env: {} }), /unknown local-evidence subcommand/);
   }
@@ -311,8 +310,6 @@ test("the helpers send the documented payload shapes", async () => {
     const opts = { dir: f.dir, uv: f.uv };
     assert.deepEqual((await retrieve({ queries: ["q"], passages: ["p"], top_k: 2 }, opts)).result.stdin, { queries: ["q"], passages: ["p"], top_k: 2 });
     assert.deepEqual((await nli([{ claim: "c", passage: "p" }], opts)).result.stdin, [{ claim: "c", passage: "p" }]);
-    assert.deepEqual((await tables("/abs/file.pdf", opts)).result.stdin, { path: "/abs/file.pdf" });
-    assert.equal((await tables("/abs/file.pdf", opts)).result.argv.at(-1), "tables");
   } finally {
     f.cleanup();
   }

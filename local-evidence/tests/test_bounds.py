@@ -4,7 +4,7 @@ import json
 import pytest
 
 from local_evidence import bounds
-from local_evidence.bounds import InputError, read_json, validate_nli, validate_retrieve, validate_tables
+from local_evidence.bounds import InputError, read_json, validate_nli, validate_retrieve
 
 
 def stream(obj):
@@ -116,22 +116,11 @@ def test_nli_refuses_too_many_pairs():
         validate_nli([{"claim": "c", "passage": "p"}] * (bounds.MAX_NLI_PAIRS + 1))
 
 
-# ── tables ──
-
-
-def test_tables_requires_a_path_string():
-    with pytest.raises(InputError, match="path"):
-        validate_tables({"path": 3})
-    with pytest.raises(InputError, match="unknown"):
-        validate_tables({"path": "/x.pdf", "pages": 1})
-    assert validate_tables({"path": "/x.pdf"}) == "/x.pdf"
-
-
 def test_every_bound_is_a_positive_int():
     names = [
         "MAX_STDIN_BYTES", "MAX_QUERIES", "MAX_PASSAGES", "MAX_TEXT_CHARS", "MAX_NLI_PAIRS",
         "BATCH_SIZE", "MAX_TOP_K", "MAX_CANDIDATES", "DEFAULT_TOP_K", "DEFAULT_CANDIDATES",
-        "NLI_MAX_CLAIM_TOKENS", "NLI_WINDOW_TOKENS", "NLI_WINDOW_OVERLAP", "NLI_TOP_WINDOWS", "MAX_NLI_WINDOWS", "RETRIEVE_MAX_QUERY_TOKENS", "MAX_PDF_BYTES", "MAX_PDF_PAGES", "MAX_TABLE_ROWS",
+        "NLI_MAX_CLAIM_TOKENS", "NLI_WINDOW_TOKENS", "NLI_WINDOW_OVERLAP", "NLI_TOP_WINDOWS", "MAX_NLI_WINDOWS", "RETRIEVE_MAX_QUERY_TOKENS",
     ]
     for n in names:
         v = getattr(bounds, n)

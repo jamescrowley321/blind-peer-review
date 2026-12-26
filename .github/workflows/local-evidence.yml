@@ -2,7 +2,7 @@
 #
 # Deliberately light, and separate from Lint so Lint stays Node-only:
 #   * runs only when local-evidence/ (or this file) changes;
-#   * installs the `test` dependency group ALONE (pytest + pdfplumber, ~60 MB):
+#   * installs the `test` dependency group ALONE (pytest only):
 #     no torch, no transformers, no model weights. Every model is mocked;
 #   * asserts afterwards that nothing was downloaded into the model cache.
 # The real models are exercised by `local-evidence benchmark`, run locally after

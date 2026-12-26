@@ -39,10 +39,6 @@ MAX_NLI_WINDOWS = 2048  # passage windows scored per request, across all pairs
 DEFAULT_THREADS = 8
 MAX_THREADS = 64
 
-# Tables
-MAX_PDF_BYTES = 50 * 1024 * 1024
-MAX_PDF_PAGES = 200
-MAX_TABLE_ROWS = 5000  # across the whole document
 
 
 def thread_count(env, cpus):
@@ -140,12 +136,3 @@ def validate_nli(obj):
         pairs.append((_text(item.get("claim"), f"[{i}].claim"), _text(item.get("passage"), f"[{i}].passage")))
     return pairs
 
-
-def validate_tables(obj):
-    if not isinstance(obj, dict):
-        raise InputError("tables expects a JSON object {path}")
-    _no_extra(obj, {"path"}, "tables request")
-    path = obj.get("path")
-    if not isinstance(path, str) or not path:
-        raise InputError("path must be a non-empty string")
-    return path

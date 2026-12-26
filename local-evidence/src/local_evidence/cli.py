@@ -3,11 +3,10 @@
     setup       download pinned weights (the ONLY networked command)
     retrieve    {queries, passages, top_k?, candidates?} -> ranked passage indices
     nli         [{claim, passage}] -> [{label, scores, ...}]
-    tables      {path} -> table rows from a local PDF (needs the `tables` extra)
     benchmark   score the installed models against the committed fixture
     status      which pinned models are installed (offline)
 
-Exit codes: 0 ok, 1 internal error, 2 bad input, 3 models/extra not installed,
+Exit codes: 0 ok, 1 internal error, 2 bad input, 3 models not installed,
 4 benchmark below threshold. On failure stdout is {"error": {code, message}}.
 
 All scores are advisory: they rank and pre-screen evidence. Nothing here says
@@ -65,12 +64,6 @@ def _nli(payload, home):
     return {"advisory": True, "note": ADVISORY, "models": _pins(["nli", "reranker"]), "results": run_nli(pairs, model, ranker)}
 
 
-def _tables(payload, home):
-    from .tables import extract_tables
-
-    return {"advisory": True, **extract_tables(bounds.validate_tables(payload))}
-
-
 def _benchmark(fixture_path, home):
     from .benchmark import default_fixture_path, load_fixture, score
     from .nli import run_nli
@@ -113,7 +106,7 @@ def main(argv=None, stdin=None, stdout=None):
     parser = argparse.ArgumentParser(prog="local-evidence", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup", help="download pinned model weights (networked)")
-    for name in ("retrieve", "nli", "tables", "status"):
+    for name in ("retrieve", "nli", "status"):
         sub.add_parser(name)
     b = sub.add_parser("benchmark")
     b.add_argument("--fixture", help="fixture JSON (default: the committed one)")
@@ -143,7 +136,7 @@ def main(argv=None, stdin=None, stdout=None):
             _emit(stdout, report)
             return EXIT_OK if report["passed"] else EXIT_BELOW_THRESHOLD
         payload = bounds.read_json(stdin)
-        handler = {"retrieve": _retrieve, "nli": _nli, "tables": _tables}[args.command]
+        handler = {"retrieve": _retrieve, "nli": _nli}[args.command]
         _emit(stdout, handler(payload, home))
         return EXIT_OK
     except InputError as e:
@@ -154,10 +147,6 @@ def main(argv=None, stdin=None, stdout=None):
         return _error(stdout, "models_missing", str(e), EXIT_MODELS_MISSING)
     except Exception as e:  # noqa: BLE001 - reported, never swallowed
         from .benchmark import FixtureError
-        from .tables import TablesUnavailable
-
-        if isinstance(e, TablesUnavailable):
-            return _error(stdout, "tables_unavailable", str(e), EXIT_MODELS_MISSING)
         if isinstance(e, FixtureError):
             return _error(stdout, "fixture_error", str(e), EXIT_INPUT)
         if isinstance(e, offline.NetworkBlocked):

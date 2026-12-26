@@ -19,7 +19,6 @@ It is **advisory**. See [What the scores mean](#what-the-scores-mean-and-dont).
 |---|---|---|
 | `retrieve` | `{queries: [str], passages: [str], top_k?: int, candidates?: int}` | for each query, ranked passage **indices** with `rerank_score` and `embedding_score` |
 | `nli` | `[{claim, passage}]` | for each pair, `label` (`entailment` / `contradiction` / `neutral`), `scores`, `evidence_span`, `considered` |
-| `tables` | `{path: "/abs/file.pdf"}` | `{tables: [{page, index, rows: [[cell]]}], pages_scanned}` |
 | `benchmark` | none | accuracy against the committed fixture; exits 4 below threshold |
 | `status` | none | which pinned models are installed |
 | `setup` | none | downloads the pinned weights. **The only networked command.** |
@@ -36,7 +35,6 @@ installs the pinned Python version (3.12) itself.
 ```bash
 cd local-evidence
 uv sync --frozen                    # runtime deps from uv.lock (CPU-only torch on Linux)
-uv sync --frozen --extra tables     # optional: PDF table extraction (pdfplumber)
 uv run --frozen local-evidence setup      # download pinned weights (network, once)
 uv run --frozen local-evidence benchmark  # check them (offline)
 ```
@@ -48,15 +46,6 @@ the PyPI wheel is used. Every dependency is pinned exactly in `pyproject.toml`
 and locked with hashes in `uv.lock`. `exclude-newer = "7 days"` is a
 dependency cooldown, so `uv lock` never resolves a release less than a week
 old.
-
-**Known advisory.** [GHSA-rr9w-vmjp-9cg9](https://osv.dev/GHSA-rr9w-vmjp-9cg9)
-(Pillow, Medium) has no fixed release. Pillow arrives only through pdfplumber,
-in the `tables` extra and the test group, and pdfplumber uses it only to
-render pages (`page.to_image`). `tables` never renders pages, and nothing here
-uses `ImageMath` or decodes TIFF. The exception is recorded, with that
-reasoning and an expiry date, in
-[`local-evidence/osv-scanner.toml`](../local-evidence/osv-scanner.toml).
-Remove it when Pillow publishes a fix.
 
 By default the weights go in
 `${XDG_CACHE_HOME:-~/.cache}/blind-peer-review/local-evidence/models/<org>--<name>/<sha>/`.
@@ -103,7 +92,7 @@ The bridge adds a fourth layer. It runs `uv run --offline --frozen --no-sync`,
 so uv can't resolve, install or download Python, and it forces `UV_OFFLINE=1`
 and `UV_PYTHON_DOWNLOADS=never`.
 
-This was checked by running `benchmark`, `retrieve`, `nli` and `tables` inside
+This was checked by running `benchmark`, `retrieve` and `nli` inside
 a network namespace with no interfaces (`unshare -rn`), where all of them
 succeeded.
 
@@ -136,7 +125,6 @@ Measured on Linux x86-64 (22 cores):
 | | Size |
 |---|---|
 | `.venv` after `uv sync --frozen` | ~1.1 GB (CPU torch is ~800 MB of that) |
-| `tables` extra (pdfplumber, pdfminer.six, pypdfium2, Pillow) | ~25 MB more |
 | Weights after `setup` | ~930 MB (bge 129 MB, MiniLM 88 MB, DeBERTa 715 MB) |
 | Peak RAM, `retrieve` | ~0.5 GB |
 | Peak RAM, `nli` (NLI + reranker) | ~0.9 GB |
@@ -167,7 +155,6 @@ over the first N passages looks exactly like a ranking over all of them.
 | model tokens | 512 (each model's `max_position_embeddings`) |
 | NLI passage window / claim cap | 128 tokens / 128 tokens (and at most half the window) |
 | NLI windows scored per pair / per request | 3 most relevant / 2048 windows considered |
-| PDF size / pages / table rows | 50 MiB / 200 / 5000 |
 
 Text that is cut to fit a model window is always reported. `retrieve` lists
 `truncated_passages`, the passages that lost text past the window; split them
@@ -189,9 +176,7 @@ SIGINT, SIGTERM or SIGHUP. If its handler is the only one for the signal, it
 then re-raises the signal, so the parent's default behaviour is unchanged.
 Process-tree killing is POSIX-only. On Windows only uv itself is killed.
 
-Memory is not capped. A hostile PDF, such as a decompression bomb, can use a
-lot of memory before the timeout fires. Only pass `tables` PDFs that you
-would open yourself.
+Memory is not capped beyond the input bounds; the timeout bounds CPU time.
 
 ## How `nli` handles long passages
 
@@ -269,9 +254,9 @@ They **never block, and never clear, a finding**:
 ## Node API (for callers)
 
 ```js
-import { retrieve, nli, tables, detect, skipNote } from "./scripts/local-evidence.mjs";
+import { retrieve, nli, detect, skipNote } from "./scripts/local-evidence.mjs";
 
-const r = await retrieve({ queries, passages, top_k: 5 });   // or nli([{claim, passage}]), tables("/abs.pdf")
+const r = await retrieve({ queries, passages, top_k: 5 });   // or nli([{claim, passage}])
 if (!r.available || !r.ok) notes.push(skipNote(r));        // degrade visibly, keep reviewing
 else use(r.result.results);                                  // indices into YOUR passages
 ```
@@ -280,7 +265,7 @@ Every call resolves to one of these:
 
 - `{available: false, reason}`: the package isn't installed, uv isn't found
   or can't be started, there's no `.venv`, the models aren't set up or no
-  longer match their sha256, or the `tables` extra is missing;
+  longer match their sha256;
 - `{available: true, ok: true, result}`: the CLI's JSON;
 - `{available: true, ok: false, error: {code, message}}`, where `code` is one
   of `timeout`, `output_too_large`, `malformed_output`, `input_too_large`,
@@ -294,24 +279,10 @@ reached through the bridge.
 
 `node scripts/local-evidence.mjs status` prints the detection result.
 
-## PDF tables
+## Out of scope: PDFs and tables
 
-`tables` uses [pdfplumber](https://github.com/jsvine/pdfplumber) (MIT) behind
-the `tables` extra. It reads ruled tables from the PDF's own drawing and text
-operators, with no model weights and no network. It doesn't OCR scanned pages,
-and it can miss tables drawn without rules.
-
-A layout model such as [docling](https://github.com/docling-project/docling)
-would cover those cases. It was left out of this first version because it
-brings its own layout and table-structure models (hundreds of MB more, with a
-separate download path to pin) and a much larger dependency tree. It can be
-added later as a second extra, with its models pinned in `models.json` in the
-same way.
-
-The path must be absolute and name a regular file with a `%PDF-` header. It is
-opened once with `O_NOFOLLOW`, and every check runs on that descriptor. A
-symlink as the **final** path component is refused. Symlinked parent
-directories are still followed, so pass paths you control.
+PDF and table extraction are not part of this pipeline. Document repos are
+Markdown, so passages arrive as text.
 
 ## Tests
 
@@ -325,5 +296,5 @@ They cover input bounds, long-input windowing, retrieval ranking, fixture
 parsing and scoring, setup pinning and hash checks, offline enforcement and
 the CLI. They run in the path-filtered
 [`local-evidence.yml`](../.github/workflows/local-evidence.yml) workflow,
-which installs only the `test` group (~60 MB) and asserts that no weights were
+which installs only the `test` group (pytest, ~8 MB) and asserts that no weights were
 downloaded.

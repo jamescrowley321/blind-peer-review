@@ -26,7 +26,7 @@ import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const SUBCOMMANDS = Object.freeze(["retrieve", "nli", "tables"]);
+export const SUBCOMMANDS = Object.freeze(["retrieve", "nli"]);
 
 export const LIMITS = Object.freeze({
   timeoutMs: 120_000, // model load + scoring on CPU; the caller may lower it
@@ -253,7 +253,7 @@ export async function runLocalEvidence(subcommand, payload, opts = {}) {
   const cliError = isObject && body.error && typeof body.error === "object" ? body.error : null;
 
   if (r.code === 3) {
-    // Models not set up, or the `tables` extra not installed: degrade, don't fail.
+    // Models not set up (or changed since setup): degrade, don't fail.
     return { available: false, reason: String(cliError?.message || r.stderr.trim() || "local evidence models are not set up") };
   }
   if (r.code !== 0) {
@@ -268,8 +268,6 @@ export async function runLocalEvidence(subcommand, payload, opts = {}) {
 export const retrieve = (request, opts) => runLocalEvidence("retrieve", request, opts);
 /** [{ claim, passage }] -> [{ label, scores, evidence_span, considered, ... }]. */
 export const nli = (pairs, opts) => runLocalEvidence("nli", pairs, opts);
-/** Absolute path to a local PDF -> { tables: [{ page, index, rows }], pages_scanned }. */
-export const tables = (pdfPath, opts) => runLocalEvidence("tables", { path: pdfPath }, opts);
 
 /** The line a review prints when local evidence did not contribute. null when it did. */
 export function skipNote(result) {

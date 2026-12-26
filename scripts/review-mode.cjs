@@ -453,7 +453,8 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
     const out = path.resolve(repo, opt.out ?? ".blind-peer-review/out");
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "lenses", "manifest.json"), "utf8"));
     const diff = fs.readFileSync(path.resolve(cwd, opt.diff), "utf8");
-    for (const f of ["source-context.md", "review-sections.json"]) fs.rmSync(path.join(out, f), { force: true });
+    const { removeOutput } = require("./safe-output.cjs");
+    for (const f of ["source-context.md", "review-sections.json"]) removeOutput(path.join(out, f));
     const cfg = readBaseDocumentsConfig({ repo, base: opt.base, manifest, modeFlag: mode });
     const warnings = cfg.warning ? [cfg.warning] : [];
     const sel = selectReviewMode({ files: fileStats(diff), override: mode, documents: cfg.documents });

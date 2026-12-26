@@ -559,7 +559,22 @@ test("dispatch: evidence and existing_work get the pinned source context", (t) =
   assert.equal(res.status, 0, out);
   assert.match(prompts["Existing Work"], /\[decisions\] docs\/decisions\/001-sync\.md: 001 Sync/);
   assert.match(prompts.Evidence, /Last writer wins\./);
-  assert.doesNotMatch(prompts.Terms, /Source context \(bpr\.source-context/);
+  for (const [name, p] of Object.entries(prompts)) {
+    if (SOURCE_CONTEXT_LENSES.some((k) => NAME[k] === name)) continue;
+    assert.doesNotMatch(p, /Source context \(bpr\.source-context/, name);
+  }
+  assert.ok(Object.keys(prompts).length > 2, Object.keys(prompts).join(", "));
+});
+
+test("planReview: a stale output under a symlinked out dir is refused, never deleted through the link", () => {
+  const repo = mkdtempSync(join(tmpdir(), "bpr-plan-link-"));
+  const elsewhere = mkdtempSync(join(tmpdir(), "bpr-elsewhere-"));
+  try {
+    writeFileSync(join(elsewhere, "review-sections.json"), "keep me");
+    symlinkSync(elsewhere, join(repo, "out"));
+    assert.throws(() => planReview({ diff: CODE_DIFF, manifest, chooseLenses, readFile: () => null, outDir: join(repo, "out") }), /symlink/);
+    assert.equal(readFileSync(join(elsewhere, "review-sections.json"), "utf8"), "keep me");
+  } finally { rmSync(repo, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }); }
 });
 
 test("planReview: a forced documents review of a mixed diff tells the security lenses about the code files", () => {

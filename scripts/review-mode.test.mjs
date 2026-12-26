@@ -499,7 +499,7 @@ test("action.yml: the matrix falls back to `enabled` when the step did not run",
 // ── the CLI the check skill calls, so the host model never classifies files itself ──
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
 
 function cliRepo(t, { base, change, commitChange = false }) {
   const repo = mkdtempSync(join(tmpdir(), "bpr-mode-cli-"));
@@ -575,4 +575,25 @@ test("CLI: bad arguments exit 2", (t) => {
   assert.equal(cli(["--mode", "docs", "--diff", patch], repo).status, 2);
   assert.equal(cli([], repo).status, 2);
   assert.equal(cli(["--diff", patch, "--bogus"], repo).status, 2);
+});
+
+test("CLI: a symlinked output dir (or parent inside the repo) is refused; nothing outside is deleted", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n" } });
+  const elsewhere = mkdtempSync(join(tmpdir(), "bpr-elsewhere-"));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  writeFileSync(join(elsewhere, "source-context.md"), "keep me");
+  for (const link of [".blind-peer-review/out", ".blind-peer-review"]) {
+    rmSync(join(repo, ".blind-peer-review"), { recursive: true, force: true });
+    mkdirSync(join(repo, ".blind-peer-review"), { recursive: true });
+    if (link === ".blind-peer-review") {
+      rmSync(join(repo, ".blind-peer-review"), { recursive: true, force: true });
+      mkdirSync(join(elsewhere, "out"), { recursive: true });
+      writeFileSync(join(elsewhere, "out", "source-context.md"), "keep me");
+    }
+    symlinkSync(elsewhere, join(repo, link));
+    const r = cli(["--diff", patch, "--repo", repo], repo);
+    assert.equal(r.status, 2, `${link}: ${r.stdout}`);
+    assert.match(r.stderr, /symlink/, link);
+    assert.equal(readFileSync(join(elsewhere, link === ".blind-peer-review" ? "out/source-context.md" : "source-context.md"), "utf8"), "keep me", link);
+  }
 });

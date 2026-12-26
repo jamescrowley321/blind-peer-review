@@ -207,9 +207,16 @@ the lenses see that it is incomplete. They print a warning, and add an
 `[EVIDENCE GAP: index_truncated]` NITPICK too, and never to conclude from a
 partial index that nothing else exists.
 
-In-host, the `check` skill builds the same bundle with the
-`source-context.mjs` command line into `.blind-peer-review/out/source-context.md`,
-and the two host agents read it.
+In-host, the `check` skill builds the same bundle with
+`source-context.mjs --out .blind-peer-review/out/source-context.md`, and the
+two host agents read it. `--out` writes through the same safe writer as the
+runners: it refuses a symlinked file or directory on the way and replaces the
+file atomically. Removing a stale copy refuses symlinks the same way.
+
+Every rendered bundle has one `Status: ok` or `Status: FAILED (<class>)` line
+and ends with `----- END OF SOURCE CONTEXT BUNDLE (bpr.source-context/v1) -----`.
+The personas count context as present only when both are there; a bundle
+missing either was cut short and is treated as failed.
 
 **Not in CI yet.** The action's lens jobs check out the PR head, and a document
 lens there fetches its diff through `get_pr_diff` at run time. No step fetches

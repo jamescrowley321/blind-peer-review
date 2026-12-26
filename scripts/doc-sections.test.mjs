@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { splitSections, parseDiffFiles, changedSections, renderSectionIndex, attachContext } = require("./doc-sections.cjs");
+const { splitSections, parseDiffFiles, headerPaths, changedSections, renderSectionIndex, attachContext } = require("./doc-sections.cjs");
 
 const md = (...lines) => lines.join("\n");
 const headings = (doc) => splitSections(doc).sections.map((s) => s.heading);
@@ -342,6 +342,22 @@ test("diff.noprefix paths are taken as written, even a path that starts with a/"
 test("a diff.noprefix rename from a/… to b/… keeps the rename lines' paths", () => {
   const diff = md("diff --git a/x.md b/x.md", "similarity index 90%", "rename from a/x.md", "rename to b/x.md", "--- a/x.md", "+++ b/x.md", "@@ -1 +1 @@", "-x", "+y", "");
   assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path, f.status]), [["a/x.md", "b/x.md", "renamed"]]);
+});
+
+test("an unquoted path with a space next to a C-quoted path parses, prefixes stripped", () => {
+  const diff = md('diff --git a/a b.md "b/caf\\303\\251.md"', "similarity index 90%", "rename from a b.md", 'rename to "caf\\303\\251.md"',
+    "--- a/a b.md\t", '+++ "b/caf\\303\\251.md"', "@@ -1 +1 @@", "-x", "+y", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path]), [["a b.md", "café.md"]]);
+  const { paths, prefix } = headerPaths('a/a b.md "b/caf\\303\\251.md"');
+  assert.deepEqual([paths, prefix], [["a b.md", "café.md"], ["a/", "b/"]]);
+  const rev = headerPaths('"a/caf\\303\\251.md" b/a b.md');
+  assert.deepEqual([rev.paths, rev.prefix], [["café.md", "a b.md"], ["a/", "b/"]]);
+});
+
+test("copy from / copy to set the copy's paths", () => {
+  const diff = md("diff --git docs/a.md docs/copy.md", "similarity index 90%", "copy from docs/a.md", "copy to docs/copy.md",
+    "--- docs/a.md", "+++ docs/copy.md", "@@ -1 +1 @@", "-x", "+z", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path, f.status]), [["docs/a.md", "docs/copy.md", "copied"]]);
 });
 
 test("a mnemonic-prefix new file and a rename keep their real paths", () => {

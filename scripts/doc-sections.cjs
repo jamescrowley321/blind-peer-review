@@ -231,9 +231,14 @@ function headerPaths(rest) {
     if (a === b) return { paths: [a, b], prefix: NO_PREFIX };
     return null;
   };
-  if (rest.startsWith('"') || / "/.test(rest)) {
-    const tokens = [...rest.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) => (m[1] != null ? unquote(m[1]) : m[2]));
-    const [a = "", b = a] = tokens;
+  // One side C-quoted: split at the quoted token's boundary, never at a space
+  // inside the other, unquoted path ("a/a b.md" next to "b/caf\303\251.md").
+  const Q = '"((?:[^"\\\\]|\\\\.)*)"';
+  const lead = rest.match(new RegExp(`^${Q} (.*)$`));
+  const tail = !lead && rest.match(new RegExp(`^(.*) ${Q}$`));
+  if (lead || tail) {
+    const side = (t) => (t.startsWith('"') && t.endsWith('"') && t.length > 1 ? unquote(t.slice(1, -1)) : t);
+    const [a, b] = lead ? [unquote(lead[1]), side(lead[2])] : [tail[1], unquote(tail[2])];
     const same = pick(a, b);
     if (same) return same;
     const p = PREFIX_PAIRS.find(([s, d]) => a.startsWith(s) && b.startsWith(d)) ?? NO_PREFIX;
@@ -301,9 +306,11 @@ function parseDiffFiles(diff) {
     else if (line.startsWith("deleted file mode")) f.status = "deleted";
     else if (line.startsWith("rename from ")) { f.status = "renamed"; f.oldPath = diffPath(line.slice(12)); }
     else if (line.startsWith("rename to ")) { f.status = "renamed"; f.path = diffPath(line.slice(10)); }
-    // The rename lines carry exact, unprefixed paths; they win over ---/+++.
-    else if (line.startsWith("--- ")) { const p = diffPath(line.slice(4), f.prefix[0]); if (p && f.status !== "renamed") f.oldPath = p; }
-    else if (line.startsWith("+++ ")) { const p = diffPath(line.slice(4), f.prefix[1]); if (f.status === "renamed") continue; if (p) f.path = p; else f.path = f.oldPath; }
+    else if (line.startsWith("copy from ")) { f.status = "copied"; f.oldPath = diffPath(line.slice(10)); }
+    else if (line.startsWith("copy to ")) { f.status = "copied"; f.path = diffPath(line.slice(8)); }
+    // The rename and copy lines carry exact, unprefixed paths; they win over ---/+++.
+    else if (line.startsWith("--- ")) { const p = diffPath(line.slice(4), f.prefix[0]); if (p && f.status !== "renamed" && f.status !== "copied") f.oldPath = p; }
+    else if (line.startsWith("+++ ")) { const p = diffPath(line.slice(4), f.prefix[1]); if (f.status === "renamed" || f.status === "copied") continue; if (p) f.path = p; else f.path = f.oldPath; }
     else if (line.startsWith("Binary files ") || line === "GIT binary patch") f.binary = true;
   }
   finish();

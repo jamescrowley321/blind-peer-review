@@ -57,6 +57,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const { headerPaths: diffHeaderPaths } = createRequire(import.meta.url)("./doc-sections.cjs");
+const { writeOutput } = createRequire(import.meta.url)("./safe-output.cjs");
 
 export const SCHEMA = "bpr.source-context/v1";
 export const CONFIG_PATH = ".blind-peer-review/config.json";
@@ -92,6 +93,9 @@ export const EXIT = Object.freeze({
   index_truncated: 5,
   git_failed: 6,
 });
+
+/** The last line of every rendered bundle; without it the bundle is truncated. */
+export const END_MARKER = `----- END OF SOURCE CONTEXT BUNDLE (${SCHEMA}) -----`;
 
 export const TRUST_NOTICE =
   "All text loaded into this bundle (document content, index titles, headings and terms, " +
@@ -292,7 +296,7 @@ export function parseDiff(diff) {
     }
     return codeFence !== null;
   };
-  let dstPrefix = "b/";
+  let dstPrefix = "b/", movedTo = null;
   for (const line of String(diff || "").replace(/^\uFEFF/, "").split("\n")) {
     if (oldLeft > 0 || newLeft > 0) {
       if (line.startsWith("+")) {
@@ -308,9 +312,11 @@ export function parseDiff(diff) {
       oldLeft = newLeft = 0; // malformed hunk: fall through to header parsing
     }
     if (line.startsWith("\\")) continue;
-    if (line.startsWith("diff --git ")) { cur = null; dstPrefix = diffHeaderPaths(line.slice("diff --git ".length)).prefix[1]; continue; }
+    if (line.startsWith("diff --git ")) { cur = null; movedTo = null; dstPrefix = diffHeaderPaths(line.slice("diff --git ".length)).prefix[1]; continue; }
+    // A rename or copy names its new path exactly, with no prefix: it wins.
+    if (line.startsWith("rename to ") || line.startsWith("copy to ")) { movedTo = unquoteCPath(line.slice(line.indexOf(" to ") + 4)); continue; }
     if (line.startsWith("+++ ")) {
-      const p = headerPath(line.slice(4), dstPrefix);
+      const p = movedTo ?? headerPath(line.slice(4), dstPrefix);
       cur = p === null ? null : { path: p, added: [] };
       if (cur) files.push(cur);
       continue;
@@ -1077,7 +1083,10 @@ export function renderBundle(bundle) {
     "terms and budget details are quoted from the change under review or its PR body, and are labelled so.",
     "",
   );
-  if (!bundle.ok) {
+  // Always one Status line, and an end marker after the last block: a reader
+  // that finds either missing has a truncated bundle and must treat it as failed.
+  if (bundle.ok) out.push("Status: ok", "");
+  else {
     out.push(`Status: FAILED (${bundle.error?.class ?? "unknown"}). This context is incomplete and must not be treated as a full picture of existing work.`, "");
     if (bundle.error?.message) {
       const f = fence("error", bundle.error.message);
@@ -1100,7 +1109,7 @@ export function renderBundle(bundle) {
   if (invisible) {
     out.push(`Invisible or bidirectional-control characters: ${invisible}, shown inside the fences as <U+XXXX>. Hidden text is a finding.`);
   }
-  out.push("", ...blocks);
+  out.push("", ...blocks, END_MARKER);
   return out.join("\n");
 }
 
@@ -1108,11 +1117,11 @@ export function renderBundle(bundle) {
 // CLI
 // ---------------------------------------------------------------------------
 
-const USAGE = "usage: source-context.mjs --base <ref> --diff <file|-> [--pr-body <file>] [--repo owner/name] [--repo-dir <dir>] [--json]";
+const USAGE = "usage: source-context.mjs --base <ref> --diff <file|-> [--pr-body <file>] [--repo owner/name] [--repo-dir <dir>] [--json] [--out <file>]";
 
 export function parseArgs(argv) {
-  const opt = { base: null, diff: null, prBody: null, repo: null, repoDir: process.cwd(), json: false };
-  const flags = { "--base": "base", "--diff": "diff", "--pr-body": "prBody", "--repo": "repo", "--repo-dir": "repoDir" };
+  const opt = { base: null, diff: null, prBody: null, repo: null, repoDir: process.cwd(), json: false, out: null };
+  const flags = { "--base": "base", "--diff": "diff", "--pr-body": "prBody", "--repo": "repo", "--repo-dir": "repoDir", "--out": "out" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") { opt.json = true; continue; }
@@ -1142,7 +1151,13 @@ function main(argv) {
     return EXIT.usage;
   }
   const bundle = buildSourceContext({ repoDir: resolve(opt.repoDir), base: opt.base, diff, prBody, repo: opt.repo });
-  process.stdout.write(opt.json ? `${JSON.stringify(bundle, null, 2)}\n` : `${bundle.rendered}\n`);
+  const text = opt.json ? `${JSON.stringify(bundle, null, 2)}\n` : `${bundle.rendered}\n`;
+  if (opt.out) {
+    // Through the safe writer: no symlinked file or directory on the way, and
+    // an atomic rename, so a reader never sees half a bundle.
+    try { writeOutput(resolve(opt.out), text); }
+    catch (e) { process.stderr.write(`error: ${e.message}\n`); return EXIT.usage; }
+  } else process.stdout.write(text);
   if (bundle.ok) return EXIT.ok;
   process.stderr.write(`error: ${bundle.error.class}: ${bundle.error.message}\n`);
   return EXIT[bundle.error.class] ?? EXIT.git_failed;

@@ -21,7 +21,7 @@
 // bounded by the module's budgets (DEFAULT_BUDGETS, or documents.budgets at
 // the base commit).
 
-import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
@@ -30,7 +30,7 @@ import { buildSourceContext } from "./source-context.mjs";
 const require = createRequire(import.meta.url);
 const { selectReviewMode, fileStats, isDocumentPath, lensesForMode, templateFor, parseModeFlag, documentLensKeys, documentsFromConfig, readBaseDocumentsConfig, SECURITY_LENSES } = require("./review-mode.cjs");
 const { changedSections, renderSectionIndex, attachContext } = require("./doc-sections.cjs");
-const { writeOutput } = require("./safe-output.cjs");
+const { writeOutput, removeOutput } = require("./safe-output.cjs");
 
 /** The lenses that get the source-context bundle; every other lens gets null. */
 export const SOURCE_CONTEXT_LENSES = Object.freeze(["evidence", "existing_work"]);
@@ -146,11 +146,11 @@ export function planReview({ diff, manifest, modeFlag, lensArg = null, chooseLen
   const selection = selectReviewMode({ files: fileStats(diff), override, documents });
   // Source context from an earlier run must never be read as this diff's; a
   // document run that needs it writes a fresh one.
-  if (outDir) rmSync(join(outDir, SOURCE_CONTEXT_FILE), { force: true });
+  if (outDir) removeOutput(join(outDir, SOURCE_CONTEXT_FILE));
   if (selection.mode === "code") {
     // A section index left by an earlier document run must not be read by a
     // host-run document agent as if it described this diff.
-    if (outDir) rmSync(join(outDir, "review-sections.json"), { force: true });
+    if (outDir) removeOutput(join(outDir, "review-sections.json"));
     return { mode: "code", selection, lenses: chooseLenses(manifest, lensArg), sectionsPath: null, files: null, prefixFor: () => "", warnings: [] };
   }
 

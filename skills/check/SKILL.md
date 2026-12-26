@@ -59,7 +59,8 @@ local twin of the CI merge gate; the personas are the same markdown files.
   `config_source` and `warnings`. It reads the repo's `documents` config from
   the merge base, never from the branch under review, and removes any
   `source-context.md` or `review-sections.json` an earlier run left in
-  `.blind-peer-review/out/`. If it exits non-zero, stop and report its error.
+  `.blind-peer-review/out/`. It refuses (exit 2) when that directory, or any
+  directory above it, is a symlink. If it exits non-zero, stop and report its error.
   Repeat every warning to the user.
 - The default set is that `lenses` array, as printed. Do not hard-code a list
   here, and do not edit it: in code mode it is every manifest lens with
@@ -86,15 +87,19 @@ local twin of the CI merge gate; the personas are the same markdown files.
 
   ```
   node ${CLAUDE_PLUGIN_ROOT}/scripts/source-context.mjs --base <merge_base> \
-    --diff .blind-peer-review/out/review-diff.patch > .blind-peer-review/out/source-context.md
+    --diff .blind-peer-review/out/review-diff.patch --out .blind-peer-review/out/source-context.md
   ```
 
-  It reads git objects at that commit only. Exit 0 is a complete bundle. Exits
-  3 to 6 (5 is `index_truncated`) still write a bundle marked `Status: FAILED`:
-  keep it, tell the user, and list it under an "Evidence gap" heading in your
-  summary. It is never a complete picture of existing work. Exit 2 is a usage
-  error with nothing written: delete the empty file and report the error. With
-  no `merge_base`, skip this step; the two lenses then see only the diff.
+  Use `--out`, never a shell redirect: it refuses a symlinked output file or
+  directory and writes atomically, so a lens never reads half a bundle. It
+  reads git objects at that commit only. Exit 0 is a complete bundle
+  (`Status: ok`). Exits 3 to 6 (5 is `index_truncated`) write a bundle marked
+  `Status: FAILED`: keep it, tell the user, and list it under an "Evidence
+  gap" heading in your summary. It is never a complete picture of existing
+  work. ANY other exit code (2, a crash, a signal, a missing `node`) is an
+  error: remove `.blind-peer-review/out/source-context.md` if it exists,
+  report the error, and run the two lenses without context. With no
+  `merge_base`, skip this step; the two lenses then see only the diff.
 
 ## 3. Resolve each persona (local override wins)
 

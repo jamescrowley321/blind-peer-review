@@ -52,6 +52,7 @@ jobs:
             "scripts/model-slots.test.mjs",
             "scripts/model-family.cjs",
             "scripts/model-family.test.mjs",
+            "scripts/model-family-wiring.test.mjs",
             "scripts/child-reaper.mjs",
             "scripts/dispatch-cleanup.test.mjs",
             "scripts/lens-matrix.mjs",
@@ -396,6 +397,13 @@ jobs:
       # provenance, the stricter-only rule, and chain filtering under require.
       - name: Unit-test model-family independence (offline)
         run: node --check scripts/model-family.cjs && node --test scripts/model-family.test.mjs
+
+      # The same module wired into run-local.mjs, dispatch.mjs, the CI lens job
+      # (chain resolve, the posted review's marker, a require block) and the
+      # gate's coverage section; action.yml takes the policy from inputs only.
+      # Stub pi and a fake GitHub client; no model calls.
+      - name: Unit-test model-family independence wiring (runners, lens job, gate; offline)
+        run: node --test scripts/model-family-wiring.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs scripts/location-evidence.test.mjs

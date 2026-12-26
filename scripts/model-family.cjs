@@ -32,17 +32,19 @@
 //
 //   off      nothing is checked or reported
 //   warn     (default) every model runs; a reviewer of the author's family, or
-//            one whose independence cannot be shown, is reported, and the gate
-//            reports a coverage gap
+//            one whose independence cannot be shown, is reported
 //   require  a chain entry that is not shown independent is skipped in favour
 //            of the next entry that is; a chain with none fails the lens closed
-//            (same_family or family_unverified), and the gate fails on a
-//            coverage gap
+//            (same_family or family_unverified)
 //
-// Coverage. A run needs completed reviews from at least MIN_FAMILIES distinct
-// families independent of the author. Only a lane's final successful attempt
-// counts (the model that produced the posted review); a lane that completed
-// with an evidence gap still counts.
+// Coverage. A run should have completed reviews from at least MIN_FAMILIES
+// distinct families independent of the author; with fewer, the report says
+// **Coverage gap** under warn and require alike. The gap is reported, never
+// enforced: require is enforced per lens, and a run that reviews every lens
+// with one family (a single default model, or dispatch.mjs's one chain) would
+// otherwise never pass. Only a lane's final successful attempt counts (the
+// model that produced the posted review); a lane that completed with an
+// evidence gap still counts.
 //
 // The same functions are used by the local runners (run-local.mjs,
 // dispatch.mjs), the CI lens job (ci-chain.mjs resolve, parse-and-post.cjs)
@@ -174,7 +176,8 @@ const WORDS = [
   [/\b(?:copilot|cursor|devin|windsurf|aider)\b/i, UNKNOWN],
 ];
 const SLUG_IN_TEXT = /\b[a-z0-9][a-z0-9.-]*\/[a-z0-9][a-z0-9._:-]*/gi;
-const MAX_TEXT = 1024 * 1024;
+// Past this the text is cut: a cap on work, far above a PR body plus 250 commits.
+const MAX_TEXT = 16 * 1024 * 1024;
 
 function familiesInText(text) {
   const out = [];
@@ -298,7 +301,13 @@ function applyFamilyPolicy(chain, author, { policy, reviewer } = {}) {
   const entries = (chain || []).map((m) => independenceOf(m, author, { reviewer }));
   if (p === "off") return { policy: p, entries, run: [...(chain || [])], skipped: [], warnings: [], blocked: null };
   const bad = entries.filter((e) => e.status !== "independent");
-  if (p === "warn") return { policy: p, entries, run: [...(chain || [])], skipped: [], warnings: bad.map((e) => e.reason), blocked: null };
+  if (p === "warn") {
+    // An undeclared author makes every entry unverified: one line, not one per model.
+    const warnings = (author || resolveAuthor({})).status === "unknown" && bad.length
+      ? ["the author is unknown (undeclared), so no reviewer is assumed independent; declare it with author_model / --author-model"]
+      : bad.map((e) => e.reason);
+    return { policy: p, entries, run: [...(chain || [])], skipped: [], warnings, blocked: null };
+  }
   const run = entries.filter((e) => e.status === "independent").map((e) => e.model);
   const skipped = bad.map((e) => ({ ...e, reason: `${e.reason}: skipped (family_policy require)` }));
   let blocked = null;
@@ -381,13 +390,76 @@ function renderIndependence({ policy, author, coverage: cov, blocked = [] }) {
   const n = cov?.independent?.length || 0;
   const fams = n ? ` (${cov.independent.join(", ")})` : "";
   if (cov?.gap) {
-    lines.push(`**Coverage gap**: ${n} independent reviewer famil${n === 1 ? "y" : "ies"}${fams}; at least ${MIN_FAMILIES} are required. ` +
+    lines.push(`**Coverage gap**: ${n} independent reviewer famil${n === 1 ? "y" : "ies"}${fams}; at least ${MIN_FAMILIES} are needed (reported, not enforced). ` +
       "Another version of the same family does not count, and an unknown author or reviewer family is never assumed independent.", "");
   } else {
     lines.push(`Coverage: ${n} independent reviewer families${fams}.`, "");
   }
   lines.push(modelsMarker(author, cov));
   return lines;
+}
+
+/**
+ * The local runners' settings (run-local.mjs, dispatch.mjs): a flag, else the
+ * environment (BPR_FAMILY_POLICY, BPR_AUTHOR_MODEL), else the USER config
+ * (`familyPolicy`, `authorModel` in $XDG_CONFIG_HOME/blind-peer-review/
+ * config.json), else the default. Never the repo under review's own config:
+ * that is the change's author's file. Throws on an invalid value.
+ */
+function localFamilySettings({ policyFlag = null, authorFlag = null, env = {}, userConfig = null } = {}) {
+  const pick = (flag, flagName, envName, key) => {
+    if (flag != null) return { value: flag, source: flagName };
+    if (env[envName] != null && env[envName] !== "") return { value: env[envName], source: envName };
+    if (userConfig && userConfig[key] != null) {
+      if (typeof userConfig[key] !== "string") throw new Error(`user config: ${key} must be a string`);
+      return { value: userConfig[key], source: "user config" };
+    }
+    return { value: "", source: "default" };
+  };
+  const p = pick(policyFlag, "--family-policy", "BPR_FAMILY_POLICY", "familyPolicy");
+  const a = pick(authorFlag, "--author-model", "BPR_AUTHOR_MODEL", "authorModel");
+  return {
+    policy: parsePolicy(p.value, p.source === "default" ? "family_policy" : p.source),
+    declared: parseAuthorDeclaration(a.value, a.source === "default" ? "author_model" : a.source),
+    sources: { policy: p.source, author: a.source },
+  };
+}
+
+/** The commit messages on base..HEAD: untrusted provenance text, additive only. Empty on any error. */
+function commitMessages(repo, base) {
+  if (!base || typeof base !== "string" || base.startsWith("-")) return "";
+  try {
+    return require("node:child_process").execFileSync("git", ["-C", repo, "log", "--format=%B", `${base}..HEAD`, "--"], {
+      encoding: "utf8", maxBuffer: MAX_TEXT, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch { return ""; }
+}
+
+/**
+ * The gate's view (#218): each expected lens's latest review, by the model its
+ * marker names. A lens with no review did not complete; a review with no
+ * marker (an older action, another workflow) completed on an unknown model.
+ * Null under `off`.
+ * @param {{policy: string, author: string, expected: string[], reviews: Map<string, {body?: string}>}} o
+ */
+function gateIndependence({ policy, author, expected, reviews }) {
+  const p = parsePolicy(policy, "family_policy");
+  if (p === "off") return null;
+  const a = authorFromJson(author);
+  const lanes = (expected || []).map((lens) => {
+    const r = reviews.get(lens);
+    if (!r) return { lens, model: null, completed: false };
+    const m = parseReviewMarker(r.body);
+    return { lens, model: m ? m.model : null, completed: m ? m.completed : true };
+  });
+  return { policy: p, author: a, coverage: coverage(lanes, a) };
+}
+
+/** One sentence for a gap, for a log line or a failure. */
+function gapMessage(ind) {
+  const c = ind.coverage;
+  return `model-family coverage gap: ${c.independent.length} independent reviewer famil${c.independent.length === 1 ? "y" : "ies"}` +
+    `${c.independent.length ? ` (${c.independent.join(", ")})` : ""}, at least ${c.required} required; author ${describeAuthor(ind.author)}`;
 }
 
 /**
@@ -430,5 +502,6 @@ module.exports = {
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   authorFromJson, authorToJson, describeAuthor,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker, renderIndependence,
+  gateIndependence, gapMessage, localFamilySettings, commitMessages,
   run,
 };

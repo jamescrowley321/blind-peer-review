@@ -276,7 +276,7 @@ test("renderIndependence says same family as the author, and the coverage gap, i
   assert.match(md, /Policy: `warn`/);
   assert.match(md, /Author: anthropic \(declared\)/);
   assert.match(md, /Cold Read.*same family as the author/);
-  assert.match(md, /\*\*Coverage gap\*\*: 1 independent reviewer family \(google\); at least 2 are required/);
+  assert.match(md, /\*\*Coverage gap\*\*: 1 independent reviewer family \(google\); at least 2 are needed \(reported, not enforced\)/);
   assert.match(md, /<!-- bpr-models:v1 author=anthropic reviewers=anthropic,google -->/);
   const unknown = renderIndependence({ policy: "warn", author: resolveAuthor({}), coverage: coverage([], resolveAuthor({})) }).join("\n");
   assert.match(unknown, /Author: unknown \(undeclared; not assumed independent\)/);

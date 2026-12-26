@@ -18,6 +18,7 @@ const { buildReport, renderReport, parseReview } = require(__dirname + "/finding
 const { headSha: resolveHeadSha } = require(__dirname + "/head-sha.cjs");
 const { combinedVerdict } = require(__dirname + "/reviewer-failure.cjs");
 const { readLedgerDir, lensKeysFor } = require(__dirname + "/attempt-ledger.cjs");
+const { gateIndependence, gapMessage } = require(__dirname + "/model-family.cjs");
 
 async function run({ core, github, context, env }) {
   // Validated here, not assumed. action.yml always sets both, but a module that
@@ -83,6 +84,13 @@ async function run({ core, github, context, env }) {
   const blocks = (r) => r.state === "CHANGES_REQUESTED" || commentHasMustFix(r);
   const blocked = [...latestByLens.values()].filter(blocks);
 
+  // Model-family independence (#218): which family produced each latest
+  // review, against the author. FAMILY_POLICY and AUTHOR come from the
+  // author step (workflow inputs plus the PR's provenance, additive only).
+  let independence;
+  try { independence = gateIndependence({ policy: env.FAMILY_POLICY, author: env.AUTHOR, expected: EXPECTED, reviews: latestByLens }); }
+  catch (e) { core.setFailed(e.message); return; }
+
   core.info(`Lenses on ${headSha.slice(0, 12)}: ${latestByLens.size} / ${EXPECTED.length} (requesting changes: ${blocked.length})`);
   for (const [lens, r] of latestByLens) core.info(`  ${r.state.padEnd(18)} ## ${lens}`);
   if (missing.length) core.info(`  MISSING: ${missing.join(", ")}`);
@@ -109,7 +117,7 @@ async function run({ core, github, context, env }) {
     });
     // Display verdict only: a missing lens alone reads INCOMPLETE, not BLOCK.
     // The authoritative decision is the setFailed calls below, unchanged.
-    const report = buildReport(entries, { verdict: combinedVerdict(entries), context: `PR #${prNumber}, head ${headSha}`, ledger });
+    const report = buildReport(entries, { verdict: combinedVerdict(entries), context: `PR #${prNumber}, head ${headSha}`, ledger, independence });
     await core.summary.addRaw(renderReport(report)).write();
   } catch (e) {
     core.warning(`Combined findings report could not be written: ${e.message}`);
@@ -127,6 +135,9 @@ async function run({ core, github, context, env }) {
     core.setFailed(`${blocked.length} lens(es) requested changes or reported MUST FIX (${names}) — resolve MUST FIX findings before merge`);
     return;
   }
+  // A coverage gap is reported, never enforced: require is enforced per lens,
+  // where a lens with no independent model already failed closed.
+  if (independence && independence.coverage.gap) core.warning(`${gapMessage(independence)} (reported, not enforced).`);
   core.info(`All ${EXPECTED.length} lenses completed with no blocking findings. Gate passes.`);
 }
 

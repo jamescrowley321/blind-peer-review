@@ -35,6 +35,7 @@ const require = createRequire(import.meta.url);
 const { parseAgentReview } = require("./parse-and-post.cjs");
 const { FAILURE_CLASSES, salvageLeads } = require("./reviewer-failure.cjs");
 const { usageFromPiSession, outcomeFromPiSession, readChainAttempts, writeChainAttempt } = require("./attempt-ledger.cjs");
+const { applyFamilyPolicy, authorFromJson, parsePolicy } = require("./model-family.cjs");
 
 /** How many attempt steps action.yml unrolls. */
 export const CI_MAX_ATTEMPTS = 3;
@@ -76,6 +77,24 @@ export function resolveCiChain({ model = "", models = "", maxAttempts = "" } = {
   const limit = Math.min(chain.length, max);
   if (chain.length > limit) warnings.push(`the chain names ${chain.length} models; this job tries the first ${limit}`);
   return { chain, limit, attempted: chain.slice(0, limit), warnings };
+}
+
+/**
+ * The resolved chain under model-family independence (#218). `policy` and
+ * `author` come from the "Resolve the author's model family" step, which reads
+ * only workflow inputs and the PR's provenance (additive only). Under require
+ * a same-family or unverified entry is skipped; with none left the lens runs
+ * nothing and `blocked` names the class. warn and off run the chain as is.
+ */
+export function applyCiFamilyPolicy(resolved, { policy = "", author = "", maxAttempts = "" } = {}) {
+  const p = parsePolicy(policy, "family_policy");
+  const f = applyFamilyPolicy(resolved.chain, authorFromJson(author), { policy: p });
+  const warnings = [...resolved.warnings, ...f.warnings];
+  if (p !== "require") return { ...resolved, warnings, policy: p, skipped: [], blocked: null };
+  const flag = String(maxAttempts ?? "").trim();
+  const { maxAttempts: max } = resolveMaxAttempts({ flag: flag || null, env: {} });
+  const limit = Math.min(f.run.length, max, CI_MAX_ATTEMPTS);
+  return { chain: f.run, limit, attempted: f.run.slice(0, limit), warnings, policy: p, skipped: f.skipped, blocked: f.blocked };
 }
 
 const quiet = { info() {}, warning() {} };
@@ -229,12 +248,19 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       // earlier mode=lens step in the same job can be read as this one's.
       if (env.CHAIN_DIR) rmSync(env.CHAIN_DIR, { recursive: true, force: true });
       for (let n = 1; n <= CI_MAX_ATTEMPTS; n++) if (env.RUNNER_TEMP) rmSync(join(env.RUNNER_TEMP, `adversarial-findings-${n}.json`), { force: true });
-      const r = resolveCiChain({ model: env.MODEL, models: env.MODELS, maxAttempts: env.MAX_ATTEMPTS });
-      for (const w of r.warnings) console.log(`::warning::${w}`);
+      const r = applyCiFamilyPolicy(resolveCiChain({ model: env.MODEL, models: env.MODELS, maxAttempts: env.MAX_ATTEMPTS }),
+        { policy: env.FAMILY_POLICY, author: env.AUTHOR, maxAttempts: env.MAX_ATTEMPTS });
+      for (const w of r.warnings) console.log(`::warning::${inert(w)}`);
       for (let n = 1; n <= CI_MAX_ATTEMPTS; n++) setOutput(`model_${n}`, r.attempted[n - 1] || "");
       setOutput("limit", String(r.limit));
       setOutput("chain", r.attempted.join(","));
-      console.log(`Lens chain: ${r.attempted.join(" > ")} (at most ${r.limit} attempt(s))`);
+      // Only when blocked (an unset output reads empty). Model ids (slug
+      // allowlist) and family names only: one safe output line each.
+      if (r.blocked) {
+        setOutput("independence_block", r.blocked.class);
+        setOutput("independence_reason", inert(r.blocked.reason));
+        console.log(`::error::family_policy require: ${inert(r.blocked.reason)}`);
+      } else console.log(`Lens chain: ${r.attempted.join(" > ")} (at most ${r.limit} attempt(s))`);
     } else if (cmd === "validate") {
       const attempt = Number(env.ATTEMPT);
       const limit = Number(env.LIMIT);

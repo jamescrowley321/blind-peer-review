@@ -689,17 +689,18 @@ One request per model, with `max_tokens: 16`, on two OpenRouter accounts:
 | previous | `google/gemini-3.8-flash` | `data_collection: deny` | 404 | — | blocked by that account's own organization-level ZDR setting |
 | previous | `z-ai/glm-5.2` | `data_collection: deny` | 200 | CoreWeave | served |
 | current | `google/gemini-3.8-flash` | `data_collection: deny` | **200** | Google | served |
-| current | `z-ai/glm-5.2` | `data_collection: deny` | **404** | — | `No allowed providers are available for the selected model` (the account's allowed-providers setting excludes every provider serving it) |
+| current, before settings change | `z-ai/glm-5.2` | `data_collection: deny` | 404 | — | `No allowed providers are available for the selected model` (account allowed-providers setting) |
+| current, after settings change | `z-ai/glm-5.2` | preset floors (deny + fp8-or-better + require_parameters), forced tool call | **200** | BaseTen | served (orchestrator probe) |
 
 `gemini-3.8-flash` has **no ZDR endpoint** as of this date. That is why no
 preset requires ZDR, and why the earlier `zdr-strict` preset was dropped before
 release. With `data_collection: deny` alone it is served.
 
-The other 404s are **account settings, not the preset**. These are the two
-filters described in §2. Whether `budget` runs end to end depends on the
-account: on the current one, its five `glm-5.2` lenses need one of glm's
-serving providers (for example `deepinfra` or `coreweave`) added to the
-allowed-providers list. Each preset records this per model under
+The 404s for `glm-5.2` were **account settings, not the preset** (the two
+filters in §2). After the account's allowed and ignored provider lists were
+cleared and its ZDR setting was set to "No models", `glm-5.2` was **served on
+2026-12-26** with the preset's floors: a forced tool call succeeded via
+BaseTen (orchestrator probe). Each preset records this per model under
 `evidence.<model>.zdr`.
 
 **Not shipped, and why:**

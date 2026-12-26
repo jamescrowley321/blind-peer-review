@@ -54,7 +54,7 @@
         "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34805120232.json",
         "evals/results/2026-10-14-ceiling-32000/z-ai__glm-5.2.38512407750.json"
       ],
-      "zdr": "Served with zdr:true + data_collection:deny on 2026-12-26 (HTTP 200, DeepInfra), so it has a ZDR endpoint. With data_collection:deny alone, it was served on one account (HTTP 200, CoreWeave) and returned 404 on another, where the account's allowed-providers setting excluded every provider serving it. That is an account setting, not this preset. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest. With the quality floors (deny + fp8-or-better + require_parameters), a forced tool call succeeded on 2026-12-26 via BaseTen (orchestrator probe)."
+      "zdr": "Has a ZDR endpoint: served with zdr:true + data_collection:deny on 2026-12-26 (HTTP 200, DeepInfra). Served on 2026-12-26 with this preset's floors (deny + fp8-or-better + require_parameters): a forced tool call succeeded via BaseTen (orchestrator probe). An earlier 404 on the same day came from account provider settings, which have since been cleared. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
     }
   }
 }

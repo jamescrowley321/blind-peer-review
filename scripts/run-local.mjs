@@ -14,6 +14,12 @@
 //
 // Requires: git, the `pi` CLI on PATH, and a provider key in OPENROUTER_API_KEY.
 // Adjust the pi argv below for your pi version if needed.
+//
+// pi runs against a private, temporary config, never your ~/.pi/agent: its
+// built-in retries and auto-compaction are off, and the key is read from the
+// environment only. Routing floors come from MODELS_CONFIG (the same JSON and
+// allowlist as the action's `models_config` input); ALLOW_UNFLOORED_MODEL=true
+// is the same escape hatch as `allow_unfloored_model`.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -28,6 +34,7 @@ import { chooseLenses, reviewError } from "./dispatch.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
+import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -117,6 +124,18 @@ try {
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 
+// One private pi config for the whole run, deleted on every way out: normal
+// exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
+let sandbox;
+try {
+  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, MODEL), cleanupOnExit: true });
+} catch (e) {
+  console.error(`error: ${e.message}`);
+  process.exit(1);
+}
+for (const w of sandbox.warnings) console.error(`warning: ${w}`);
+const piEnv = sandbox.env(process.env);
+
 const verdicts = [];
 
 for (const key of lenses) {
@@ -149,8 +168,10 @@ for (const key of lenses) {
   ].join("\n");
 
   console.log(`── ${name} ──`);
-  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING], {
-    cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+  // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
+  // would otherwise be able to turn retries or compaction back on.
+  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, "--no-approve"], {
+    cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: piEnv,
   });
   if (res.error) {
     console.log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
@@ -186,6 +207,7 @@ for (const key of lenses) {
   console.log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX)`);
 }
 
+sandbox.cleanup();
 console.log(`\nDone. Findings in ${OUT}/. Review MUST FIX items before pushing.`);
 
 // Fail closed: a MUST FIX blocks, and so does a lens whose review could not be

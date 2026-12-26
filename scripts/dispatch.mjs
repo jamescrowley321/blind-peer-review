@@ -55,6 +55,8 @@ const { prepareOutput, writeOutput } = outputTools;
 import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
+import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
 const ROOT = resolve(HERE, "..");
@@ -325,6 +327,18 @@ const outDir = isAbsolute(opt.out) ? opt.out : resolve(repo, opt.out);
 try { prepareOutput(join(outDir, "review-diff.patch")); }
 catch (e) { die(e.message); }
 
+// pi runs against a private, temporary config (retries and auto-compaction off,
+// routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
+// shared by the lens processes; deleted on exit, failure or signal.
+let childEnv = process.env;
+if (reviewer.reviewer === "pi") {
+  try {
+    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, reviewer.model), cleanupOnExit: true });
+    for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
+    childEnv = sandbox.env(process.env);
+  } catch (e) { die(e.message); }
+}
+
 function prompt(key) {
   const lens = byKey.get(key);
   const persona = readFileSync(personaPath(repo, lensDir, key), "utf8").replace(/__PR_NUMBER__/g, "N/A (local)");
@@ -364,7 +378,7 @@ async function dispatch(key) {
     let stdout;
     try {
       const input = prompt(key);
-      const child = run(bin, args, { cwd: repo, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
       child.child.stdin.end(input);
       ({ stdout } = await child);
     } catch (e) {

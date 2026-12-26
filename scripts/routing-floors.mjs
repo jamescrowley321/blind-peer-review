@@ -20,9 +20,9 @@
 // its target) that is not group- or world-writable and is owned by this user
 // or root. Anyone else who can write it could weaken the floors.
 
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { overriddenModelIds, validateModelsConfig } from "./models-config.mjs";
 
@@ -40,7 +40,7 @@ export function userFloorsPath(env = process.env) {
  * that is wrong with it throws, with the path in the message.
  * @returns {null | {path: string, target: string, raw: string}}
  */
-export function readUserFloors(path, { uid = process.getuid?.() } = {}) {
+export function readUserFloors(path, { uid = process.getuid?.(), home } = {}) {
   let link;
   try { link = lstatSync(path); }
   catch (e) {
@@ -52,9 +52,17 @@ export function readUserFloors(path, { uid = process.getuid?.() } = {}) {
     try { target = realpathSync(path); }
     catch (e) { throw new Error(`routing floors file ${path} is a symlink whose target cannot be read (${e.code || e.message})`); }
   }
+  // A FIFO, socket or device must be refused before it is opened: opening a
+  // FIFO with no writer blocks, and the run would hang with no output.
+  let pre;
+  try { pre = lstatSync(target); }
+  catch (e) { throw new Error(`routing floors file ${path} cannot be read (${e.code || e.message})`); }
+  const what0 = target === path ? path : `${path} (-> ${target})`;
+  if (!pre.isFile()) throw new Error(`routing floors file ${what0} is not a regular file`);
   // Check what is actually read: open first, then fstat the open file.
+  // O_NONBLOCK as well, so a FIFO swapped in after the lstat cannot block.
   let fd;
-  try { fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  try { fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0)); }
   catch (e) { throw new Error(`routing floors file ${path} cannot be opened (${e.code || e.message})`); }
   let raw;
   try {
@@ -74,12 +82,40 @@ export function readUserFloors(path, { uid = process.getuid?.() } = {}) {
   }
   try { validateModelsConfig(raw); }
   catch (e) { throw new Error(`routing floors file ${path}: ${e.message}`); }
-  return { path, target, raw };
+  return { path, target, raw, warnings: parentWarnings(path, home) };
 }
 
+/**
+ * Warnings for the directories above the user file that someone else can
+ * write: anyone who can write one can delete or replace the file, and a
+ * missing file means no floors. Walked from the file's directory up to $HOME
+ * (inclusive) when the file is under it, else up to its XDG base. Above that
+ * (the temp root, /home) is not the user's to fix. A warning, not a failure,
+ * because the file itself has passed every check.
+ */
+export function parentWarnings(path, home = process.env.HOME || homedir()) {
+  const homeDir = home ? real(home) : null;
+  let dir = real(dirname(path));
+  const stop = homeDir && inside(homeDir, dir) ? homeDir : dirname(dir);
+  const warnings = [];
+  for (let i = 0; i < 64; i++) {
+    let st = null;
+    try { st = statSync(dir); } catch { /* gone: nothing to warn about */ }
+    if (st && st.mode & 0o022) {
+      warnings.push(`${dir} is group- or world-writable (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}): ` +
+        `anyone else who can write it could delete or replace your routing floors file ${path}. Run: chmod go-w ${dir}`);
+    }
+    if (dir === stop || dirname(dir) === dir) break;
+    dir = dirname(dir);
+  }
+  return warnings;
+}
+
+// Inside `dir` (or `dir` itself). A path component that merely starts with
+// ".." (a directory named "..cfg") is inside; only ".." itself leads out.
 const inside = (dir, path) => {
   const rel = relative(dir, path);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || !(rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel));
 };
 const real = (p) => { try { return realpathSync(p); } catch { return p; } };
 
@@ -117,8 +153,8 @@ export function resolveFloors({ env = process.env, preset = null, repo = null, u
     throw new Error(`routing floors file ${userPath} is inside the repo under review (${repo}): ` +
       `floors are never taken from the repo being reviewed. Move it, or set MODELS_CONFIG.`);
   }
-  const user = readUserFloors(userPath, uid === undefined ? undefined : { uid });
-  if (user) return { source: "user", label: `user file ${userPath}`, path: userPath, modelsConfig: user.raw, warnings };
+  const user = readUserFloors(userPath, { ...(uid === undefined ? {} : { uid }), home: env.HOME || homedir() });
+  if (user) return { source: "user", label: `user file ${userPath}`, path: userPath, modelsConfig: user.raw, warnings: [...warnings, ...user.warnings] };
   return { source: "none", label: "none", modelsConfig: "", warnings };
 }
 

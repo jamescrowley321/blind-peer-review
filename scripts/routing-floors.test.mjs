@@ -42,7 +42,9 @@ function written(t, raw) {
 function fakeHome(t, floors = null, mode = 0o600) {
   const home = scratch(t, "bpr-floors-home-");
   const xdg = join(home, "xdg");
-  mkdirSync(join(xdg, "blind-peer-review"), { recursive: true });
+  // 0700, so a umask of 002 does not make the parents group-writable (which
+  // is warned about; see the parent-directory test).
+  mkdirSync(join(xdg, "blind-peer-review"), { recursive: true, mode: 0o700 });
   const file = join(xdg, "blind-peer-review", "models.json");
   if (floors !== null) { writeFileSync(file, floors); chmodSync(file, mode); }
   return { home, xdg, file };
@@ -112,6 +114,19 @@ test("a repo-level .blind-peer-review/models.json is ignored, with a warning", (
   assert.equal(none.warnings.length, 1);
 });
 
+test("a directory whose name starts with '..' inside the repo is still inside it", (t) => {
+  const repo = scratch(t, "bpr-floors-repo-");
+  mkdirSync(join(repo, "..cfg/blind-peer-review"), { recursive: true });
+  const file = join(repo, "..cfg/blind-peer-review/models.json");
+  writeFileSync(file, USER_FLOORS, { mode: 0o600 });
+  assert.throws(() => resolveFloors({ env: {}, repo, userPath: file }), /inside the repo under review/);
+  // A real sibling of the repo is outside it.
+  const sibling = scratch(t, "bpr-floors-sib-");
+  mkdirSync(join(sibling, "blind-peer-review"), { recursive: true });
+  writeFileSync(join(sibling, "blind-peer-review/models.json"), USER_FLOORS, { mode: 0o600 });
+  assert.equal(resolveFloors({ env: {}, repo, userPath: join(sibling, "blind-peer-review/models.json") }).source, "user");
+});
+
 test("a user file inside the repo under review is refused", (t) => {
   const repo = scratch(t, "bpr-floors-repo-");
   mkdirSync(join(repo, "xdg/blind-peer-review"), { recursive: true });
@@ -136,7 +151,7 @@ test("invalid user files fail closed with the path and the reason", (t) => {
 test("a group- or world-writable user file fails closed", (t) => {
   for (const mode of [0o666, 0o646, 0o620, 0o602]) {
     const { file } = fakeHome(t, USER_FLOORS, mode);
-    assert.throws(() => readUserFloors(file), /group- or world-writable.*chmod go-w/, mode.toString(8));
+    assert.throws(() => readUserFloors(file), (e) => /group- or world-writable.*chmod go-w/.test(e.message) && e.message.includes(file), mode.toString(8));
   }
   for (const mode of [0o600, 0o644, 0o400]) {
     const { file } = fakeHome(t, USER_FLOORS, mode);
@@ -156,19 +171,58 @@ test("a symlinked user file is checked at its target", (t) => {
   // A dangling link is not "no file": it fails closed.
   const dangling = fakeHome(t).file;
   symlinkSync(join(scratch(t), "gone.json"), dangling);
-  assert.throws(() => readUserFloors(dangling), /symlink/);
+  assert.throws(() => readUserFloors(dangling), (e) => /symlink/.test(e.message) && e.message.includes(dangling));
 });
 
-test("a user file owned by someone else fails closed", (t) => {
+// As root, every file the test can create is owned by uid 0, which
+// readUserFloors deliberately accepts: there is no "someone else" to test.
+test("a user file owned by someone else fails closed", { skip: process.getuid?.() === 0 && "running as root: a root-owned file is accepted by design" }, (t) => {
   const { file } = fakeHome(t, USER_FLOORS);
   const me = process.getuid();
-  assert.throws(() => readUserFloors(file, { uid: me + 1 }), /owned by uid/);
+  assert.throws(() => readUserFloors(file, { uid: me + 1 }), (e) => /owned by uid/.test(e.message) && e.message.includes(file));
 });
 
 test("a directory at the user path fails closed", (t) => {
   const { file } = fakeHome(t);
   mkdirSync(file);
-  assert.throws(() => readUserFloors(file), /not a regular file/);
+  assert.throws(() => readUserFloors(file), (e) => /not a regular file/.test(e.message) && e.message.includes(file));
+});
+
+test("a FIFO at the user path fails closed at once instead of hanging the run", (t) => {
+  const { file } = fakeHome(t);
+  execFileSync("mkfifo", [file]);
+  // In a child with a timeout: a blocking open on a FIFO with no writer would hang.
+  const probe = `import { readUserFloors } from ${JSON.stringify(new URL("./routing-floors.mjs", import.meta.url).href)};
+try { readUserFloors(${JSON.stringify(file)}); console.log("READ"); } catch (e) { console.log(e.message); }`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8", timeout: 5000 });
+  assert.equal(r.signal, null, "readUserFloors hung on a FIFO");
+  assert.match(r.stdout, /not a regular file/);
+  assert.ok(r.stdout.includes(file), r.stdout);
+  // A symlink to a FIFO is checked at its target, the same way.
+  const link = fakeHome(t).file;
+  symlinkSync(file, link);
+  const viaLink = spawnSync(process.execPath, ["--input-type=module", "-e", probe.replace(JSON.stringify(file) + ")", JSON.stringify(link) + ")")],
+    { encoding: "utf8", timeout: 5000 });
+  assert.equal(viaLink.signal, null, "readUserFloors hung on a symlink to a FIFO");
+  assert.match(viaLink.stdout, /not a regular file/);
+});
+
+test("a group- or world-writable parent directory up to $HOME is warned about", (t) => {
+  const { home, xdg, file } = fakeHome(t, USER_FLOORS);
+  const clean = resolveFloors({ env: { HOME: home }, userPath: file });
+  assert.equal(clean.source, "user");
+  assert.deepEqual(clean.warnings, []);
+  for (const dir of [join(xdg, "blind-peer-review"), xdg, home]) {
+    chmodSync(dir, 0o777);
+    const r = resolveFloors({ env: { HOME: home }, userPath: file });
+    assert.equal(r.source, "user", "a warning, not a failure");
+    assert.equal(r.warnings.length, 1, dir);
+    assert.ok(r.warnings[0].includes(dir), r.warnings[0]);
+    assert.match(r.warnings[0], /group- or world-writable.*delete or replace/);
+    chmodSync(dir, 0o700);
+  }
+  // Above $HOME is not walked: the temp root is world-writable (sticky) on most systems.
+  assert.deepEqual(resolveFloors({ env: { HOME: home }, userPath: file }).warnings, []);
 });
 
 // ── run-local.mjs and dispatch.mjs end to end, stub pi ──────────────────────

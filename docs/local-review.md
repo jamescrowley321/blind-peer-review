@@ -194,8 +194,13 @@ the reason, if the file:
 - is group- or world-writable (fix it with `chmod go-w <file>`);
 - is not owned by you or root;
 - is a symlink whose target is any of the above, or is missing;
-- is not a regular file;
+- is not a regular file (a directory, or a FIFO, which is refused before it is
+  opened, so it can't hang the run);
 - lies inside the repo under review.
+
+A directory above the file, up to `$HOME`, that is group- or world-writable
+gets a warning, not a failure: anyone who can write it could delete the file,
+and a missing file means no floors.
 
 The user file is read only when it is the source that applies, so a broken
 file doesn't stop a run that sets `MODELS_CONFIG`.

@@ -70,8 +70,10 @@ async function run({ core, github, context, env }) {
   // that still carries a MUST FIX. Only advisory_only (#203) posts the latter:
   // without this, report-only lenses would turn every BLOCK into a green gate.
   // A COMMENT body that cannot be parsed but shows a MUST FIX item line blocks
-  // too, so a rendering change fails closed. A human-DISMISSED review stays an
-  // override, as before.
+  // too, so a rendering change fails closed. Dismissing a CHANGES_REQUESTED
+  // review is still a human override, as before. GitHub cannot dismiss a
+  // COMMENTED review, so an advisory MUST FIX has no such override under a
+  // gate: fix the finding, or run the pilot without mode=gate.
   const commentHasMustFix = (r) => {
     if (r.state !== "COMMENTED") return false;
     const body = r.body || "";

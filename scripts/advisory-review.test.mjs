@@ -43,7 +43,7 @@ test("advisory does not turn malformed findings into a clean review", async () =
 });
 
 test("advisory cannot dismiss an earlier enforcing review", async () => {
-  const review = botReview({ lens: "Security Review", state: "CHANGES_REQUESTED", commit: HEAD_SHA });
+  const review = botReview({ lens: "Security Review", state: "CHANGES_REQUESTED", commit_id: HEAD_SHA });
   const result = await runParseStep({ lensName: "Security Review", agentResponse: response,
     advisoryOnly: "true", dismissSuperseded: "true", reviews: [review] });
   assert.equal(result.failed, null);
@@ -86,8 +86,9 @@ test("an unparseable COMMENT body that shows a MUST FIX item fails the gate clos
   assert.equal(gate.passed, false);
 });
 
-test("a human-dismissed review stays an override", async () => {
-  const review = { ...(await posted(response)), state: "DISMISSED" };
+test("dismissing an enforcing review is still a human override", async () => {
+  const enforcing = await runParseStep({ lensName: "Security Review", agentResponse: response });
+  const review = { ...enforcing.github.created.at(-1), state: "DISMISSED" };
   const gate = await runGateStep({ expected: ["Security Review"], reviews: [review] });
   assert.equal(gate.passed, true, gate.failed);
 });

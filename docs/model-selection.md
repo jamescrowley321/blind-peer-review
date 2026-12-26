@@ -930,6 +930,17 @@ ledger summary, and the gate's log and combined report):
 PASS (fallback: google/gemini-3.8-flash, attempt 2 of 3, after provider_error on z-ai/glm-5.2)
 ```
 
+When the lens BLOCKs only on a MUST FIX carried from a failed attempt (§10),
+and the attempt that completed raised none of its own, the label credits the
+attempt that raised it, not the model that passed:
+
+```
+BLOCK (carried MUST FIX from attempt 1: z-ai/glm-5.2; attempt 2 google/gemini-3.8-flash passed)
+```
+
+In CI, a MUST FIX that a failed attempt carries and the valid review repeats
+word for word is one finding: it is posted and counted once.
+
 It is display only and never changes a verdict. It is read from the attempt
 ledger, so a gate whose ledgers are not downloaded shows no label.
 

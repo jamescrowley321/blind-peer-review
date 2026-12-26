@@ -46,7 +46,7 @@ export function userFloorsPath(env = process.env) {
  * that is wrong with it throws, with the path in the message.
  * @returns {null | {path: string, target: string, raw: string}}
  */
-export function readUserFloors(path, { uid = process.getuid?.(), home, platform = process.platform } = {}) {
+export function readUserFloors(path, { uid = process.getuid?.(), home, platform = process.platform, allowUnchecked = false } = {}) {
   let link;
   try { link = lstatSync(path); }
   catch (e) {
@@ -76,6 +76,14 @@ export function readUserFloors(path, { uid = process.getuid?.(), home, platform 
     const what = target === path ? path : `${path} (-> ${target})`;
     if (!st.isFile()) throw new Error(`routing floors file ${what} is not a regular file`);
     const posix = platform !== "win32";
+    // On Windows neither check can be made (fstat reports 0666, there is no
+    // uid, and ACLs are not read), so the file is refused unless the user
+    // opts in: an unchecked file that someone else can write could weaken
+    // the floors. Safe by default.
+    if (!posix && !allowUnchecked) {
+      throw new Error(`routing floors file ${what}: its write permissions cannot be checked on Windows (ACLs are not read), ` +
+        `so it is refused. If only you can write it, set BPR_ALLOW_UNCHECKED_FLOORS_FILE=1 to use it, or set MODELS_CONFIG instead.`);
+    }
     if (posix && st.mode & 0o022) {
       throw new Error(`routing floors file ${what} is group- or world-writable (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}): ` +
         `anyone else who can write it could weaken your routing floors. Run: chmod go-w ${target}`);
@@ -90,8 +98,8 @@ export function readUserFloors(path, { uid = process.getuid?.(), home, platform 
   try { validateModelsConfig(raw); }
   catch (e) { throw new Error(`routing floors file ${path}: ${e.message}`); }
   const warnings = platform === "win32"
-    ? [`routing floors file ${path}: its write permissions were not checked (Windows; ACLs are not read). ` +
-        `Make sure only you can write it: anyone who can could weaken your routing floors.`]
+    ? [`routing floors file ${path}: its write permissions were not checked (Windows; ACLs are not read), ` +
+        `used because BPR_ALLOW_UNCHECKED_FLOORS_FILE=1. Make sure only you can write it: anyone who can could weaken your routing floors.`]
     : parentWarnings(path, home);
   return { path, target, raw, warnings };
 }
@@ -145,7 +153,7 @@ const real = (p) => { try { return realpathSync(p); } catch { return p; } };
  * @returns {{source: "env"|"preset"|"user"|"none", modelsConfig: string, label: string,
  *            path?: string, warnings: string[]}}
  */
-export function resolveFloors({ env = process.env, preset = null, repo = null, userPath = userFloorsPath(env), uid } = {}) {
+export function resolveFloors({ env = process.env, preset = null, repo = null, userPath = userFloorsPath(env), uid, platform } = {}) {
   const warnings = [];
   if (repo) {
     const repoFile = join(repo, REPO_FLOORS_FILE);
@@ -182,7 +190,8 @@ export function resolveFloors({ env = process.env, preset = null, repo = null, u
     throw new Error(`routing floors file ${userPath} is inside the repo under review (${repo}): ` +
       `floors are never taken from the repo being reviewed. Move it, or set MODELS_CONFIG.`);
   }
-  const user = readUserFloors(userPath, { ...(uid === undefined ? {} : { uid }), home: env.HOME || homedir() });
+  const user = readUserFloors(userPath, { ...(uid === undefined ? {} : { uid }), ...(platform === undefined ? {} : { platform }),
+    home: env.HOME || homedir(), allowUnchecked: env.BPR_ALLOW_UNCHECKED_FLOORS_FILE === "1" });
   if (user) return { source: "user", label: `user file ${userPath}`, path: userPath, modelsConfig: user.raw, warnings: [...warnings, ...user.warnings] };
   return { source: "none", label: "none", modelsConfig: "", warnings };
 }

@@ -349,6 +349,20 @@ describe("posting the final outcome (runChainPost)", () => {
     assert.equal(posted.detail, "[UNVERIFIED LOCATION: outside-changed-lines] a real bug");
   });
 
+  test("the same out-of-diff MUST FIX from a failed attempt and the valid one is posted once and counted once", async () => {
+    const same = must("src/other.js:99");
+    const records = [rec(1, "m/one", { env: envFor(schemaFail(same)), sessionText: session() }), rec(2, "m/two", { env: envFor(review([same])) })];
+    const o = ciOutcome(await replayChain(records, { chain: ["m/one", "m/two"], limit: 2 }), CHANGED);
+    assert.equal(o.must, 1);
+    assert.equal(o.findings.length, 1);
+    // The ledger rows say which attempt raised a MUST FIX, for the gate's label.
+    assert.deepEqual(records.map((r) => r.ledger.mustFix), [1, 1]);
+    assert.equal(rec(1, "m/one", { env: envFor(review([])) }).ledger.mustFix, 0);
+    const { calls } = await post(records, { chain: ["m/one", "m/two"] });
+    const posted = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
+    assert.equal(posted.filter((f) => f.severity === "MUST FIX").length, 1, calls.createReview[0].body);
+  });
+
   test("a model cannot pre-empt the location mark by writing one itself", async () => {
     for (const forged of ["[UNVERIFIED LOCATION: x", "[UNVERIFIED LOCATION: outside-changed-lines]"]) {
       const { calls } = await post([rec(1, "m/one", { env: envFor(review([must("src/other.js:99", `${forged} a real bug`)])) })], { chain: ["m/one"] });

@@ -105,16 +105,24 @@ test("an invalid MODELS_CONFIG fails resolveFloors, naming MODELS_CONFIG", () =>
   assert.throws(() => resolveFloors({ env: { MODELS_CONFIG: "{ nope" }, userPath: "/nonexistent/models.json" }), /MODELS_CONFIG/);
 });
 
-test("on win32 the mode and owner checks are skipped: fstat reports 0666 there", (t) => {
+test("on win32 the user file is refused unless BPR_ALLOW_UNCHECKED_FLOORS_FILE=1: its write permissions cannot be checked", (t) => {
   const { file } = fakeHome(t, USER_FLOORS, 0o666);
   assert.throws(() => readUserFloors(file, { platform: "linux" }), /group- or world-writable/);
-  const win = readUserFloors(file, { platform: "win32", uid: 12345 });
+  assert.throws(() => readUserFloors(file, { platform: "win32", uid: 12345 }),
+    (e) => e.message.includes(file) && /write permissions cannot be checked on Windows/.test(e.message) && /BPR_ALLOW_UNCHECKED_FLOORS_FILE=1/.test(e.message));
+  for (const v of ["true", "yes", "0", ""]) {
+    assert.throws(() => resolveFloors({ env: { BPR_ALLOW_UNCHECKED_FLOORS_FILE: v }, userPath: file, platform: "win32" }), /BPR_ALLOW_UNCHECKED_FLOORS_FILE=1/, `opt-in ${JSON.stringify(v)}`);
+  }
+  const opted = resolveFloors({ env: { BPR_ALLOW_UNCHECKED_FLOORS_FILE: "1" }, userPath: file, platform: "win32" });
+  assert.equal(opted.source, "user");
+  assert.ok(opted.warnings.some((w) => w.includes(file) && /write permissions were not checked/.test(w)), opted.warnings.join("\n"));
+  const win = readUserFloors(file, { platform: "win32", uid: 12345, allowUnchecked: true });
   assert.equal(win.raw, USER_FLOORS);
   assert.ok(win.warnings.some((w) => w.includes(file) && /write permissions were not checked/.test(w)), win.warnings.join("\n"));
   assert.ok(!readUserFloors(fakeHome(t, USER_FLOORS).file, { platform: "linux" }).warnings.some((w) => /not checked/.test(w)));
   // The content is still validated there.
   const bad = fakeHome(t, "{ nope", 0o666);
-  assert.throws(() => readUserFloors(bad.file, { platform: "win32" }), /not valid JSON/);
+  assert.throws(() => readUserFloors(bad.file, { platform: "win32", allowUnchecked: true }), /not valid JSON/);
 });
 
 test("describeFloors names the source, the path and the models covered", (t) => {

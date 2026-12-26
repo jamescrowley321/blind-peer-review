@@ -497,10 +497,10 @@ async function reviewLens(key, log, signal) {
       // Its MUST FIX findings are carried: no later attempt can drop them.
       const carried = result.carried || [];
       if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX carried forward`);
-      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta };
+      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta: { ...meta, mustFix: carried.length } };
     }
     if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines, kept and marked [UNVERIFIED LOCATION]`);
-    return { ok: true, value: { review: result.review }, meta };
+    return { ok: true, value: { review: result.review }, meta: { ...meta, mustFix: result.review.findings.filter((f) => f.severity === "MUST FIX").length } };
   };
 
   const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push({ ...a, planned }) });

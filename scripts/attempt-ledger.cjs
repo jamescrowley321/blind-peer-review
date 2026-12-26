@@ -234,6 +234,9 @@ function normalizeAttempt(a = {}) {
     // The attempts the lens's chain could make (min(chain, max attempts)), for
     // "attempt 2 of 3". Null when it was not recorded.
     planned: Number.isSafeInteger(a.planned) && a.planned > 0 && a.planned <= 9 ? a.planned : null,
+    // MUST FIX findings the attempt raised: its valid review's, or those a
+    // failed attempt carries forward. Null when not recorded.
+    mustFix: Number.isSafeInteger(a.mustFix) && a.mustFix >= 0 && a.mustFix <= 10000 ? a.mustFix : null,
     reviewer: REVIEWERS.includes(a.reviewer) ? a.reviewer : null,
     requestedModel,
     servedModel,
@@ -279,8 +282,15 @@ function fallbackLabel(attempts) {
   const before = rows.filter((r) => r.attempt < last.attempt);
   const of = Math.max(last.planned ?? last.attempt, last.attempt);
   const name = (r) => r.requestedModel || "unknown model";
+  // A MUST FIX carried from a failed attempt BLOCKs the lens (lensOutcome).
+  // When the final attempt raised none of its own, the BLOCK is that earlier
+  // attempt's, and the label credits it, not the model that passed.
+  const carriers = before.filter((r) => r.mustFix > 0);
+  const carriedNote = carriers.length
+    ? `carried MUST FIX from ${carriers.map((r) => `attempt ${r.attempt}: ${name(r)}`).join(", ")}` : "";
+  if (carriers.length && last.mustFix === 0) return `${carriedNote}; attempt ${last.attempt} ${name(last)} passed`;
   const after = before.map((r) => `${r.outcome} on ${name(r)}`).join(", then ");
-  return `fallback: ${name(last)}, attempt ${last.attempt} of ${of}${after ? `, after ${after}` : ""}`;
+  return `fallback: ${name(last)}, attempt ${last.attempt} of ${of}${after ? `, after ${after}` : ""}${carriedNote ? `; ${carriedNote}` : ""}`;
 }
 
 /** Each lens's fallback label, in first-seen order: [{lens, lensName, label}]. */
@@ -419,7 +429,7 @@ async function run({ core, env }) {
       // land): the lens has no result, so its row must not read ok.
       if (i === records.length - 1 && outcome === "ok" && env.POST_OUTCOME !== "success") outcome = "unknown";
       ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: l.requestedModel ?? r.model,
-        usage: l.usage, elapsedMs: l.elapsedMs, outcome, planned });
+        usage: l.usage, elapsedMs: l.elapsedMs, outcome, planned, mustFix: l.mustFix });
     });
     let text = "";
     if (!records.length && env.SESSION_JSONL_PATH) {

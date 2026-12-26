@@ -149,7 +149,10 @@ export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeSt
   const advance = cls !== "ok" && ADVANCE_CLASSES.has(cls) && attempt < limit;
   return {
     attempt, model, class: cls, advance, ...(review ? { review } : {}), carried, leads, ...(why ? { why } : {}), ...(permanent ? { permanent } : {}),
-    ledger: { requestedModel: model, usage, elapsedMs, outcome: cls },
+    // MUST FIX findings this attempt raised (its review's, or the ones it
+    // carries), so the gate can credit a carried BLOCK to this attempt.
+    ledger: { requestedModel: model, usage, elapsedMs, outcome: cls,
+      mustFix: review ? review.findings.filter((f) => f?.severity === "MUST FIX").length : carried.length },
   };
 }
 
@@ -206,13 +209,20 @@ export function changedFromPrFiles(files) {
  * no location and marks none.
  */
 export function ciOutcome(result, changed, { root } = {}) {
-  const carried = (result.carried || []);
-  const m = changed ? markOutsideDiff(carried, changed, { root }) : { findings: carried, outside: [] };
-  const kept = { ...result, carried: m.findings };
+  // Duplicates are removed on the unmarked findings first: a MUST FIX the
+  // valid review repeats word for word is one finding, posted and counted once.
+  const o = lensOutcome(result, (v) => v.findings);
+  const own = result.ok ? (result.value?.findings || []).length : 0;
+  // Then the carried findings that survive (after the review's own) are
+  // marked when outside the change. The review's own findings follow CI's
+  // rule: the post step checks their repository location (#206).
+  const extra = o.findings.slice(own);
+  const m = changed ? markOutsideDiff(extra, changed, { root }) : { findings: extra, outside: [] };
+  const findings = [...o.findings.slice(0, own), ...m.findings];
   // The identities of the carried findings marked here, so the post step does
   // not mark them a second time (see postReview's `premarked`).
   const marked = m.outside.map((x) => findingIdentity(m.findings[x.index]));
-  return { ...lensOutcome(kept, (v) => v.findings), result: kept, marked };
+  return { ...o, findings, result, marked };
 }
 
 /** A finding's identity over its four contract fields (lensOutcome's dedup key). */

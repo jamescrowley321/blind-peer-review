@@ -634,10 +634,12 @@ async function reviewLens(key, signal) {
   if (family.blocked) return { key, ok: false, why: `family_policy require: ${family.blocked.reason}`, local: true, failure: { class: family.blocked.class }, independence: family.blocked };
   const r = await runLensChain({
     chain, maxAttempts, signal,
-    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage, planned: Math.min(chain.length, maxAttempts) }),
+    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage, mustFix }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage, mustFix, planned: Math.min(chain.length, maxAttempts) }),
     attempt: async (model) => {
       const meta = {};
       const result = await dispatch(key, model, meta);
+      // MUST FIX findings this attempt raised, or carries: the ledger credits a carried BLOCK to it.
+      meta.mustFix = result.ok ? result.result.findings.filter((f) => f.severity === "MUST FIX").length : (result.carried || []).length;
       if (result.ok) return { ok: true, value: result, meta };
       // A provider failure pi reported in its session beats an unclassified exit.
       let cls = result.failure?.class || "unknown";

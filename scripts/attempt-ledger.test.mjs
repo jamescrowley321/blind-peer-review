@@ -568,6 +568,13 @@ test("fallbackLabel names the model, the attempt of the planned attempts, and wh
   const bare = [{ attempt: 1, requestedModel: "m/one", outcome: "rate_limit" }, { attempt: 2, requestedModel: "m/two", outcome: "ok" }].map(normalizeAttempt);
   assert.equal(fallbackLabel(bare), "fallback: m/two, attempt 2 of 2, after rate_limit on m/one");
   assert.equal(normalizeAttempt({ planned: 3 }).planned, 3);
+  // A BLOCK carried from an earlier attempt is credited to the attempt and model that raised it.
+  const carried = [{ attempt: 1, requestedModel: "m/one", outcome: "invalid_output", mustFix: 1, planned: 3 }, { attempt: 2, requestedModel: "m/two", outcome: "ok", mustFix: 0, planned: 3 }].map(normalizeAttempt);
+  assert.equal(fallbackLabel(carried), "carried MUST FIX from attempt 1: m/one; attempt 2 m/two passed");
+  // The fallback found its own MUST FIX too: both are named.
+  const both = [{ ...carried[0] }, { ...carried[1], mustFix: 2 }].map(normalizeAttempt);
+  assert.equal(fallbackLabel(both), "fallback: m/two, attempt 2 of 3, after invalid_output on m/one; carried MUST FIX from attempt 1: m/one");
+  assert.equal(normalizeAttempt({ mustFix: "2" }).mustFix, null);
   assert.equal(normalizeAttempt({ planned: "3; rm" }).planned, null, "allowlisted: a small integer or nothing");
 });
 
@@ -607,4 +614,22 @@ test("CI: the lens job's ledger and the gate summary say a PASS came from a fall
   assert.equal(core.failed, null, core.failed);
   assert.match(summary, /\| Cold Read \| PASS \(fallback: m\/two, attempt 2 of 3, after provider\\_error on m\/one\) \|/);
   assert.ok(core.infos.some((m) => /## Cold Read \(fallback: m\/two, attempt 2 of 3, after provider_error on m\/one\)/.test(m)), core.infos.join("\n"));
+});
+
+test("CI: a BLOCK carried from a failed attempt is credited to that attempt at the gate, not to the model that passed", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "bpr-ledger-carried-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const chainDir = join(tmp, "chain"), ledgerDir = join(tmp, "ledger");
+  writeChainAttempt(chainDir, { attempt: 1, model: "m/one", class: "invalid_output", ledger: { requestedModel: "m/one", outcome: "invalid_output", mustFix: 1 } });
+  writeChainAttempt(chainDir, { attempt: 2, model: "m/two", class: "ok", ledger: { requestedModel: "m/two", outcome: "ok", mustFix: 0 } });
+  await ledgerTools.run({ core: makeCore(), env: { LENS_KEY: "cold_read", LENS_NAME: "Cold Read", CHAIN_DIR: chainDir, LEDGER_DIR: ledgerDir, LIMIT: "3", HEAD_SHA, POST_OUTCOME: "success" } });
+  const downloaded = join(tmp, "downloaded");
+  artifact(downloaded, "cold_read", readFileSync(join(ledgerDir, "cold_read.json"), "utf8"));
+  const core = makeCore();
+  let summary = "";
+  core.summary = { addRaw: (v) => { summary += v; return core.summary; }, write: async () => {} };
+  const finding = { severity: "MUST FIX", location: "a.js:1", detail: "d", recommendation: "r" };
+  const review = botReview({ lens: "Cold Read", state: "CHANGES_REQUESTED", body: renderReview("Cold Read", "s", [finding]) });
+  await gate.run({ core, github: makeGithub({ reviews: [review] }), context: makeContext(), env: { EXPECTED: "Cold Read", PR_NUMBER: "42", LEDGER_DIR: downloaded } });
+  assert.match(summary, /\| Cold Read \| BLOCK \(carried MUST FIX from attempt 1: m\/one; attempt 2 m\/two passed\) \|/);
 });

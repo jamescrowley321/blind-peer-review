@@ -200,10 +200,12 @@ the reason, if the file:
   opened, so it can't hang the run);
 - lies inside the repo under review.
 
-On Windows the mode and owner checks are skipped. `fstat` reports every file
-there as 0666 and there is no POSIX owner, so those checks would refuse every
-file. ACLs are not read either, so each run warns that the file's write
-permissions were not checked: keep it where only you can write it.
+On Windows the file is **refused by default**. `fstat` reports every file
+there as 0666, there is no POSIX owner, and ACLs are not read, so whether
+someone else can write the file cannot be checked. If only you can write it,
+set `BPR_ALLOW_UNCHECKED_FLOORS_FILE=1` to use it (exactly `1`). Each run then
+warns that the file's write permissions were not checked. Or set
+`MODELS_CONFIG` instead.
 
 A directory above the file, up to `$HOME`, that is world-writable gets a
 warning, not a failure: anyone who can write it could delete the file, and a

@@ -546,6 +546,29 @@ test("dispatch --reviewer pi: a chain whose floors cover only the first model fa
   assert.deepEqual(calls(log).map((c) => c.model), ["m/a"]);
 });
 
+test("dispatch --reviewer pi: an out-of-diff MUST FIX BLOCKs, kept at its severity and marked", (t) => {
+  const repo = repoWithChange(t);
+  const log = join(repo, "calls.log");
+  writeFileSync(join(repo, "diff.patch"), spawnSync("git", ["diff", "main"], { cwd: repo, encoding: "utf8" }).stdout);
+  writeFileSync(join(repo, "pi"), readFileSync(stubPi(repo)));
+  chmodSync(join(repo, "pi"), 0o755);
+  const r = spawnSync(process.execPath, [join(ROOT, "scripts/dispatch.mjs"), "--repo", repo, "--diff", "diff.patch",
+    "--lens", "security", "--reviewer", "pi", "--model", "m/outside,m/pass"], {
+    encoding: "utf8",
+    env: { PATH: `${repo}:${process.env.PATH}`, HOME: repo, TMPDIR: tmpdir(), XDG_CONFIG_HOME: join(repo, "xdg"), STUB_LOG: log,
+      STUB_PLAN: JSON.stringify({ "m/outside": { stdout: review([{ ...MUST, location: "nowhere.js:9" }]) }, "m/pass": { stdout: review() } }) },
+  });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(calls(log).map((c) => c.model), ["m/outside"], "a valid out-of-diff MUST FIX is final");
+  assert.match(r.stdout, /BLOCK\s+1 finding\(s\), 1 MUST FIX/);
+  const report = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.equal(report.verdict, "BLOCK");
+  assert.deepEqual(report.leads, []);
+  const [issue] = report.groups.flatMap((g) => g.issues);
+  assert.equal(issue.severity, "MUST FIX");
+  assert.match(issue.detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
+});
+
 // ── a valid MUST FIX is never lost to a later attempt (review of #239) ────────
 //
 // The rule: a MUST FIX at a location inside the change, from any attempt, is
@@ -633,6 +656,12 @@ test("run-local: a MUST FIX carried from a failed attempt survives a later PASS"
   assert.equal(r.report.verdict, "BLOCK");
   assert.deepEqual(r.report.groups.map((g) => g.location), ["add.js:2"]);
   assert.match(r.stdout, /carried from attempt 1/);
+  // The BLOCK is credited to the attempt that raised the MUST FIX, not the one that passed.
+  const label = "carried MUST FIX from attempt 1: m/broken; attempt 2 m/pass passed";
+  assert.equal(r.report.lenses[0].fallback, label);
+  assert.ok(r.stdout.includes(`BLOCK  Security Review (1 MUST FIX; ${label})`), r.stdout);
+  const md = readFileSync(join(r.repo, ".blind-peer-review/out/review-summary.md"), "utf8");
+  assert.ok(md.includes(`| BLOCK (${label}) |`), md);
 });
 
 test("run-local: every attempt fails after a valid MUST FIX: the lens BLOCKs with the MUST FIX, never PASS or bare INCOMPLETE", (t) => {

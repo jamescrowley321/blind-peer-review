@@ -45,7 +45,18 @@ On Linux, torch is resolved from the CPU-only index
 (`https://download.pytorch.org/whl/cpu`, see `[tool.uv.sources]` in
 `pyproject.toml`). That keeps CUDA (several GB) out of the install. On macOS
 the PyPI wheel is used. Every dependency is pinned exactly in `pyproject.toml`
-and locked with hashes in `uv.lock`.
+and locked with hashes in `uv.lock`. `exclude-newer = "7 days"` is a
+dependency cooldown, so `uv lock` never resolves a release less than a week
+old.
+
+**Known advisory.** [GHSA-rr9w-vmjp-9cg9](https://osv.dev/GHSA-rr9w-vmjp-9cg9)
+(Pillow, Medium) has no fixed release. Pillow arrives only through pdfplumber,
+in the `tables` extra and the test group, and pdfplumber uses it only to
+render pages (`page.to_image`). `tables` never renders pages, and nothing here
+uses `ImageMath` or decodes TIFF. The exception is recorded, with that
+reasoning and an expiry date, in
+[`local-evidence/osv-scanner.toml`](../local-evidence/osv-scanner.toml).
+Remove it when Pillow publishes a fix.
 
 By default the weights go in
 `${XDG_CACHE_HOME:-~/.cache}/blind-peer-review/local-evidence/models/<org>--<name>/<sha>/`.

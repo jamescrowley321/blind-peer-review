@@ -30,6 +30,8 @@ build-backend = "uv_build"
 
 [tool.uv]
 default-groups = []
+# Dependency cooldown: never resolve a release younger than a week.
+exclude-newer = "7 days"
 
 # CPU-only torch on Linux: the default PyPI wheel bundles CUDA (several GB).
 [tool.uv.sources]

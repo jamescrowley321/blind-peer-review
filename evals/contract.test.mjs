@@ -2629,10 +2629,11 @@ describe("claude.yml: Write plus a by-path node grant needs a locked path (#189)
   const nodeGrants = [...allowed.matchAll(/Bash\(node ([^:)]+)/g)].map((m) => m[1]);
   const ABS = "${{ github.workspace }}/.review-plugin/scripts/";
 
-  test("the allowlist was found and still holds Write", () => {
+  test("the allowlist was found and still grants file writes", () => {
     // If the format changes so the regex misses, every test below would pass
-    // vacuously. Fail loudly instead.
-    assert.ok(allowed.includes("Write"), "could not read the --allowedTools list, or Write is gone (then revisit these tests)");
+    // vacuously. Fail loudly instead. Writes are path-scoped Edit grants since
+    // #253; the lock below still backs them.
+    assert.ok(/(^|,)(Write|Edit\()/.test(allowed), "could not read the --allowedTools list, or no file-write grant is left (then revisit these tests)");
   });
 
   test("no other JS runtime is granted", () => {

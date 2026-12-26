@@ -54,7 +54,9 @@ export const OFFLINE_ENV = Object.freeze({
 // HF_TOKEN, NODE_OPTIONS, PYTHONPATH and the like are deliberately absent.
 const PASS_ENV = [
   "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
-  "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+  "TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+  // Windows: home directory, app-data caches and executable lookup.
+  "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "PATHEXT",
   "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
   "LOCAL_EVIDENCE_HOME", "LOCAL_EVIDENCE_THREADS", "OMP_NUM_THREADS",
 ];
@@ -137,6 +139,37 @@ function killTree(child) {
   }
 }
 
+// Children run in their own process group (so a timeout can kill the tree),
+// which also means a terminal Ctrl-C does not reach them. Take them down when
+// this process exits or is signalled. A signal handler is installed only
+// while a child is running, and when it is the only handler the signal is
+// re-raised afterwards, so the parent's default behaviour is unchanged.
+const active = new Set();
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+const onExit = () => { for (const c of active) killTree(c); };
+const onSignal = (sig) => {
+  onExit();
+  if (process.listenerCount(sig) === 1) {
+    unwatch();
+    process.kill(process.pid, sig);
+  }
+};
+const handlers = Object.fromEntries(SIGNALS.map((s) => [s, () => onSignal(s)]));
+function watch(child) {
+  if (active.size === 0) {
+    process.on("exit", onExit);
+    for (const s of SIGNALS) process.on(s, handlers[s]);
+  }
+  active.add(child);
+}
+function unwatch(child) {
+  if (child) active.delete(child);
+  if (!child || active.size === 0) {
+    process.removeListener("exit", onExit);
+    for (const s of SIGNALS) process.removeListener(s, handlers[s]);
+  }
+}
+
 function spawnJson(inv, input) {
   return new Promise((done) => {
     const { timeout, maxBuffer, ...opts } = inv.options;
@@ -146,6 +179,7 @@ function spawnJson(inv, input) {
     } catch (e) {
       return done({ spawnError: e });
     }
+    watch(child);
     const out = [];
     let outBytes = 0;
     let err = "";
@@ -162,9 +196,10 @@ function spawnJson(inv, input) {
     });
     child.stderr.on("data", (c) => { err = (err + c.toString("utf8")).slice(-LIMITS.maxStderrChars); });
     child.stdin.on("error", () => { /* child exited before reading; reported via exit */ });
-    child.on("error", (e) => { clearTimeout(timer); done({ spawnError: e }); });
+    child.on("error", (e) => { clearTimeout(timer); unwatch(child); done({ spawnError: e }); });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
+      unwatch(child);
       done({ code, signal, reason, stdout: Buffer.concat(out).toString("utf8"), stderr: err });
     });
     child.stdin.end(input);
@@ -183,7 +218,13 @@ export async function runLocalEvidence(subcommand, payload, opts = {}) {
   const found = detect({ dir: opts.dir, uv: opts.uv, env });
   if (!found.available) return found;
 
-  const input = JSON.stringify(payload);
+  let input;
+  try {
+    input = JSON.stringify(payload);
+  } catch (e) {
+    return fail("input_error", `request is not JSON-serialisable: ${e.message}`);
+  }
+  if (typeof input !== "string") return fail("input_error", "request is not JSON-serialisable");
   if (Buffer.byteLength(input, "utf8") > LIMITS.maxInputBytes) {
     return fail("input_too_large", `request is over ${LIMITS.maxInputBytes} bytes; split it`);
   }

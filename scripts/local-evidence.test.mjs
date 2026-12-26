@@ -317,3 +317,78 @@ test("the helpers send the documented payload shapes", async () => {
     f.cleanup();
   }
 });
+
+// ── review follow-ups ──
+
+test("childEnv keeps the variables Windows needs to find a home and caches", () => {
+  const win = { USERPROFILE: "C:\\Users\\x", HOMEDRIVE: "C:", HOMEPATH: "\\Users\\x", LOCALAPPDATA: "C:\\L", APPDATA: "C:\\A", PATHEXT: ".EXE", OPENAI_API_KEY: "no" };
+  const env = childEnv(win);
+  for (const k of ["USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "PATHEXT"]) assert.equal(env[k], win[k], k);
+  assert.equal(env.OPENAI_API_KEY, undefined);
+});
+
+test("a payload that cannot be serialised is an input_error, never a rejection", async () => {
+  const f = fixture("echo");
+  try {
+    const circular = {};
+    circular.self = circular;
+    for (const bad of [undefined, 10n, circular, () => 1]) {
+      const r = await runLocalEvidence("nli", bad, { dir: f.dir, uv: f.uv });
+      assert.equal(r.ok, false);
+      assert.equal(r.error.code, "input_error");
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a uv that cannot be started is unavailable, not an exception", async () => {
+  const f = fixture("echo");
+  try {
+    chmodSync(f.uv, 0o644); // present but not executable
+    const r = await runLocalEvidence("nli", [{ claim: "c", passage: "p" }], { dir: f.dir, uv: f.uv });
+    assert.equal(r.available, false);
+    assert.match(r.reason, /could not start uv/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+// The child runs in its own process group (so a timeout can kill the tree),
+// which also means a terminal Ctrl-C no longer reaches it. The bridge must
+// take its children down when the parent goes.
+for (const how of ["SIGTERM", "SIGINT", "exit"]) {
+  test(`the whole child tree dies when the parent ${how === "exit" ? "exits" : `gets ${how}`}`, async () => {
+    const f = fixture("hang-tree");
+    const pidFile = join(f.root, "bin", "grandchild.pid");
+    const driver = join(f.root, "driver.mjs");
+    writeFileSync(
+      driver,
+      `import { nli } from ${JSON.stringify(new URL("./local-evidence.mjs", import.meta.url).href)};
+       import { existsSync } from "node:fs";
+       nli([{ claim: "c", passage: "p" }], { dir: ${JSON.stringify(f.dir)}, uv: ${JSON.stringify(f.uv)}, timeoutMs: 60000 });
+       const t = setInterval(() => { if (existsSync(${JSON.stringify(pidFile)})) { clearInterval(t); process.stdout.write("ready\\n"); ${how === "exit" ? "process.exit(0);" : ""} } }, 20);
+       setTimeout(() => {}, 60000);`,
+    );
+    const { spawn } = await import("node:child_process");
+    const parent = spawn(process.execPath, [driver], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      await new Promise((res, rej) => {
+        parent.stdout.on("data", (c) => String(c).includes("ready") && res());
+        setTimeout(() => rej(new Error("driver never became ready")), 10000);
+      });
+      if (how !== "exit") parent.kill(how);
+      await new Promise((res) => (parent.exitCode !== null || parent.signalCode !== null ? res() : parent.on("exit", res)));
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      let alive = true;
+      for (let i = 0; i < 60 && alive; i++) {
+        try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 50)); } catch { alive = false; }
+      }
+      assert.equal(alive, false, "grandchild outlived the parent");
+      if (how !== "exit") assert.equal(parent.signalCode, how, "the parent's default signal behaviour was swallowed");
+    } finally {
+      try { parent.kill("SIGKILL"); } catch { /* gone */ }
+      f.cleanup();
+    }
+  });
+}

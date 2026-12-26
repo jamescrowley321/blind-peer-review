@@ -83,7 +83,8 @@ test("a malformed lens_models line fails", () => {
 
 test("lens_models tolerates spacing and comments", () => {
   const out = parseLensModels("  cold_read   =   a/b   # frontier\n", NAMES);
-  assert.deepEqual(out, { cold_read: "a/b" });
+  // A model is a fallback chain (#212): one slug is a chain of one.
+  assert.deepEqual(out, { cold_read: ["a/b"] });
 });
 
 test("parseList strips comments and trims", () => {

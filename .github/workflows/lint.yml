@@ -48,6 +48,8 @@ jobs:
             "scripts/routing-floors.test.mjs",
             "scripts/model-slots.mjs",
             "scripts/model-slots.test.mjs",
+            "scripts/child-reaper.mjs",
+            "scripts/dispatch-cleanup.test.mjs",
             "scripts/lens-matrix.mjs",
             "scripts/lens-matrix.test.mjs",
             "scripts/presets.mjs",
@@ -365,6 +367,12 @@ jobs:
         run: node --test scripts/pi-sandbox.test.mjs
       - name: Unit-test the user routing floors file (precedence, repo file ignored, fail closed; fake HOME, stub pi)
         run: node --check scripts/routing-floors.mjs && node --test scripts/routing-floors.test.mjs
+
+      # Both local runners stop their reviewer processes on every way out
+      # (#244): a signal to the runner alone, an uncaught error, process.exit.
+      # Stub pi with a subprocess, one that ignores SIGTERM; no model calls.
+      - name: End-to-end test reviewer cleanup on signals and exit (stub pi)
+        run: node --check scripts/child-reaper.mjs && node --test scripts/dispatch-cleanup.test.mjs
 
       - name: Unit-test the shared model-call slot pool (bound, held slots, fatal cancel; stub pi)
         run: node --test scripts/model-slots.test.mjs

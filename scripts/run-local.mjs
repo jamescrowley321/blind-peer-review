@@ -43,7 +43,7 @@
 // as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -57,6 +57,7 @@ const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { createReaper } from "./child-reaper.mjs";
 import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
@@ -203,29 +204,12 @@ try {
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 
-// pi runs in the background now, several at once. A signal to this process
-// alone must not leave them running against a deleted sandbox, so pass it on.
-// Registered BEFORE the sandbox's handler, so it runs (and, being `once`, is
-// removed) first: the sandbox's handler re-raises the signal, and a listener
-// still attached at that moment would swallow it.
-const live = new Set();
-// The private pi session dirs of the attempts in flight (#213). Each is removed
-// in its attempt's finally; these handlers cover the ways out that never reach
-// it (a signal, an uncaught error, process.exit), so no transcript is left in
-// the temp dir.
-const liveSessions = new Set();
-const dropSessions = () => {
-  for (const dir of liveSessions) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
-  liveSessions.clear();
-};
-const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
-const forward = (sig) => { for (const child of live) child.kill(sig); dropSessions(); };
-for (const sig of SIGNALS) process.once(sig, forward);
-// And on a way out with no signal (an uncaught error, process.exit): an "exit"
-// listener can only do synchronous work, which kill() and rmSync are.
-// Registered before the sandbox's own exit handler, so pi is stopped before its
-// config is deleted.
-process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); dropSessions(); });
+// pi runs in the background now, several at once. On every way out (a signal
+// to this process alone, an uncaught error, process.exit) the reaper stops the
+// pi processes (SIGTERM, then SIGKILL after a short grace), then removes the
+// private session dirs of the attempts in flight (#213) and the sandbox, then
+// exits non-zero. Shared with dispatch.mjs: scripts/child-reaper.mjs (#244).
+const reaper = createReaper({ warn: (m) => console.error(`warning: ${m}`) }).install();
 
 // Every attempt of every lens's chain, in the attempt ledger (#213).
 const ledger = createLedger();
@@ -264,7 +248,9 @@ if (models.preset && !modelExplicit) {
 let sandbox;
 try {
   // The floor is checked for every model in usedModels, before pi starts.
-  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, usedModels, { floors }), cleanupOnExit: true });
+  sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, usedModels, { floors }));
+  const box = sandbox;
+  reaper.cleanup(() => box.cleanup());
 } catch (e) {
   console.error(`error: ${e.message}`);
   process.exit(1);
@@ -288,10 +274,12 @@ function runPi(input, model, sessionDir) {
     // matters for the sandbox: a repo's .pi/settings.json overrides agent-dir
     // settings, and could turn retries or compaction back on. The lens still
     // reads the patch and source files, so the read tools stay.
+    // detached: its own process group, so the reaper reaches pi's own
+    // subprocesses too. A terminal's Ctrl-C is forwarded by the reaper.
     const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...piIsolationArgs(sessionDir)], {
-      cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
+      cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
     });
-    live.add(child);
+    reaper.track(child);
     const out = { stdout: [], stderr: [], bytes: { stdout: 0, stderr: 0 } };
     let overflow = null;
     for (const stream of ["stdout", "stderr"]) {
@@ -305,9 +293,8 @@ function runPi(input, model, sessionDir) {
         out[stream].push(d);
       });
     }
-    child.on("error", (error) => { live.delete(child); done({ error }); });
+    child.on("error", (error) => { done({ error }); });
     child.on("close", (status, signal) => {
-      live.delete(child);
       done({
         status, signal, error: overflow,
         stdout: Buffer.concat(out.stdout).toString("utf8"),
@@ -366,6 +353,9 @@ async function reviewLens(key, log, signal) {
   // One model. Returns the chain's attempt shape: ok with the review, or a
   // failure class (and, for a failure no model can fix, stop/fatal).
   const attempt = async (model, n) => {
+    // Stopping on a signal: a slot freed by a dying pi must not start a new
+    // attempt (or overwrite this lens's output).
+    if (reaper.stopping) return { ok: false, class: "unknown", stop: true, note: "stopping" };
     const label = planned > 1 ? `attempt ${n}/${planned} ${model}` : model;
     // A private 0700 session dir outside the repo, read for the attempt ledger
     // and then removed: pi's session holds the served model and the cost
@@ -373,7 +363,7 @@ async function reviewLens(key, log, signal) {
     // there. Null means no session is kept and the ledger reads "unknown".
     // Removed in a finally, so an attempt that throws leaves nothing behind.
     const sessionDir = privateSessionDir(repo);
-    if (sessionDir) liveSessions.add(sessionDir);
+    const dropSession = sessionDir ? reaper.cleanup(() => removeSessionDir(sessionDir)) : () => {};
     let res, session = "", meta;
     try {
       const started = performance.now();
@@ -385,7 +375,7 @@ async function reviewLens(key, log, signal) {
       meta = { elapsedMs, usage };
     } finally {
       removeSessionDir(sessionDir, (m) => log(`  ! warning: ${m}`));
-      liveSessions.delete(sessionDir);
+      dropSession();
     }
     if (res.error && res.status === undefined) {
       // pi could not be started: every lens and every model would fail the
@@ -505,9 +495,13 @@ const outcomes = await Promise.all(lenses.map((key, i) => {
     })
     .then((v) => { finished[i] = true; flush(); return v; });
 }));
+// Stopped by a signal: no verdict or report for a run that was cut short. The
+// reaper finishes and exits with the signal.
+if (reaper.stopping) await new Promise(() => {});
 const verdicts = outcomes.filter(Boolean);
-for (const sig of SIGNALS) process.removeListener(sig, forward);
-
+// Every lens is done and no pi process is left: the default signal and exit
+// behaviour applies from here.
+reaper.uninstall();
 sandbox.cleanup();
 console.log(`\nDone. Findings in ${OUT}/. Review MUST FIX items before pushing.`);
 

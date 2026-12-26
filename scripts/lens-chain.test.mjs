@@ -515,7 +515,8 @@ test("dispatch --reviewer pi: the same chain, the same fallback", (t) => {
   assert.deepEqual(report.ledger.map((a) => [a.requestedModel, a.outcome]), [["bad/model", "provider_error"], ["good/model", "ok"]]);
   const label = "fallback: good/model, attempt 2 of 2, after provider_error on bad/model";
   assert.equal(report.lenses[0].fallback, label);
-  assert.match(r.stdout, new RegExp(`PASS\\s+0 finding\\(s\\), 0 MUST FIX; ${label.replace(/[/()]/g, "\\$&")}`));
+  assert.match(r.stdout, /PASS\s+0 finding\(s\), 0 MUST FIX; fallback/);
+  assert.ok(r.stdout.includes(`0 MUST FIX; ${label}`), r.stdout);
   rmSync(log);
   const quota = run("m/a,m/b", { "m/a": { exit: 1, stderr: "402 Payment Required" }, "m/b": { stdout: review() } });
   assert.equal(quota.status, 1);

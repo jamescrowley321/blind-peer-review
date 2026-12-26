@@ -37,6 +37,7 @@ jobs:
             "scripts/yaml-block.mjs",
             "scripts/gate.cjs",
             "scripts/reviewer-failure.cjs",
+            "scripts/attempt-ledger.cjs",
             "scripts/preflight.cjs",
             "scripts/resolve-context.cjs",
             "scripts/compose-prompt.cjs",
@@ -131,6 +132,7 @@ jobs:
           node --check scripts/resolve-context.cjs
           node --check scripts/compose-prompt.cjs
           node --check scripts/parse-and-post.cjs
+          node --check scripts/attempt-ledger.cjs
 
       - name: Syntax-check the vendor script
         run: node --check scripts/vendor.mjs
@@ -301,6 +303,11 @@ jobs:
       # (#216); raw provider text never reaches a report.
       - name: Unit-test reviewer failure classification
         run: node --test scripts/reviewer-failure.test.mjs
+
+      # Attempt ledger (#213): requested vs served model, latency, cost and
+      # outcome, from fixtures shaped like pi's session JSONL; stub pi only.
+      - name: Unit-test the attempt ledger
+        run: node --test scripts/attempt-ledger.test.mjs
 
       # Citation IDs are rendered as links from citations/, never from model
       # text; these pin the catalogues' shape and the posted-review round trip.

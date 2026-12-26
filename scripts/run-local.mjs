@@ -17,7 +17,7 @@
 // Adjust the pi argv below for your pi version if needed.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,6 +31,8 @@ const { writeLocalReport } = reportTools;
 import { scopeDiff } from "./scope-diff.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
+import ledgerTools from "./attempt-ledger.cjs";
+const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -125,6 +127,7 @@ if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`);
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 
 const verdicts = [];
+const attempts = new Map(); // key -> { elapsedMs, usage } for the attempt ledger (#213)
 
 for (const key of lenses) {
   // Registry membership is also the path guard: `key` is about to be joined into
@@ -156,9 +159,15 @@ for (const key of lenses) {
   ].join("\n");
 
   console.log(`── ${name} ──`);
-  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING], {
+  // A private session dir, read for the attempt ledger and then removed: pi's
+  // session holds the served model and the cost (#213).
+  const sessionDir = mkdtempSync(join(OUT, ".pi-session-"));
+  const started = performance.now();
+  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, "--session-dir", sessionDir], {
     cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   });
+  attempts.set(key, { elapsedMs: performance.now() - started, usage: usageFromPiSession(readPiSessionDir(sessionDir)?.text) });
+  rmSync(sessionDir, { recursive: true, force: true });
   if (res.error) {
     console.log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
     diagnose(name, res.error.message);
@@ -206,11 +215,17 @@ for (const v of verdicts) {
   const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX)`;
   console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
+const ledger = createLedger();
+for (const v of verdicts) {
+  if (attempts.has(v.key)) ledger.record({ lens: v.key, lensName: v.name, reviewer: "pi", requestedModel: MODEL, ...attempts.get(v.key),
+    outcome: v.state === "FAILED" ? v.failure?.class || "unknown" : "ok" });
+}
+for (const line of ledgerLines(ledger.attempts())) console.log(line);
 const blocked = verdicts.filter((v) => v.state !== "PASS");
 // A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
 const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall);
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts() });
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }

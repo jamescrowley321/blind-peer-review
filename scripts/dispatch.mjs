@@ -23,6 +23,14 @@
 // someone else's branch must not run a program that branch chose.
 // BPR_REVIEWER_CMD (a JSON argv array) supplies it from the environment.
 //
+// A pi reviewer's routing floors come from MODELS_CONFIG, else
+// $XDG_CONFIG_HOME/blind-peer-review/models.json (default ~/.config), checked
+// against the action's allowlist and refused if others can write it. By the
+// same rule as `command`, they are never read from the repo under review: a
+// repo's .blind-peer-review/models.json is ignored with a warning.
+// --print-reviewer prints the floors in effect, and the models they cover, on
+// stderr; stdout is still the reviewer name alone.
+//
 // Two things are enforced here rather than asked for:
 //
 //   * One lens per PROCESS. A single agent session running five lenses carries
@@ -71,6 +79,7 @@ const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createReaper } from "./child-reaper.mjs";
+import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
 import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
@@ -357,7 +366,18 @@ try {
   });
 } catch (e) { die(e.message); }
 
+// Routing floors for a pi reviewer: MODELS_CONFIG, else the user's own
+// $XDG_CONFIG_HOME/blind-peer-review/models.json — never the repo's (#238).
+let floors = null;
+if (reviewer.reviewer === "pi") {
+  try { floors = resolveFloors({ env: process.env, repo }); }
+  catch (e) { die(e.message); }
+  for (const w of floors.warnings) console.error(`dispatch: warning: ${w}`);
+}
+
 if (opt.printReviewer) {
+  // stdout stays the reviewer name alone: callers read it. The floors go to stderr.
+  console.error(floors ? describeFloors(floors) : `Routing floors: not applied (reviewer is ${reviewer.reviewer}; floors apply to pi only)`);
   console.log(reviewer.reviewer);
   process.exit(0);
 }
@@ -416,16 +436,17 @@ catch (e) { die(e.message); }
 const reaper = createReaper({ warn: (m) => console.error(`dispatch: warning: ${m}`) }).install();
 
 // pi runs against a private, temporary config (retries and auto-compaction off,
-// routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
-// shared by the lens processes; deleted on exit, failure or signal, after the
-// reviewer processes are stopped (the reaper's cleanups run last-in, first-out
-// and after every child is gone).
+// routing floors from MODELS_CONFIG, else the user floors file), never the
+// user's ~/.pi/agent. One per run, shared by the lens processes; deleted on
+// exit, failure or signal, after the reviewer processes are stopped (the
+// reaper's cleanups run last-in, first-out and after every child is gone).
 let childEnv = process.env;
 if (reviewer.reviewer === "pi") {
   try {
     // Every model of the chain is checked against the floors (#212).
-    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, chain.filter(Boolean)));
+    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, chain.filter(Boolean), { floors }));
     reaper.cleanup(() => sandbox.cleanup());
+    console.log(describeFloors(floors));
     for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
     childEnv = sandbox.env(process.env);
   } catch (e) { die(e.message); }

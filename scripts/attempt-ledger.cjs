@@ -231,6 +231,9 @@ function normalizeAttempt(a = {}) {
     lens: typeof a.lens === "string" && KEY.test(a.lens) ? a.lens : null,
     lensName: typeof a.lensName === "string" && NAME.test(a.lensName) ? a.lensName : null,
     attempt: Number.isSafeInteger(a.attempt) && a.attempt > 0 ? a.attempt : 1,
+    // The attempts the lens's chain could make (min(chain, max attempts)), for
+    // "attempt 2 of 3". Null when it was not recorded.
+    planned: Number.isSafeInteger(a.planned) && a.planned > 0 && a.planned <= 9 ? a.planned : null,
     reviewer: REVIEWERS.includes(a.reviewer) ? a.reviewer : null,
     requestedModel,
     servedModel,
@@ -260,6 +263,36 @@ function createLedger() {
     attempts: () => rows.map((r) => ({ ...r })),
     forLens: (lens) => rows.filter((r) => r.lens === lens).map((r) => ({ ...r })),
   };
+}
+
+/**
+ * One lens's attempts (in order) as a fallback label, when its final verdict
+ * came from a fallback: the last attempt is a valid review (`ok`) and not the
+ * first. Else "". Every value in it has passed normalizeAttempt's allowlist.
+ *
+ *   fallback: m/two, attempt 2 of 3, after provider_error on m/one
+ */
+function fallbackLabel(attempts) {
+  const rows = (attempts || []).map(normalizeAttempt).sort((a, b) => a.attempt - b.attempt);
+  const last = rows.at(-1);
+  if (!last || last.outcome !== "ok" || last.attempt < 2) return "";
+  const before = rows.filter((r) => r.attempt < last.attempt);
+  const of = Math.max(last.planned ?? last.attempt, last.attempt);
+  const name = (r) => r.requestedModel || "unknown model";
+  const after = before.map((r) => `${r.outcome} on ${name(r)}`).join(", then ");
+  return `fallback: ${name(last)}, attempt ${last.attempt} of ${of}${after ? `, after ${after}` : ""}`;
+}
+
+/** Each lens's fallback label, in first-seen order: [{lens, lensName, label}]. */
+function fallbackLabels(attempts) {
+  const byLens = new Map();
+  for (const r of (attempts || []).map(normalizeAttempt)) {
+    const id = r.lens || r.lensName;
+    if (!id) continue;
+    if (!byLens.has(id)) byLens.set(id, []);
+    byLens.get(id).push(r);
+  }
+  return [...byLens.values()].map((rows) => ({ lens: rows[0].lens, lensName: rows[0].lensName, label: fallbackLabel(rows) })).filter((x) => x.label);
 }
 
 function summarizeLedger(attempts) {
@@ -374,6 +407,8 @@ async function run({ core, env }) {
     if (!lens) { core.warning("attempt ledger: no valid LENS_KEY; nothing recorded"); return; }
     const ledger = createLedger();
     const records = readChainAttempts(env.CHAIN_DIR);
+    const limit = Number(env.LIMIT);
+    const planned = Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
     // One row per attempt the chain made (#240), in order; a job with no
     // chain records (an older caller, or a step that failed before the first
     // attempt) records the single attempt as before.
@@ -384,7 +419,7 @@ async function run({ core, env }) {
       // land): the lens has no result, so its row must not read ok.
       if (i === records.length - 1 && outcome === "ok" && env.POST_OUTCOME !== "success") outcome = "unknown";
       ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: l.requestedModel ?? r.model,
-        usage: l.usage, elapsedMs: l.elapsedMs, outcome });
+        usage: l.usage, elapsedMs: l.elapsedMs, outcome, planned });
     });
     let text = "";
     if (!records.length && env.SESSION_JSONL_PATH) {
@@ -420,6 +455,6 @@ async function run({ core, env }) {
 module.exports = {
   LEDGER_VERSION, OUTCOMES, COST_SOURCES,
   usageFromPiSession, outcomeFromPiSession, readPiSessionDir, privateSessionDir, removeSessionDir,
-  normalizeAttempt, createLedger, summarizeLedger, ledgerLines, readLedgerDir, lensKeysFor, run,
+  normalizeAttempt, createLedger, summarizeLedger, ledgerLines, readLedgerDir, lensKeysFor, run, fallbackLabel, fallbackLabels,
   writeChainAttempt, readChainAttempts,
 };

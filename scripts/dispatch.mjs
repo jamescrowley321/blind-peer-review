@@ -87,7 +87,7 @@ import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
+const { createLedger, fallbackLabel, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 /**
  * execFile's contract (stdout on success; an error with code, killed, signal
@@ -588,7 +588,7 @@ async function reviewLens(key, signal) {
   attempts.set(key, tried);
   const r = await runLensChain({
     chain, maxAttempts, signal,
-    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage }),
+    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage, planned: Math.min(chain.length, maxAttempts) }),
     attempt: async (model) => {
       const meta = {};
       const result = await dispatch(key, model, meta);
@@ -651,7 +651,11 @@ try {
 }
 const w = Math.max(...rows.map((r) => byKey.get(r.key).name.length));
 console.log("");
-for (const r of rows) console.log(`  ${byKey.get(r.key).name.padEnd(w)}  ${r.verdict.padEnd(6)}  ${r.note}`);
+for (const r of rows) {
+  // A verdict from a fallback attempt says so (#254), as the report does.
+  const fb = r.verdict === "FAILED" ? "" : fallbackLabel(ledger.forLens(r.key));
+  console.log(`  ${byKey.get(r.key).name.padEnd(w)}  ${r.verdict.padEnd(6)}  ${r.note}${fb ? `; ${fb}` : ""}`);
+}
 console.log("");
 if (opt.privateDiagnostics) {
   for (const r of rows.filter((x) => x.diagnostic)) console.error(`[private diagnostics: ${byKey.get(r.key).name}]\n${r.diagnostic}\n`);

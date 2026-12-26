@@ -29,7 +29,7 @@ import { makeCore, makeGithub, makeContext, botReview, HEAD_SHA } from "../evals
 
 const require = createRequire(import.meta.url);
 const ledgerTools = require("./attempt-ledger.cjs");
-const { OUTCOMES, COST_SOURCES, usageFromPiSession, outcomeFromPiSession, readPiSessionDir, createLedger, normalizeAttempt, summarizeLedger, readLedgerDir, privateSessionDir } = ledgerTools;
+const { OUTCOMES, COST_SOURCES, usageFromPiSession, outcomeFromPiSession, readPiSessionDir, createLedger, normalizeAttempt, summarizeLedger, readLedgerDir, privateSessionDir, fallbackLabel, writeChainAttempt } = ledgerTools;
 const { buildReport, renderReport, renderReview } = require("./findings-report.cjs");
 const { FAILURE_CLASSES } = require("./reviewer-failure.cjs");
 const gate = require("./gate.cjs");
@@ -551,4 +551,60 @@ test("run-local: the session dir is outside the repo, 0700, and removed even whe
     const [a] = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8")).ledger;
     assert.equal(a.cost.source, unreadable ? "unknown" : "reported");
   }
+});
+
+// ── a verdict from a fallback attempt is labelled (decision 2 of #254) ───────
+
+const fbRows = (...spec) => spec.map(([requestedModel, outcome], i) => normalizeAttempt({ lens: "cold_read", lensName: "Cold Read", attempt: i + 1, requestedModel, outcome, planned: 3 }));
+
+test("fallbackLabel names the model, the attempt of the planned attempts, and what failed before it", () => {
+  assert.equal(fallbackLabel(fbRows(["m/one", "provider_error"], ["m/two", "ok"])), "fallback: m/two, attempt 2 of 3, after provider_error on m/one");
+  assert.equal(fallbackLabel(fbRows(["m/one", "provider_error"], ["m/two", "timeout"], ["m/three", "ok"])),
+    "fallback: m/three, attempt 3 of 3, after provider_error on m/one, then timeout on m/two");
+  assert.equal(fallbackLabel(fbRows(["m/one", "ok"])), "", "the first model's verdict is not a fallback");
+  assert.equal(fallbackLabel(fbRows(["m/one", "provider_error"], ["m/two", "invalid_output"])), "", "no valid review: no fallback verdict");
+  assert.equal(fallbackLabel([]), "");
+  // No planned count recorded: the attempt itself is the bound.
+  const bare = [{ attempt: 1, requestedModel: "m/one", outcome: "rate_limit" }, { attempt: 2, requestedModel: "m/two", outcome: "ok" }].map(normalizeAttempt);
+  assert.equal(fallbackLabel(bare), "fallback: m/two, attempt 2 of 2, after rate_limit on m/one");
+  assert.equal(normalizeAttempt({ planned: 3 }).planned, 3);
+  assert.equal(normalizeAttempt({ planned: "3; rm" }).planned, null, "allowlisted: a small integer or nothing");
+});
+
+test("the combined report labels a fallback verdict, matched by lens key or, at the gate, by name", () => {
+  const ledger = fbRows(["m/one", "provider_error"], ["m/two", "ok"]);
+  for (const entry of [{ key: "cold_read", name: "Cold Read", verdict: "PASS", findings: [] }, { name: "Cold Read", verdict: "PASS", state: "COMMENTED", findings: [] }]) {
+    const report = buildReport([entry, { key: "security", name: "Security Review", verdict: "PASS", findings: [] }], { verdict: "PASS", ledger });
+    assert.equal(report.lenses[0].fallback, "fallback: m/two, attempt 2 of 3, after provider_error on m/one");
+    assert.equal(report.lenses[1].fallback, undefined);
+    const md = renderReport(report);
+    assert.match(md, /\| Cold Read \| PASS \(fallback: m\/two, attempt 2 of 3, after provider\\_error on m\/one\) \|/);
+    assert.match(md, /\| Security Review \| PASS \|/);
+  }
+  // A lens that did not complete is never labelled as a fallback verdict.
+  const failed = buildReport([{ key: "cold_read", name: "Cold Read", verdict: "FAILED", note: "x", failure: { class: "unknown" }, findings: [] }], { verdict: "INCOMPLETE", ledger });
+  assert.equal(failed.lenses[0].fallback, undefined);
+});
+
+test("CI: the lens job's ledger and the gate summary say a PASS came from a fallback", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "bpr-ledger-fallback-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const chainDir = join(tmp, "chain"), ledgerDir = join(tmp, "ledger");
+  writeChainAttempt(chainDir, { attempt: 1, model: "m/one", class: "provider_error", ledger: { requestedModel: "m/one", outcome: "provider_error" } });
+  writeChainAttempt(chainDir, { attempt: 2, model: "m/two", class: "ok", ledger: { requestedModel: "m/two", outcome: "ok" } });
+  const lensCore = makeCore();
+  let lensSummary = "";
+  lensCore.summary = { addRaw: (v) => { lensSummary += v; return lensCore.summary; }, write: async () => {} };
+  await ledgerTools.run({ core: lensCore, env: { LENS_KEY: "cold_read", LENS_NAME: "Cold Read", CHAIN_DIR: chainDir, LEDGER_DIR: ledgerDir, LIMIT: "3", HEAD_SHA, POST_OUTCOME: "success" } });
+  assert.match(lensSummary, /Cold Read: fallback: m\/two, attempt 2 of 3, after provider\\_error on m\/one/);
+  const downloaded = join(tmp, "downloaded");
+  artifact(downloaded, "cold_read", readFileSync(join(ledgerDir, "cold_read.json"), "utf8"));
+  const core = makeCore();
+  let summary = "";
+  core.summary = { addRaw: (v) => { summary += v; return core.summary; }, write: async () => {} };
+  const review = botReview({ lens: "Cold Read", body: renderReview("Cold Read", "s", []) });
+  await gate.run({ core, github: makeGithub({ reviews: [review] }), context: makeContext(), env: { EXPECTED: "Cold Read", PR_NUMBER: "42", LEDGER_DIR: downloaded } });
+  assert.equal(core.failed, null, core.failed);
+  assert.match(summary, /\| Cold Read \| PASS \(fallback: m\/two, attempt 2 of 3, after provider\\_error on m\/one\) \|/);
+  assert.ok(core.infos.some((m) => /## Cold Read \(fallback: m\/two, attempt 2 of 3, after provider_error on m\/one\)/.test(m)), core.infos.join("\n"));
 });

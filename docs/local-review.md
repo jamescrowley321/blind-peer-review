@@ -255,7 +255,8 @@ still queued. The first valid review is final; a valid MUST FIX is never
 retried. At most `--max-attempts` (else `BPR_MAX_ATTEMPTS`, else 3) attempts run
 per lens, all inside the lens's one slot. Each attempt is printed
 (`! attempt 1/2 bad/model: exit 1, provider_error`) and is a row in the attempt
-ledger. Every model of every chain is checked against the routing floors before
+ledger. A verdict from a fallback says so in the terminal and the combined
+report: `PASS (fallback: c/d, attempt 2 of 2, after provider_error on a/b)`. Every model of every chain is checked against the routing floors before
 pi starts. `dispatch.mjs` takes the same chain in `--model` and the same
 `--max-attempts`. The full rules are in
 [model-selection.md §10](model-selection.md#10-fallback-chains).

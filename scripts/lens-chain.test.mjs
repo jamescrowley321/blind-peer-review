@@ -389,10 +389,16 @@ test("run-local: a provider error on the first model falls back to the next, and
   const r = runLocal(t, { args: ["--lens", "security", "--model", "bad/model, good/model"],
     plan: { "bad/model": INVALID_MODEL, "good/model": { stdout: review([MUST]) } } });
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stdout, /BLOCK\s+Security Review \(1 MUST FIX\)/);
+  assert.match(r.stdout, /BLOCK\s+Security Review \(1 MUST FIX; fallback/);
   assert.deepEqual(r.calls.map((c) => c.model), ["bad/model", "good/model"]);
   assert.deepEqual(r.report.ledger.map((a) => [a.attempt, a.requestedModel, a.outcome]), [[1, "bad/model", "provider_error"], [2, "good/model", "ok"]]);
   assert.match(r.stdout, /attempt 1\/2 bad\/model: exit 1, provider_error/);
+  // The verdict came from a fallback: the report and the terminal say so.
+  const label = "fallback: good/model, attempt 2 of 2, after provider_error on bad/model";
+  assert.equal(r.report.lenses[0].fallback, label);
+  assert.ok(r.stdout.includes(`BLOCK  Security Review (1 MUST FIX; ${label})`), r.stdout);
+  const md = readFileSync(join(r.repo, ".blind-peer-review/out/review-summary.md"), "utf8");
+  assert.ok(md.includes("| BLOCK (fallback: good/model, attempt 2 of 2, after provider\\_error on bad/model) |"), md);
 });
 
 test("run-local: invalid output advances the chain; an out-of-diff MUST FIX is a valid BLOCK that stops it", (t) => {
@@ -507,6 +513,9 @@ test("dispatch --reviewer pi: the same chain, the same fallback", (t) => {
   assert.deepEqual(calls(log).map((c) => c.model), ["bad/model", "good/model"]);
   const report = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
   assert.deepEqual(report.ledger.map((a) => [a.requestedModel, a.outcome]), [["bad/model", "provider_error"], ["good/model", "ok"]]);
+  const label = "fallback: good/model, attempt 2 of 2, after provider_error on bad/model";
+  assert.equal(report.lenses[0].fallback, label);
+  assert.match(r.stdout, new RegExp(`PASS\\s+0 finding\\(s\\), 0 MUST FIX; ${label.replace(/[/()]/g, "\\$&")}`));
   rmSync(log);
   const quota = run("m/a,m/b", { "m/a": { exit: 1, stderr: "402 Payment Required" }, "m/b": { stdout: review() } });
   assert.equal(quota.status, 1);

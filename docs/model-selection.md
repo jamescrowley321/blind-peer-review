@@ -921,6 +921,18 @@ action cannot loop over, so `action.yml` unrolls the chain:
    model and outcome, to the lens's ledger artifact. The gate shows why a lens
    fell back.
 
+**A verdict from a fallback is labelled.** When a lens's final review came from
+an attempt after the first, the verdict says so, in the local combined report
+(`review-summary.md` and `.json`, and the terminal) and in CI (the lens job's
+ledger summary, and the gate's log and combined report):
+
+```
+PASS (fallback: google/gemini-3.8-flash, attempt 2 of 3, after provider_error on z-ai/glm-5.2)
+```
+
+It is display only and never changes a verdict. It is read from the attempt
+ledger, so a gate whose ledgers are not downloaded shows no label.
+
 One difference from the local runners: the CI validator keeps its existing,
 more tolerant parser (prose around the JSON, extra fields, the lens matched by
 name). As locally, a finding outside the changed lines is not

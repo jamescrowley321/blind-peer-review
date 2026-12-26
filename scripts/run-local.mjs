@@ -65,7 +65,7 @@ import { isFatalChainError, LensChainError, lensOutcome, resolveMaxAttempts, run
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
+const { createLedger, fallbackLabel, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -429,7 +429,7 @@ async function reviewLens(key, log, signal) {
     return { ok: true, value: { review: result.review }, meta };
   };
 
-  const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push(a) });
+  const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push({ ...a, planned }) });
   return lensVerdict(key, name, r, log);
 }
 
@@ -505,13 +505,15 @@ console.log(`\nDone. Findings in ${OUT}/. Review MUST FIX items before pushing.`
 
 // Fail closed: a MUST FIX blocks, and so does a lens whose review could not be
 // read. A review nobody could parse has not passed.
-console.log("\n── verdict ──");
-for (const v of verdicts) {
-  const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX)`;
-  console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
-}
 for (const v of verdicts) {
   for (const a of lensAttempts.get(v.key) || []) ledger.record({ lens: v.key, lensName: v.name, reviewer: "pi", ...a });
+}
+console.log("\n── verdict ──");
+for (const v of verdicts) {
+  // A verdict from a fallback attempt says so (#254), as the report does.
+  const fb = v.state === "FAILED" ? "" : fallbackLabel(ledger.forLens(v.key));
+  const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX${fb ? `; ${fb}` : ""})`;
+  console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
 for (const line of ledgerLines(ledger.attempts())) console.log(line);
 const blocked = verdicts.filter((v) => v.state !== "PASS");

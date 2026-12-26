@@ -588,7 +588,9 @@ describe("claude.yml: the Bash sandbox's masks stay out of the scope, and the sa
   const STEP = "Keep the Bash sandbox's masked paths out of the review scope";
   // Claude Code 2.1.337's Linux deny list (see the comment on the step).
   const MASKED = [".gitconfig", ".gitmodules", ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile",
-    ".ripgreprc", ".mcp.json", ".vscode", ".idea", ".claude/commands", ".claude/agents"];
+    ".ripgreprc", ".mcp.json", ".vscode", ".idea", ".claude/commands", ".claude/agents",
+    // Precaution, not on the sandbox runtime's list.
+    ".claude/settings.json", ".claude/settings.local.json"];
 
   function repoWithExclude() {
     const dir = scratch();

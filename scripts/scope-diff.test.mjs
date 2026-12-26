@@ -300,3 +300,16 @@ test("an untracked path that vanishes before lstat still fails closed", (t) => {
   const lstat = (path) => { if (path === join(repo, "gone.js")) throw Object.assign(new Error("ENOENT: gone"), { code: "ENOENT" }); return lstatSync(path); };
   assert.throws(() => scopeDiff({ repo, lstat }), /gone\.js/);
 });
+
+test("untracked block devices and sockets are skipped with their kind named", (t) => {
+  const { repo, write } = fixture(t);
+  write("blk", ""); write("sock", ""); write("new.js", "still reviewed\n");
+  const fake = (kind) => ({ isCharacterDevice: () => false, isBlockDevice: () => kind === "block", isFIFO: () => false, isSocket: () => kind === "socket" });
+  const lstat = (path) => path === join(repo, "blk") ? fake("block") : path === join(repo, "sock") ? fake("socket") : lstatSync(path);
+  const scoped = scopeDiff({ repo, lstat });
+  assert.deepEqual(scoped.skipped, [{ path: "blk", kind: "block device" }, { path: "sock", kind: "socket" }]);
+  assert.ok(scoped.warnings.includes("skipped untracked non-regular file blk (block device)"));
+  assert.ok(scoped.warnings.includes("skipped untracked non-regular file sock (socket)"));
+  assert.match(scoped.diff, /\+still reviewed/);
+  assert.doesNotMatch(scoped.diff, /b\/(blk|sock)\b/);
+});

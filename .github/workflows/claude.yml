@@ -265,9 +265,11 @@ jobs:
       # sandbox `git ls-files --others --exclude-standard` lists `.bash_profile`
       # and the rest as untracked, and scope-diff.mjs up to v3.13.0 fails on the
       # first one git cannot hash ("unsupported file type", run 52018926753).
-      # Ignoring them here keeps them out of the untracked list. It cannot hide
-      # a PR's change: every file a PR adds or edits is tracked in its checkout,
-      # and exclude rules apply to untracked files only.
+      # Ignoring them here keeps them out of the untracked list. Exclude rules
+      # apply to untracked files only, and every file a PR adds or edits is
+      # tracked in its checkout, so these rules drop none of the PR's files.
+      # (They do not change what the action itself restores from the base
+      # branch; see "Stage trusted review inputs".)
       #
       # The list is Claude Code 2.1.337's, the version this action pin
       # installs (src/entrypoints/run.ts: claudeCodeVersion). In its bundled
@@ -277,7 +279,10 @@ jobs:
       # .claude/commands, .claude/agents], each resolved against the working
       # directory, plus .git/hooks and .git/config (inside .git, never listed).
       # A missing directory gets an empty directory, which git does not list,
-      # but it is excluded too in case it falls back to /dev/null. The CLI's
+      # but it is excluded too in case it falls back to /dev/null. The
+      # .claude/settings*.json pair is not on that list: it is a precaution
+      # for the CLI's own settings protection, which a mount there would
+      # also trip. The CLI's
       # scrub mode also creates empty stubs (package.json, lockfiles, .npmrc,
       # .env*) and excludes those itself, in the same file. Re-check this list
       # when the action pin moves.
@@ -290,7 +295,8 @@ jobs:
             echo
             echo "# Claude Code Bash sandbox mount points (claude.yml)"
             for path in .gitconfig .gitmodules .bashrc .bash_profile .zshrc .zprofile .profile .ripgreprc .mcp.json \
-                        .vscode .idea .claude/commands .claude/agents; do
+                        .vscode .idea .claude/commands .claude/agents \
+                        .claude/settings.json .claude/settings.local.json; do
               echo "/$path"
             done
           } >> "$exclude"
@@ -716,17 +722,22 @@ jobs:
           # These are text rules, not a sandbox: they stop the routes named
           # here, which is why "Post the review" also scans what it publishes.
           #
-          # SANDBOX IS MANDATORY: --settings sets
-          # sandbox.allowUnsandboxedCommands to false, so the Bash tool ignores
-          # dangerouslyDisableSandbox and every command runs in bubblewrap (the
-          # schema: "When false, the dangerouslyDisableSandbox parameter is
-          # completely ignored and all commands must run sandboxed"). Claude
-          # Code 2.1.337 already keeps every command sandboxed while
-          # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is on and bubblewrap is present;
-          # this does not depend on that. An inline --settings is the flag
-          # settings source, which outranks user and project settings, and with
-          # it set to false a `true` in the PR's .claude/settings.json is
-          # ignored.
+          # NO UNSANDBOXED RETRIES: --settings sets
+          # sandbox.allowUnsandboxedCommands to false, which closes the
+          # per-command dangerouslyDisableSandbox escape (the schema: "When
+          # false, the dangerouslyDisableSandbox parameter is completely ignored
+          # and all commands must run sandboxed"). It does not turn the sandbox
+          # on. CLAUDE_CODE_SUBPROCESS_ENV_SCRUB does that: in Claude Code
+          # 2.1.337 every Bash command runs in bubblewrap while scrub mode is on
+          # and bubblewrap is present, and scrub mode refuses to start without
+          # bubblewrap. sandbox.enabled is deliberately not set here: it would
+          # also apply the general sandbox's filesystem and network rules,
+          # which no live run has exercised (git fetch origin needs the
+          # network). An inline --settings is the flag settings source, which
+          # outranks user and project settings. Project settings
+          # (.claude/settings.json, which could carry sandbox.enabled or
+          # excludedCommands) are restored from the base branch by the action.
+          # Re-check all of this when the action pin moves.
           claude_args: |
             --model claude-opus-5-5
             --settings '{"sandbox":{"allowUnsandboxedCommands":false}}'

@@ -97,20 +97,30 @@ function makeLensMatcher(lensName, rawHeading) {
   return matchesThisLens;
 }
 
-async function run({ core, github, context, env }) {
-  const rawAdvisory = String(env.ADVISORY_ONLY ?? "false").trim().toLowerCase();
-  if (!["true", "false"].includes(rawAdvisory)) {
-    core.setFailed("advisory_only must be true or false; no review was posted.");
-    return;
-  }
-  const advisory = rawAdvisory === "true";
+/**
+ * advisory_only (#203): true, false, or null for anything else. An invalid
+ * value fails before anything is posted, on every posting path.
+ */
+function advisoryMode(env) {
+  const raw = String(env.ADVISORY_ONLY ?? "false").trim().toLowerCase();
+  return raw === "true" ? true : raw === "false" ? false : null;
+}
+const ADVISORY_INVALID = "advisory_only must be true or false; no review was posted.";
+
+/**
+ * Steps 1-2: read one attempt's review (the submit_findings file, else the
+ * agent's final message) and validate it. Posts nothing and fails nothing:
+ * the caller decides (#240), so an attempt can be judged before anything is
+ * posted.
+ *
+ * @returns {{ok: true, summary: string, findings: object[]} |
+ *           {ok: false, why: string, parsed: object|null}}
+ *   `why` is this module's own sentence; `parsed` is the JSON object when it
+ *   parsed but failed validation (for salvaging well-formed findings).
+ */
+function parseAgentReview({ core, env }) {
   const fs = require("fs");
   const lensName = env.LENS_NAME;
-  const prNumber = Number(env.PR_NUMBER);
-  const headSha = await resolveHeadSha({ github, context, env });
-  const owner = context.repo.owner;
-  const repo = context.repo.repo;
-
   const SEVERITIES = new Set(["MUST FIX", "SHOULD FIX", "NITPICK"]);
 
   // ── 1. Read the review. ──
@@ -143,7 +153,8 @@ async function run({ core, github, context, env }) {
   // breaks on nested objects like findings:[{...}], pointing at an inner
   // brace). Try the whole message first as the fast path.
   const raw = env.AGENT_RESPONSE || "";
-  const fail = (m) => { core.setFailed(`Lens "${lensName}" — ${m}`); return null; };
+  let parsedForSalvage = null;
+  const fail = (why) => ({ ok: false, why, parsed: parsedForSalvage });
   let parsed = submitted && typeof submitted === "object" ? submitted : null;
   // An empty final message is normal once the tool channel is in use:
   // the lens has said everything it has to say by calling the tool, and
@@ -183,6 +194,7 @@ async function run({ core, github, context, env }) {
   }
 
   // ── 2. Validate the schema. ──
+  parsedForSalvage = parsed;
   const emittedLens = String(parsed.lens || "").trim();
   const matchesThisLens = makeLensMatcher(lensName, env.LENS_HEADING);
   if (!matchesThisLens(emittedLens)) {
@@ -199,6 +211,30 @@ async function run({ core, github, context, env }) {
     if (typeof f.recommendation !== "string" || !f.recommendation.trim()) return fail("a finding has no \`recommendation\`. Re-run this job to retry.");
   }
   core.info(`Parsed ${findings.length} finding(s) for "${lensName}".`);
+  return { ok: true, summary, findings };
+}
+
+async function run({ core, github, context, env }) {
+  if (advisoryMode(env) === null) { core.setFailed(ADVISORY_INVALID); return null; }
+  const got = parseAgentReview({ core, env });
+  if (!got.ok) { core.setFailed(`Lens "${env.LENS_NAME}" — ${got.why}`); return null; }
+  return postReview({ core, github, context, env, summary: got.summary, findings: got.findings });
+}
+
+/**
+ * Steps 3-8: render, post, verify, reconcile and clean up. Runs once per lens
+ * job, for the final result only.
+ */
+async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null }) {
+  const advisory = advisoryMode(env);
+  if (advisory === null) { core.setFailed(ADVISORY_INVALID); return null; }
+  const lensName = env.LENS_NAME;
+  const prNumber = Number(env.PR_NUMBER);
+  const headSha = await resolveHeadSha({ github, context, env });
+  const owner = context.repo.owner;
+  const repo = context.repo.repo;
+  const fail = (m) => { core.setFailed(`Lens "${lensName}" — ${m}`); return null; };
+  const matchesThisLens = makeLensMatcher(lensName, env.LENS_HEADING);
 
   // ── 3. Render the review body: `## <Lens Name>` + summary + bullets. ──
   const event = !advisory && findings.some((f) => f.severity === "MUST FIX") ? "REQUEST_CHANGES" : "COMMENT";
@@ -209,7 +245,7 @@ async function run({ core, github, context, env }) {
   //    review. A lens with no mappable finding posts no inline comment: the
   //    review API takes an empty comments array, and a placeholder thread
   //    would block a branch that requires conversation resolution. ──
-  const files = await github.paginate(github.rest.pulls.listFiles, {
+  const files = knownFiles || await github.paginate(github.rest.pulls.listFiles, {
     owner, repo, pull_number: prNumber, per_page: 100,
   });
   const evidence = await inspectLocations({ github, owner, repo, headSha, files, findings });
@@ -453,4 +489,95 @@ async function run({ core, github, context, env }) {
   }
 }
 
-module.exports = { run, makeLensMatcher };
+/**
+ * The fallback chain's post step (#240, action.yml "Post the lens review").
+ * The "Validate lens output (N)" steps judged each attempt and posted
+ * nothing; this replays their records through lens-chain.mjs's rules
+ * (ci-chain.mjs) and posts ONE review, for the final outcome:
+ *
+ *   PASS / BLOCK   the first valid review, plus any MUST FIX inside the change
+ *                  carried from an earlier failed attempt (a later PASS cannot
+ *                  clear it)
+ *   BLOCK, incomplete
+ *                  no attempt produced a valid review but one carried a MUST
+ *                  FIX: that BLOCK is posted, and the job fails because the
+ *                  chain did not complete
+ *   FAILED         nothing is posted and the job fails, naming each attempt
+ */
+async function runChainPost({ core, github, context, env }) {
+  const path = require("path");
+  const { pathToFileURL } = require("url");
+  const { describeFailure } = require(__dirname + "/reviewer-failure.cjs");
+  const chain = await import(pathToFileURL(path.join(__dirname, "ci-chain.mjs")).href);
+  const lensName = env.LENS_NAME;
+  // Checked first: an invalid advisory_only fails before anything is judged
+  // or posted. A valid one reaches postReview, the only posting path, so the
+  // final outcome (carried MUST FIX included) posts as COMMENT when advisory,
+  // and the gate still blocks on its MUST FIX (gate.cjs, #203).
+  if (advisoryMode(env) === null) { core.setFailed(ADVISORY_INVALID); return null; }
+  const records = chain.readChainAttempts(env.CHAIN_DIR);
+  if (!records.length) {
+    core.setFailed(env.JOB_STATUS === "cancelled"
+      ? `Lens "${lensName}" — no attempt was recorded: the job was cancelled or timed out during the first attempt. A fallback chain needs about 10 minutes per attempt; raise the lens job's timeout-minutes.`
+      : `Lens "${lensName}" — no attempt was recorded: an earlier step of this job failed before the agent ran (for example the fallback chain or the models.json floor check). See that step's error; a configuration error fails the same way on a re-run.`);
+    return null;
+  }
+  const models = String(env.CHAIN || "").split(",").map((m) => m.trim()).filter(Boolean);
+  const limit = Number(env.LIMIT);
+  const result = await chain.replayChain(records, { chain: models, limit: Number.isSafeInteger(limit) && limit > 0 ? limit : undefined });
+  const tried = chain.attemptsLine(result);
+
+  // Carried MUST FIX findings count only inside the change. The files are
+  // read once here and handed to postReview. If they cannot be read, every
+  // carried MUST FIX is kept: losing a blocker is the failure to avoid.
+  let files = null;
+  if (result.carried?.length || result.ok) {
+    try {
+      files = await github.paginate(github.rest.pulls.listFiles, {
+        owner: context.repo.owner, repo: context.repo.repo, pull_number: Number(env.PR_NUMBER), per_page: 100,
+      });
+    } catch (e) {
+      core.warning(`could not read the PR's files to place carried MUST FIX findings (${e.message}); keeping them all, and posting without inline comments.`);
+    }
+  }
+  // pulls.listFiles stops at 3000 files: past that, a carried MUST FIX on an
+  // unlisted file cannot be placed, so every one is kept.
+  const o = chain.ciOutcome(result, files && files.length < 3000 ? chain.changedFromPrFiles(files) : null);
+  if (result.attempts.length > 1) core.info(`Fallback chain: ${tried}.`);
+
+  if (o.state === "FAILED") {
+    const last = result.last || {};
+    const cls = result.class || "unknown";
+    // A last attempt the provider check refused (a 404: the model is not
+    // available to this account) will not change on a re-run either.
+    const permanent = /provider check/.test(String(last.why || "")) && /unavailable to this account/.test(String(last.why || ""));
+    const reason = chain.stoppedFatally(result)
+      ? `the chain stopped on ${cls}: ${describeFailure(cls)} No other model can fix it, so re-running will not help until that is fixed.`
+      : `no model in the chain produced a valid review (${tried || "no attempt ran"}). ${describeFailure(cls)}` +
+        (last.why ? ` Last attempt: ${String(last.why).replace(/\s*Re-run this job to retry\.?\s*$/, "").replace(/\.$/, "")}.` : "") +
+        (permanent ? " Re-running will not help: change the model, or the account's provider settings." : " Re-run this job to retry.");
+    core.setFailed(`Lens "${lensName}" — ${reason}`);
+    return null;
+  }
+
+  const carriedAttempts = [...new Set(o.carried.map((c) => c.attempt))];
+  const notes = [];
+  if (o.carried.length) {
+    notes.push(`${o.carried.length} MUST FIX carried from attempt ${carriedAttempts.join(", ")} of the fallback chain (${tried}).`);
+  }
+  if (o.incomplete) notes.push(`The chain did not complete (${result.class}): this review is the carried MUST FIX only.`);
+  else if (result.attempts.length > 1) notes.push(`Reviewed by ${result.model}, attempt ${result.attempts.length} of the fallback chain (${tried}).`);
+  const own = o.incomplete ? "" : String(result.value?.summary || "");
+  const summary = [own, ...notes].filter(Boolean).join("\n\n");
+  // With carried findings, a listFiles failure must not throw again inside
+  // postReview, or the carried BLOCK would never be posted. Without, postReview
+  // fetches the files itself and fails loudly, as before.
+  const posted = await postReview({ core, github, context, env, summary, findings: o.findings,
+    files: files ?? (o.carried.length ? [] : null) });
+  if (o.incomplete) {
+    core.setFailed(`Lens "${lensName}" — the fallback chain did not complete (${tried}); it BLOCKs on ${o.must} carried MUST FIX.`);
+  }
+  return posted;
+}
+
+module.exports = { run, runChainPost, parseAgentReview, postReview, makeLensMatcher };

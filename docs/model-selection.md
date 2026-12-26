@@ -847,25 +847,65 @@ PR description) is not judged.
   unless `ALLOW_UNFLOORED_MODEL=true`, which turns it into the usual warning;
 - in CI, the `config` job checks every chain entry when it is given
   `models_config` (or a preset), with the same error and the same
-  `allow_unfloored_model` escape hatch. The lens job checks the model it runs,
-  as before.
+  `allow_unfloored_model` escape hatch. The lens job checks every model its
+  chain may run, before the first attempt.
 
-**CI runs the first model of each chain, for now.** The matrix entry's `model`
-is the chain's first entry, and `models` carries the whole chain; the config job
-prints a notice when a chain is set. The local runners fall back along it. A CI
-fallback needs more than a loop: the lens job runs pi through
+**In CI (#240).** The matrix entry's `model` is the chain's first entry and
+`models` carries the whole chain. Pass both to the lens job, and it falls back
+along the chain:
+
+```yaml
+model:  ${{ matrix.model }}
+models: ${{ toJSON(matrix.models) }}   # null for an entry with no chain
+```
+
+The attempts run one after another, so give the lens job a `timeout-minutes`
+that covers all of them. The example allows 10 minutes per attempt, 30 in
+all: a job cancelled at its timeout never reaches the fallback.
+
+A lens job given only `model` runs that one model, as before, and the config job
+prints a notice when a chain is set. The lens job runs pi through
 `shaftoe/pi-coding-agent-action`, a SHA-pinned `uses:` step that a composite
-action cannot repeat in a loop, and its "Parse findings + post review" step
-posts the review in the same step that validates it. The plan:
+action cannot loop over, so `action.yml` unrolls the chain:
 
-1. Split `parse-and-post.cjs` into a validate step, which classifies the
-   attempt and posts nothing, and a post step that runs once, for the final
-   attempt.
-2. Unroll a fixed number of attempts (3) as copies of the pi step, each with
-   `if:` on the previous attempt's class, taking its model from a step output
-   computed from the matrix entry's `models`, never from untrusted input in a
-   `run:` line. The provider check runs per attempt.
-3. Write `models.json` once for every chain entry, and record each attempt in
-   the ledger artifact, so the gate can show why a lens fell back.
+1. **Resolve the fallback chain** parses `models` (else `model`) with the same
+   slug allowlist as the config job and writes one output per attempt,
+   `model_1` to `model_3`. Every later step takes its model from those outputs.
+   None is interpolated into a `run:` line. `max_attempts` (1 to 3, default 3)
+   caps the attempts. A chain longer than that tries its first entries.
+2. **Write pi models.json** runs once, and checks every model the chain may run
+   against the floors, with the same error and `allow_unfloored_model` escape
+   hatch as a single model.
+3. **Attempts 1 to 3.** Each attempt is three steps: the provider check, the
+   agent (`continue-on-error`, so a failed attempt is judged rather than
+   failing the job), and **Validate lens output**. The validate step classifies
+   the attempt with the classes in the table above, records it, and posts
+   nothing. Attempt N+1 runs only when attempt N's validate step outputs
+   `advance == 'true'`, meaning its class moves the chain on and attempts
+   remain. In a chain, the provider check's 402 (quota) and 401/403 (auth) stop
+   the chain. Its 404 (a model unavailable to the account) skips the agent run
+   for that model and moves on. So does any non-success when
+   `require_successful_probe` is true, or a routing floor the probe cannot
+   verify for that model. Each attempt has its own `submit_findings` file.
+4. **Post the lens review** replays the recorded attempts through
+   `runLensChain` and `lensOutcome` (`scripts/ci-chain.mjs`), so CI follows the
+   local runners' rules, and posts **one** review for the final outcome. A
+   MUST FIX carried from a failed attempt counts only if it is inside the PR's
+   changed lines. If the PR's files cannot be read, every carried MUST FIX is
+   kept. A chain that ends with no valid review posts nothing and fails the job,
+   naming each attempt. One that ends with a carried MUST FIX posts that BLOCK
+   and fails the job, because the chain did not complete.
+   With `advisory_only: true` (#203), that one review is a COMMENT with no
+   inline threads, and that includes a carried MUST FIX or an incomplete
+   chain's BLOCK. A configured `mode: gate` still fails on its MUST FIX. The
+   validate steps post nothing, so no attempt can get around either rule.
+5. **Record attempt ledger** writes one row per attempt, with its requested
+   model and outcome, to the lens's ledger artifact. The gate shows why a lens
+   fell back.
 
-Until then a chain in CI is a documented first-model run, not a silent one.
+One difference from the local runners: the CI validator keeps its existing,
+more tolerant parser (prose around the JSON, extra fields, the lens matched by
+name), and it does not treat a finding outside the changed lines as
+`invalid_output`. Such a finding simply gets no inline comment, as before. So a
+CI chain moves on for parse, schema and provider failures, not for location
+failures.

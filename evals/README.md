@@ -153,6 +153,19 @@ nothing. Both failure modes have happened here.
 | `owasp_web` | 1 / 1 |
 | `owasp_llm` | 1 / 1 |
 
+The six document lenses ([document review mode](../docs/document-review.md))
+each have one must-block and one must-not-block fixture, outside the smoke set
+until a scored run backs them:
+
+| Lens | block / no-block (non-smoke) |
+|---|---|
+| `decision_consistency` | 1 / 1 |
+| `terms` | 1 / 1 |
+| `requirements_quality` | 1 / 1 |
+| `evidence` | 1 / 1 |
+| `plain_language` | 1 / 1 |
+| `existing_work` | 1 / 1 |
+
 Three behaviours get their own treatment:
 
 - **Truncation.** `get_pr_diff` cuts a large diff at `diff_max_lines` /

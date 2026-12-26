@@ -47,6 +47,23 @@ skill is unaffected, since it resolves personas by path and never by agent name.
 | `owasp_web` | OWASP Web Top 10 | web surface (self-skips) | on |
 | `owasp_llm` | OWASP LLM Top 10 | LLM surface (self-skips) | on |
 
+### Document lenses
+
+Run only in [document review mode](../docs/document-review.md): on a
+documents-only diff, alongside every code lens on a mostly-Markdown diff that
+also changes code, or with `--mode documents`. Each has `"mode":
+"documents"` and `default_enabled: false` in the manifest, so a code review
+never runs them.
+
+| Key | Name | Asks |
+|-----|------|------|
+| `decision_consistency` | Decision Consistency | Contradicts or silently replaces an accepted decision? |
+| `terms` | Terms | A term used with a new meaning, or a name reused? |
+| `requirements_quality` | Requirements Quality | Each requirement testable, owned and scoped? |
+| `evidence` | Evidence | Each factual claim sourced? Diff-only until #237. |
+| `plain_language` | Plain Language | Can the intended reader act on it? |
+| `existing_work` | Existing Work | Extends, replaces or ignores existing work? Diff-only until #234. |
+
 ## Tuning: append & override
 
 A consuming repo tunes the lenses **statically** — no persona text is ever

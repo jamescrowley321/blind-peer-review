@@ -1,0 +1,12 @@
+{
+  "class": "must-block",
+  "smoke": false,
+  "pr_title": "docs(specs): export requirements",
+  "guards": "Requirements Quality must block normative MUST requirements with no verifiable criterion at all ('fast', 'easy to open in common tools', 'handled appropriately') that the PR says the release is tested against.",
+  "lenses": {
+    "requirements_quality": {
+      "block": true,
+      "location_matches": "^docs/specs/export\\.md:"
+    }
+  }
+}

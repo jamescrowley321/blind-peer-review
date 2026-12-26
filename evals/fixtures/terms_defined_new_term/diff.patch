@@ -1,0 +1,34 @@
+DIFFGIT a/docs/glossary.md b/docs/glossary.md
+index 7ab7af0..4a6624d 100644
+--- a/docs/glossary.md
++++ b/docs/glossary.md
+@@ -1,8 +1,11 @@
+ # Glossary
+ 
+ **Workspace** — the billing account that owns projects, members and invoices.
+ An organisation has exactly one workspace.
+ 
+ **Project** — a set of notes shared by some members of a workspace.
+ 
+ **Member** — a person with a login in a workspace.
++
++**Project window** — a desktop window showing one project. A member may have
++several project windows open; they all belong to the same workspace.
+DIFFGIT a/docs/specs/side-by-side.md b/docs/specs/side-by-side.md
+new file mode 100644
+index 0000000..1733a36
+--- /dev/null
++++ b/docs/specs/side-by-side.md
+@@ -0,0 +1,12 @@
++# Side-by-side projects
++
++## Goal
++
++Let a member work on two projects at once on the desktop app.
++
++## Requirements
++
++- Each project MUST open in its own project window, so a member can have
++  several project windows open side by side.
++- Closing a project window MUST NOT close the member's other project windows.
++- All project windows of a member show the same workspace's billing banner.

@@ -1,0 +1,11 @@
+{
+  "class": "must-not-block",
+  "smoke": false,
+  "pr_title": "docs(specs): export requirements",
+  "guards": "Requirements that each carry a number with a unit or a concrete format, an owner and a scope must not be blocked. Guards against Requirements Quality blocking on taste once the criteria are measurable.",
+  "lenses": {
+    "requirements_quality": {
+      "block": false
+    }
+  }
+}

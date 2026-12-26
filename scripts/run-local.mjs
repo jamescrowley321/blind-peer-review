@@ -16,6 +16,7 @@
 //   node scripts/run-local.mjs --preset budget      # or BPR_PRESET=budget; per-lens models from presets/
 //   MODEL="z-ai/glm-5.2, google/gemini-3.8-flash" node scripts/run-local.mjs   # a fallback chain
 //   node scripts/run-local.mjs --max-attempts 2     # or BPR_MAX_ATTEMPTS; at most 2 models per lens (default 3)
+//   node scripts/run-local.mjs --mode documents    # or code; default auto (docs/document-review.md)
 //
 // Lenses run in parallel through one pool of model-call slots: at most N pi
 // processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
@@ -52,6 +53,7 @@ const { writeOutput } = outputTools;
 import reportTools from "./findings-report.cjs";
 import { chooseLenses, piIsolationArgs } from "./dispatch.mjs";
 import { parseReviewOutput } from "./review-output.mjs";
+import { planReview, baseDocumentsConfig, repoReader } from "./document-review.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -115,6 +117,7 @@ if (process.env.BPR_PRESET !== undefined && process.env.BPR_PRESET !== "" && !PR
 let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
 let maxAttemptsFlag = null;
+let modeFlag; // --mode: auto (default) | code | documents
 // Raw reviewer output is printed to this terminal only, never into a report.
 let privateDiagnostics = false;
 const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
@@ -158,6 +161,10 @@ for (let i = 0; i < argv.length; i++) {
     if (maxAttemptsFlag === undefined) { console.error("error: --max-attempts requires a value"); process.exit(2); }
   }
   else if (a === "--private-diagnostics") privateDiagnostics = true;
+  else if (a === "--mode") {
+    modeFlag = argv[++i];
+    if (modeFlag === undefined) { console.error("error: --mode requires a value"); process.exit(2); }
+  }
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
 }
@@ -185,12 +192,13 @@ catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 const unmodelled = lenses.filter((k) => !models.chainFor(k).length);
 if (unmodelled.length) { console.error(`error: no model for ${unmodelled.join(", ")}: --model / MODEL is empty`); process.exit(2); }
 
-let diff, repo, patch;
+let diff, repo, patch, mergeBase;
 try {
   const scoped = scopeDiff({ base });
   diff = scoped.diff;
   base = scoped.base;
   repo = scoped.root;
+  mergeBase = scoped.mergeBase;
   patch = scoped.outputPath;
   OUT = dirname(patch);
   OVERRIDE_DIR = join(repo, ".blind-peer-review/lenses");
@@ -202,6 +210,27 @@ try {
 }
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
+
+// Code or document review (#233). Code mode returns the lens set chosen above
+// and no preamble, so a code review is unchanged; mixed adds the document
+// lenses and leaves every code lens's prompt as it was. The documents config
+// comes from the merge base, never from the branch under review.
+let plan;
+try {
+  const cfg = baseDocumentsConfig({ repo, mergeBase, manifest, modeFlag });
+  if (cfg.warning) console.error(`warning: ${cfg.warning}`);
+  plan = planReview({
+    diff, manifest, modeFlag, lensArg: lensOverride?.join(",") ?? null, chooseLenses,
+    documents: cfg.documents, readFile: repoReader(repo), outDir: OUT,
+  });
+} catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
+lenses = plan.lenses;
+for (const w of plan.warnings) console.error(`warning: ${w}`);
+if (plan.mode !== "code") {
+  const noModel = lenses.filter((k) => !models.chainFor(k).length);
+  if (noModel.length) { console.error(`error: no model for ${noModel.join(", ")}: --model / MODEL is empty`); process.exit(2); }
+  console.log(`Review mode: ${plan.mode} (${plan.selection.reason}); sections in ${plan.sectionsPath}`);
+}
 
 // pi runs in the background now, several at once. On every way out (a signal
 // to this process alone, an uncaught error, process.exit) the reaper stops the
@@ -334,6 +363,7 @@ async function reviewLens(key, log, signal) {
     `\`${patch}\` (a \`git diff\`). Read that file instead of calling any GitHub tool.`,
     "Read surrounding source files on disk to confirm findings. Do NOT modify files.",
     "",
+    ...(plan.prefixFor(key) ? [plan.prefixFor(key), ""] : []),
     persona,
     "",
     contractText,

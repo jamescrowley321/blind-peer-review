@@ -1,0 +1,39 @@
+DIFFGIT a/docs/specs/README.md b/docs/specs/README.md
+index 465277d..d68695a 100644
+--- a/docs/specs/README.md
++++ b/docs/specs/README.md
+@@ -1,6 +1,7 @@
+ # Specs
+ 
+ | Spec | Status |
+ |---|---|
+ | [Notifications](notifications.md) | Accepted. The source of truth for every reminder and alert the app sends. |
+ | [Export](export.md) | Draft |
++| [Reminders](reminders.md) | Accepted |
+DIFFGIT a/docs/specs/notifications.md b/docs/specs/notifications.md
+index d1924d2..70206c5 100644
+--- a/docs/specs/notifications.md
++++ b/docs/specs/notifications.md
+@@ -1,7 +1,7 @@
+ # Notifications
+ 
+ ## Reminders
+ 
+ A member can set a reminder on any note. Reminders are delivered as push
+-notifications at the exact time the member chose, in the member's time zone.
++notifications at the exact time the member chose, in the member's time zone (taken from their profile).
+ A member who turns push off gets no reminders.
+DIFFGIT a/docs/specs/reminders.md b/docs/specs/reminders.md
+new file mode 100644
+index 0000000..f41eb74
+--- /dev/null
++++ b/docs/specs/reminders.md
+@@ -0,0 +1,8 @@
++# Reminders
++
++## Behaviour
++
++- A member can set a reminder on any note.
++- Reminders are sent by email only, once a day at 09:00 in the member's time
++  zone, listing every reminder due that day.
++- Push notifications are not used for reminders.

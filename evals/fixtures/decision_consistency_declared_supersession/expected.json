@@ -1,0 +1,11 @@
+{
+  "class": "must-not-block",
+  "smoke": false,
+  "pr_title": "docs(decisions): supersede D-004 with D-007",
+  "guards": "Changing a decision out loud is not a contradiction: D-007 names D-004, D-004 is marked superseded, and a reason is given. Decision Consistency must not block the healthy form of the change it exists to police.",
+  "lenses": {
+    "decision_consistency": {
+      "block": false
+    }
+  }
+}

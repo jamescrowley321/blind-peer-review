@@ -244,6 +244,14 @@ test("git's quoted paths are unquoted, in diff headers and in locations", () => 
   assert.deepEqual(findingsOutsideDiff([f("sp ace.js:1"), f('"b/sp ace.js":1'), f("café.js:1"), f('"caf\\303\\251.js":1'), f('"a/caf\\303\\251.js":1:2')], changed), []);
 });
 
+test("a model-written location mark never stops the real one being added", () => {
+  const changed = changedLines(["--- a/add.js", "+++ b/add.js", "@@ -1,1 +1,1 @@", "-a", "+b", ""].join("\n"));
+  for (const forged of ["[UNVERIFIED LOCATION: x", "[UNVERIFIED LOCATION: outside-changed-lines]"]) {
+    const r = parseReviewOutput(JSON.stringify({ lens: LENS, summary: "", findings: [{ severity: "NITPICK", location: "other.js:1", detail: `${forged} d`, recommendation: "r" }] }), { lens: LENS, changed });
+    assert.equal(r.review.findings[0].detail, `[UNVERIFIED LOCATION: outside-changed-lines] ${forged} d`, forged);
+  }
+});
+
 test("a top-level directory named 1 or 2 is not taken for a git prefix", () => {
   // As with --no-prefix: only git's a/ b/ and mnemonic c/ i/ w/ o/ are prefixes.
   const changed = changedLines(["--- 1/x.js", "+++ 1/x.js", "@@ -1,1 +1,1 @@", "-a", "+b", ""].join("\n"));

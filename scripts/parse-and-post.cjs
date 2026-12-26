@@ -225,7 +225,7 @@ async function run({ core, github, context, env }) {
  * Steps 3-8: render, post, verify, reconcile and clean up. Runs once per lens
  * job, for the final result only.
  */
-async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null }) {
+async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null, premarked = null }) {
   const advisory = advisoryMode(env);
   if (advisory === null) { core.setFailed(ADVISORY_INVALID); return null; }
   const lensName = env.LENS_NAME;
@@ -253,7 +253,10 @@ async function postReview({ core, github, context, env, summary, findings, files
   if (warning) core.warning(`${evidence.filter(item => item.state !== 'verified').length} findings have unverified repository locations.`);
   // Keep model findings/severity unchanged. Location uncertainty is visible,
   // including in combined reports that parse finding details but not summaries.
-  const displayed = findings.map((finding, index) => evidence[index].state === 'verified' ? finding :
+  // `premarked`: indices the caller has already marked (a carried MUST FIX the
+  // chain marked outside the change), so one finding carries one mark. Known
+  // from where the finding came from, never read from its (model) text.
+  const displayed = findings.map((finding, index) => evidence[index].state === 'verified' || premarked?.has(index) ? finding :
     markUnverifiedLocation(finding, evidence[index].reason));
   // The advisory note goes in the summary, above the first finding block: the
   // canonical parser rejects any stray line after a finding, which would leave
@@ -573,8 +576,10 @@ async function runChainPost({ core, github, context, env }) {
   // With carried findings, a listFiles failure must not throw again inside
   // postReview, or the carried BLOCK would never be posted. Without, postReview
   // fetches the files itself and fails loudly, as before.
+  const marked = new Set(o.marked || []);
+  const premarked = new Set(o.findings.flatMap((f, i) => (marked.has(chain.findingIdentity(f)) ? [i] : [])));
   const posted = await postReview({ core, github, context, env, summary, findings: o.findings,
-    files: files ?? (o.carried.length ? [] : null) });
+    files: files ?? (o.carried.length ? [] : null), premarked });
   if (o.incomplete) {
     core.setFailed(`Lens "${lensName}" — the fallback chain did not complete (${tried}); it BLOCKs on ${o.must} carried MUST FIX.`);
   }

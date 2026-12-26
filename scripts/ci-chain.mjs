@@ -188,9 +188,16 @@ export function changedFromPrFiles(files) {
  */
 export function ciOutcome(result, changed, { root } = {}) {
   const carried = (result.carried || []);
-  const kept = { ...result, carried: changed ? markOutsideDiff(carried, changed, { root }).findings : carried };
-  return { ...lensOutcome(kept, (v) => v.findings), result: kept };
+  const m = changed ? markOutsideDiff(carried, changed, { root }) : { findings: carried, outside: [] };
+  const kept = { ...result, carried: m.findings };
+  // The identities of the carried findings marked here, so the post step does
+  // not mark them a second time (see postReview's `premarked`).
+  const marked = m.outside.map((x) => findingIdentity(m.findings[x.index]));
+  return { ...lensOutcome(kept, (v) => v.findings), result: kept, marked };
 }
+
+/** A finding's identity over its four contract fields (lensOutcome's dedup key). */
+export const findingIdentity = (f) => JSON.stringify([f.severity, f.location, f.detail, f.recommendation]);
 
 /** The attempts as one line: `a/b (provider_error) > c/d (ok)`. */
 export const attemptsLine = (result) => (result.attempts || []).map((a) => `${a.model} (${a.outcome})`).join(" > ");

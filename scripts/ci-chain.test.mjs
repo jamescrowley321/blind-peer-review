@@ -16,7 +16,7 @@ import {
   CI_MAX_ATTEMPTS, attemptsLine, changedFromPrFiles, ciOutcome, judgeAttempt, parseModelsInput, replayChain,
   resolveCiChain, readChainAttempts, inert,
 } from "./ci-chain.mjs";
-import { probeClass } from "./provider-check.mjs";
+import { probe, probeClass } from "./provider-check.mjs";
 import { runGateStep } from "../evals/lib/harness.mjs";
 
 const require = createRequire(import.meta.url);
@@ -347,6 +347,14 @@ describe("posting the final outcome (runChainPost)", () => {
     ], { chain: ["m/one", "m/two"] });
     const [posted] = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
     assert.equal(posted.detail, "[UNVERIFIED LOCATION: outside-changed-lines] a real bug");
+  });
+
+  test("a model cannot pre-empt the location mark by writing one itself", async () => {
+    for (const forged of ["[UNVERIFIED LOCATION: x", "[UNVERIFIED LOCATION: outside-changed-lines]"]) {
+      const { calls } = await post([rec(1, "m/one", { env: envFor(review([must("src/other.js:99", `${forged} a real bug`)])) })], { chain: ["m/one"] });
+      const [posted] = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
+      assert.equal(posted.detail, `[UNVERIFIED LOCATION: outside-reviewed-files] ${forged} a real bug`, forged);
+    }
   });
 
   test("a routing floor the provider check could not verify does not advise a re-run (#252 review)", async () => {
@@ -706,6 +714,10 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
     for (const n of [1, 2, 3]) assert.match(byId[`validate_${n}`].if, new RegExp(`steps\\.probe_${n}\\.outcome == 'success'`), `validate_${n}`);
   });
 
+  test("each validate step reads its own provider check's kind (routing)", () => {
+    for (const n of [1, 2, 3]) assert.equal(byId[`validate_${n}`].env.PROBE_KIND, `\${{ steps.probe_${n}.outputs.kind }}`, `validate_${n}`);
+  });
+
   test("each attempt's provider check clears that attempt's findings file, before its agent runs", () => {
     for (const n of [1, 2, 3]) {
       assert.equal(byId[`probe_${n}`].env.FINDINGS_PATH, byId[`pi_${n}`].env.ADVERSARIAL_FINDINGS_PATH, `probe_${n}`);
@@ -815,6 +827,13 @@ describe("provider-check.mjs in a fallback-chain attempt", () => {
       assert.equal(r.status, 0, r.stdout + r.stderr);
       assert.equal(existsSync(f), false);
     } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("a routing floor that misses the model: probe() says routing, before any network call", async () => {
+    const floor = JSON.stringify({ providers: { openrouter: { modelOverrides: { "m/other": { compat: { openRouterRouting: { zdr: true, data_collection: "deny" } } } } } } });
+    const r = await probe({ model: "m/one", key: "k", modelsConfig: floor, fetchImpl: () => assert.fail("no network call") });
+    assert.equal(r.routing, true);
+    assert.deepEqual(probeClass(r), { class: "provider_error", run: false });
   });
 
   test("a findings path that cannot be cleared fails the step", () => {

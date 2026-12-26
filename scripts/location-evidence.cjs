@@ -88,10 +88,11 @@ async function inspectLocations({ github, owner, repo, headSha, files, findings 
 // keeps its severity (#201) and its detail says why. CI's post step (#206) and
 // the local runners (a location outside the changed lines) use the same mark,
 // which the combined report lists as an evidence gap.
-// Marked once: a finding already marked (a carried MUST FIX the chain marked
-// outside the change, then checked again by the post step) keeps its mark.
+// Always prefixed, never skipped on what the detail says: the detail is model
+// text, and a model could write a mark of its own to stand in for the real
+// one. A caller that has marked a finding already tracks that itself (see
+// postReview's `premarked`).
 function markUnverifiedLocation(finding, reason) {
-  if (/^\[UNVERIFIED LOCATION: /.test(String(finding.detail ?? ""))) return finding;
   return { ...finding, detail: `[UNVERIFIED LOCATION: ${reason}] ${finding.detail}` };
 }
 

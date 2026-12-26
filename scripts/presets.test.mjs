@@ -39,8 +39,8 @@ const preset = (over = {}) => ({
   default_model: "google/gemini-3.8-flash",
   lens_models: { cold_read: "z-ai/glm-5.2" },
   models_config: { providers: { openrouter: { modelOverrides: {
-    "google/gemini-3.8-flash": floor,
-    "z-ai/glm-5.2": floor,
+    "google/gemini-3.8-flash": structuredClone(floor),
+    "z-ai/glm-5.2": structuredClone(floor),
   } } } },
   evidence: {},
   ...over,
@@ -95,6 +95,36 @@ for (const name of SHIPPED) {
     assert.deepEqual(checkEvidence(p, { names: NAMES, root: ROOT }), []);
   });
 }
+
+test("no shipped preset sorts by price (that turns off OpenRouter's Auto Exacto tool-call routing)", () => {
+  for (const name of SHIPPED) {
+    const p = loadPreset(name, ROOT);
+    for (const [id, ov] of Object.entries(p.models_config.providers.openrouter.modelOverrides)) {
+      const sort = ov.compat.openRouterRouting.sort;
+      assert.ok(sort !== "price" && sort?.by !== "price", `${name}: ${id} sorts by price`);
+    }
+  }
+});
+
+test("validatePreset rejects a price sort, in either form", () => {
+  for (const sort of ["price", { by: "price" }]) {
+    const p = preset();
+    p.models_config.providers.openrouter.modelOverrides["z-ai/glm-5.2"].compat.openRouterRouting.sort = sort;
+    assert.throws(() => validate(p), /sort.*price.*Auto Exacto/);
+  }
+});
+
+test("budget: open-weight glm-5.2 gets quantization and require_parameters floors, no sort", () => {
+  const r = loadPreset("budget", ROOT).models_config.providers.openrouter.modelOverrides["z-ai/glm-5.2"].compat.openRouterRouting;
+  assert.deepEqual(r, { data_collection: "deny", quantizations: ["fp8", "fp16", "bf16", "fp32"], require_parameters: true });
+});
+
+test("budget: closed first-party gemini-3.8-flash gets deny only", () => {
+  // Its quantization reports "unknown", so a quantization filter finds no
+  // endpoint; require_parameters has broken tool_choice on a closed model.
+  const r = loadPreset("budget", ROOT).models_config.providers.openrouter.modelOverrides["google/gemini-3.8-flash"].compat.openRouterRouting;
+  assert.deepEqual(r, { data_collection: "deny" });
+});
 
 test("budget floors every entry with data_collection:deny and requests no ZDR", () => {
   // ZDR was dropped on 2026-12-26: gemini-3.8-flash had no ZDR endpoint

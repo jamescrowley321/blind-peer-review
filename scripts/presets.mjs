@@ -123,6 +123,16 @@ export function validatePreset(p, { names, catalogue }) {
   } catch (e) {
     throw new Error(`${where}: ${e.message}`);
   }
+  // A price sort turns off OpenRouter's Auto Exacto, which by default sends
+  // tool-calling requests to the providers most reliable at tool calls. Every
+  // lens is a tool call (submit_findings), so a preset must never trade that
+  // for price. A caller's own models_config may still choose to.
+  for (const [id, ov] of Object.entries(config.providers?.openrouter?.modelOverrides ?? {})) {
+    const sort = ov?.compat?.openRouterRouting?.sort;
+    if (sort === "price" || sort?.by === "price") {
+      throw new Error(`${where}: ${id} sets sort by price, which disables Auto Exacto tool-call routing; presets must not sort by price`);
+    }
+  }
   const out = { name: p.name, summary: p.summary ?? "", default_model: p.default_model.trim(), lens_models: lm, models_config: config };
 
   const models = presetModelIds(out);

@@ -624,7 +624,7 @@ routing entry. Choose a preset with `preset:` on the action, or `--preset` /
 
 | Preset | Lenses → model | Floor | Use it when |
 |---|---|---|---|
-| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | `data_collection: deny` (no ZDR) | You want a lower cost per push. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`, the only model with a full clean scorecard. |
+| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | glm-5.2: `data_collection: deny`, `quantizations: [fp8, fp16, bf16, fp32]`, `require_parameters: true`. gemini-3.8-flash: `data_collection: deny`. No ZDR, no `sort`. | You want a lower cost per push without giving up review quality. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`, the only model with a full clean scorecard. |
 
 **Precedence.** An explicit `lens_models`, `default_model` or `models_config`
 replaces the preset's value for that input only. If you replace the models but
@@ -642,6 +642,41 @@ own `models_config` with `"zdr": true`, using only models you have checked.
   best one. For each lens the preset assigns, the model must have no false
   positive in any run (the axis that replicates, §6), and it must clear the
   scorecard in its most recent run and in a majority of runs.
+
+### Quality floors: open-weight and closed models get different ones
+
+An open-weight model is served by many third-party providers, at whatever
+precision each one chooses. A closed first-party model is served by its maker.
+The floors follow from that.
+
+- **Open-weight (`z-ai/glm-5.2`).** `quantizations: ["fp8","fp16","bf16","fp32"]`
+  keeps the lens off sub-fp8 quantized endpoints. `require_parameters: true`
+  routes only to providers that honour every request parameter, including the
+  forced `submit_findings` tool call. Plus `data_collection: deny`.
+- **Closed first-party (`google/gemini-3.8-flash`).** `data_collection: deny`
+  only. Its endpoints report quantization as `unknown`, so a quantization
+  filter without `unknown` finds no endpoint. `require_parameters` has broken
+  `tool_choice` on a closed model (claude-haiku), so it stays off.
+- **No preset sorts by price.** OpenRouter's
+  [Auto Exacto](https://openrouter.ai/docs/guides/routing/auto-exacto) sends
+  tool-calling requests to the providers most reliable at tool calls by
+  default. A `sort: price` turns that off. Every lens is a tool call, so
+  `validatePreset` rejects a price sort in a preset, and a test asserts no
+  shipped preset has one.
+
+Forced-tool-call probe through the open-weight floors, 2026-12-26 (run by the
+orchestrating session; not re-run for this section):
+
+| Model | Floors | Result | Served by |
+|---|---|---|---|
+| `z-ai/glm-5.2` | deny + fp8-or-better + require_parameters | tool call succeeded | BaseTen |
+| `z-ai/glm-5.3` | same | tool call succeeded | BaseTen |
+| `deepseek/deepseek-v4-flash` | same | tool call succeeded | DeepInfra |
+| `anthropic/claude-haiku-*` | `require_parameters: true` | `tool_choice` broke | — |
+| closed first-party models | a quantization filter without `unknown` | `No endpoints found` | — |
+
+Only `glm-5.2` from that list is in a preset. The others have no replicated
+eval evidence (§5).
 
 ### Routing probe, 2026-12-26
 

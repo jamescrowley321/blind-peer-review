@@ -840,7 +840,12 @@ prefixed `[UNVERIFIED LOCATION: outside-changed-lines]`, and the combined report
 lists it under **Evidence gap**. A location never moves the chain on and never
 fails a lens: one out-of-diff NITPICK in a one-model lens is a PASS with that
 NITPICK, and an out-of-diff MUST FIX is a BLOCK. A location that is not
-`path:line` (for example the PR description) is not judged.
+`path:line` (for example the PR description) is not judged. Before it is
+judged, a location is normalised (#254): a trailing `:col` is dropped, as are
+`./` and a git prefix (`a/`, `b/`, or `c/`, `i/`, `w/`, `o/` under
+`diff.mnemonicPrefix`); backslashes are separators; git's quoted paths
+(`"caf\303\251.js"`) are unquoted, in the diff's headers too; and an absolute
+path is read against the repo root, else matched on a `/` boundary.
 
 **Routing floors apply to every entry.** Each chain entry must be covered by the
 `models_config` floors, the same rule as §8 for a single model:

@@ -204,3 +204,69 @@ test("changedLines: a hunk that only deletes lines anchors at its new-side posit
   // At the top of a file (`+0,0`) the anchor is line 1.
   assert.deepEqual(changedLines(["--- a/t.js", "+++ b/t.js", "@@ -1,1 +0,0 @@", "-x", ""].join("\n")).get("t.js"), [[1, 1]]);
 });
+
+// ── finding locations are normalised before they are judged (#254) ───────────
+
+test("a location is normalised: a trailing :col, a/ and b/ prefixes, ./, backslashes", () => {
+  const changed = changedLines(["diff --git a/src/add.js b/src/add.js", "--- a/src/add.js", "+++ b/src/add.js", "@@ -1,3 +1,3 @@", " a", "-b", "+c", " d", ""].join("\n"));
+  const f = (location) => ({ severity: "MUST FIX", location, detail: "d", recommendation: "r" });
+  const inside = ["src/add.js:2", "src/add.js:2:14", "b/src/add.js:2", "a/src/add.js:2", "./src/add.js:2", "src\\add.js:2", "src/add.js:1-3:7"];
+  assert.deepEqual(findingsOutsideDiff(inside.map(f), changed), [], "every spelling points into the change");
+  assert.deepEqual(findingsOutsideDiff([f("src/add.js:9:1"), f("b/src/other.js:2")], changed).map((x) => x.index), [0, 1]);
+});
+
+test("an absolute or Windows location is read against the repo root, else matched on a path boundary", () => {
+  const changed = changedLines(["--- a/src/add.js", "+++ b/src/add.js", "@@ -1,1 +1,1 @@", "-a", "+b", ""].join("\n"));
+  const f = (location) => ({ severity: "NITPICK", location, detail: "d", recommendation: "r" });
+  assert.deepEqual(findingsOutsideDiff([f("/home/me/repo/src/add.js:1")], changed, { root: "/home/me/repo" }), []);
+  assert.deepEqual(findingsOutsideDiff([f("/home/me/repo/src/add.js:1")], changed), [], "no root: the suffix at a / boundary");
+  assert.deepEqual(findingsOutsideDiff([f("C:\\work\\repo\\src\\add.js:1:3")], changed, { root: "C:\\work\\repo" }), []);
+  assert.deepEqual(findingsOutsideDiff([f("C:\\work\\repo\\src\\add.js:1")], changed), []);
+  // A boundary, not a substring: xsrc/add.js is another file.
+  assert.deepEqual(findingsOutsideDiff([f("/home/me/repo/xsrc/add.js:1"), f("/home/me/repo/src/add.js:5")], changed).map((x) => x.index), [0, 1]);
+});
+
+test("git's quoted paths are unquoted, in diff headers and in locations", () => {
+  const diff = [
+    'diff --git "a/sp ace.js" "b/sp ace.js"', '--- "a/sp ace.js"', '+++ "b/sp ace.js"', "@@ -1,1 +1,1 @@", "-a", "+b",
+    'diff --git "a/caf\\303\\251.js" "b/caf\\303\\251.js"', '--- "a/caf\\303\\251.js"', '+++ "b/caf\\303\\251.js"', "@@ -1,1 +1,1 @@", "-a", "+b",
+    'diff --git "a/tab\\tq\\"x.js" "b/tab\\tq\\"x.js"', '--- "a/tab\\tq\\"x.js"', '+++ "b/tab\\tq\\"x.js"', "@@ -1,1 +1,1 @@", "-a", "+b", "",
+  ].join("\n");
+  const changed = changedLines(diff);
+  assert.deepEqual(changed.get("sp ace.js"), [[1, 1]]);
+  assert.deepEqual(changed.get("café.js"), [[1, 1]]);
+  assert.deepEqual(changed.get('tab\tq"x.js'), [[1, 1]]);
+  const f = (location) => ({ severity: "NITPICK", location, detail: "d", recommendation: "r" });
+  assert.deepEqual(findingsOutsideDiff([f("sp ace.js:1"), f('"b/sp ace.js":1'), f("café.js:1"), f('"caf\\303\\251.js":1'), f('"a/caf\\303\\251.js":1:2')], changed), []);
+});
+
+test("diff.mnemonicPrefix headers (c/, i/, w/, o/) are read like a/ and b/", () => {
+  const diff = ["diff --git c/src/add.js w/src/add.js", "--- c/src/add.js", "+++ w/src/add.js", "@@ -1,1 +1,1 @@", "-a", "+b",
+    "diff --git i/new.js w/new.js", "new file mode 100644", "--- /dev/null", "+++ w/new.js", "@@ -0,0 +1,2 @@", "+x", "+y", ""].join("\n");
+  const changed = changedLines(diff);
+  assert.deepEqual(changed.get("src/add.js"), [[1, 1]]);
+  assert.deepEqual(changed.get("new.js"), [[1, 2]]);
+  const f = (location) => ({ severity: "NITPICK", location, detail: "d", recommendation: "r" });
+  assert.deepEqual(findingsOutsideDiff([f("src/add.js:1"), f("w/src/add.js:1"), f("new.js:2")], changed), []);
+});
+
+test("run-local reads a diff made with diff.mnemonicPrefix=true: an in-diff MUST FIX is not marked", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "bpr-mnemonic-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...a) => spawnSync("git", a, { cwd: repo, encoding: "utf8" });
+  git("init", "-q", "--initial-branch", "main");
+  git("config", "user.name", "Offline test"); git("config", "user.email", "test@example.invalid");
+  git("config", "diff.mnemonicPrefix", "true");
+  writeFileSync(join(repo, "add.js"), "function add(a, b) {\n  return a + b;\n}\n");
+  git("add", "."); git("commit", "-qm", "base");
+  git("checkout", "-qb", "feature");
+  writeFileSync(join(repo, "add.js"), "function add(a, b) {\n  return a - b;\n}\n");
+  const pi = join(repo, "stub-pi.mjs");
+  writeFileSync(pi, `#!/usr/bin/env node\nprocess.stdin.resume();process.stdin.on("end",()=>process.stdout.write(${JSON.stringify(JSON.stringify(review))}));\n`);
+  chmodSync(pi, 0o755);
+  const r = spawnSync(process.execPath, [join(ROOT, "scripts/run-local.mjs"), "--lens", "security"], {
+    cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, TMPDIR: tmpdir(), PI_BIN: pi } });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const report = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.deepEqual(report.evidenceGaps, [], "add.js:2 is inside the change");
+});

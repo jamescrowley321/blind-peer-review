@@ -75,9 +75,20 @@ export function changedLines(diffText) {
   const byPath = new Map();
   let oldPath = null, newPath = null;
   let oldLeft = 0, newLeft = 0;
-  const strip = (p) => (p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p);
-  // A header path may be followed by a tab and a timestamp (diff -u).
-  const headerPath = (line) => line.slice(4).split("\t")[0].trim();
+  // A header path may be quoted by git, or followed by a tab and a timestamp (diff -u).
+  const headerPath = (line) => {
+    const rest = line.slice(4);
+    const quoted = rest.match(/^"(?:[^"\\]|\\.)*"/);
+    return quoted ? unquoteGitPath(quoted[0]) : rest.split("\t")[0].trim();
+  };
+  // The prefix is a/ and b/, or c/ i/ w/ o/ with diff.mnemonicPrefix. With
+  // --no-prefix a top-level directory could look like one; rangesFor also
+  // strips a finding's prefix, so such a path still matches.
+  const add = (path, range) => {
+    const key = stripPrefix(path);
+    if (!byPath.has(key)) byPath.set(key, []);
+    if (range) byPath.get(key).push(range);
+  };
   for (const line of String(diffText ?? "").split("\n")) {
     if (oldLeft > 0 || newLeft > 0) {
       const c = line[0];
@@ -97,29 +108,90 @@ export function changedLines(diffText) {
     newLeft = Number(m[4] ?? 1);
     if (!newPath && !oldPath) continue;
     const deleted = newPath === "/dev/null";
-    const path = strip(deleted ? oldPath : newPath);
+    const path = deleted ? oldPath : newPath;
     const start = Number(deleted ? m[1] : m[3]);
     const count = Number((deleted ? m[2] : m[4]) ?? 1);
-    if (!byPath.has(path)) byPath.set(path, []);
-    if (count > 0) byPath.get(path).push([start, start + count - 1]);
-    else if (!deleted) byPath.get(path).push(start > 0 ? [start, start + 1] : [1, 1]);
+    if (count > 0) add(path, [start, start + count - 1]);
+    else if (!deleted) add(path, start > 0 ? [start, start + 1] : [1, 1]);
+    else add(path, null);
   }
   return byPath.size ? byPath : null;
 }
 
+// git's diff prefixes: a/ and b/, or with diff.mnemonicPrefix c/ (commit),
+// i/ (index), w/ (worktree), o/ (object), and 1/ 2/ for --no-index.
+const PREFIX = /^[abciow12]\//;
+const stripPrefix = (p) => p.replace(PREFIX, "");
+
 /**
- * Findings whose `path:line` (or `path:start-end`) is not in the change. A
+ * A path as git quotes it ("caf\303\251.js", "sp ace", "q\"x") back to text:
+ * C-style escapes and octal bytes, decoded as UTF-8. Anything not wrapped in
+ * double quotes is returned unchanged.
+ */
+export function unquoteGitPath(p) {
+  const s = String(p ?? "");
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  const ESC = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+  const bytes = [];
+  const body = s.slice(1, -1);
+  for (let i = 0; i < body.length;) {
+    if (body[i] === "\\") {
+      const oct = body.slice(i + 1, i + 4);
+      if (/^[0-3][0-7]{2}$/.test(oct)) { bytes.push(parseInt(oct, 8)); i += 4; continue; }
+      if (Object.hasOwn(ESC, body[i + 1])) { bytes.push(ESC[body[i + 1]]); i += 2; continue; }
+    }
+    const ch = String.fromCodePoint(body.codePointAt(i));
+    bytes.push(...Buffer.from(ch, "utf8"));
+    i += ch.length;
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+const slashes = (p) => String(p).replace(/\\/g, "/");
+const ABSOLUTE = /^(?:\/|[A-Za-z]:\/)/;
+
+/**
+ * The changed-lines ranges for a finding's path, however the model spelled
+ * it: git-quoted, with backslashes, `./`, an a/ or b/ (or mnemonic) prefix,
+ * absolute under `root`, or absolute anywhere (matched on a `/` boundary).
+ */
+function rangesFor(rawPath, changed, root) {
+  let p = rawPath.trim();
+  if (p.startsWith('"')) p = unquoteGitPath(p);
+  // A backslash is a separator only in a location that is not git-quoted:
+  // the quoted form has already turned its escapes into text.
+  if (!rawPath.trim().startsWith('"')) p = slashes(p);
+  if (root) {
+    const r = slashes(root).replace(/\/+$/, "");
+    const caseless = /^[A-Za-z]:\//.test(r);
+    const head = p.slice(0, r.length + 1);
+    if (caseless ? head.toLowerCase() === `${r}/`.toLowerCase() : head === `${r}/`) p = p.slice(r.length + 1);
+  }
+  while (p.startsWith("./")) p = p.slice(2);
+  for (const key of [p, stripPrefix(p)]) if (changed.has(key)) return changed.get(key);
+  if (ABSOLUTE.test(p)) {
+    let best = null;
+    for (const key of changed.keys()) if (p.endsWith(`/${key}`) && (!best || key.length > best.length)) best = key;
+    if (best) return changed.get(best);
+  }
+  return null;
+}
+
+/**
+ * Findings whose `path:line` (or `path:start-end`, either with a trailing
+ * `:col`) is not in the change. The path is normalised first (rangesFor). A
  * location that is not of that form (the PR body, a bare path) is not judged.
+ * @param {{root?: string}} [opts]  the repo root, for absolute locations
  * @returns {Array<{index: number, location: string}>}
  */
-export function findingsOutsideDiff(findings, changed) {
+export function findingsOutsideDiff(findings, changed, { root } = {}) {
   if (!changed) return [];
   const out = [];
   for (const [index, f] of (findings || []).entries()) {
-    const m = String(f?.location ?? "").trim().match(/^(.+?):(\d+)(?:-(\d+))?$/);
+    const m = String(f?.location ?? "").trim().match(/^(.+?):(\d+)(?:-(\d+))?(?::\d+)?$/);
     if (!m) continue;
     const [lo, hi] = [Number(m[2]), Number(m[3] ?? m[2])];
-    const ranges = changed.get(m[1].replace(/^\.\//, ""));
+    const ranges = rangesFor(m[1], changed, root);
     const inside = ranges && ranges.some(([a, b]) => lo <= b && hi >= a);
     if (!inside) out.push({ index, location: f.location });
   }

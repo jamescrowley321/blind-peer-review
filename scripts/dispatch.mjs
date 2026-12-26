@@ -548,7 +548,7 @@ async function dispatch(key, model, meta = {}) {
     }
     // One parser for both runners (#230): bare JSON, or exactly one fenced
     // block with or without prose around it, then the findings contract.
-    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name, changed });
+    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name, changed, root: repo });
     const value = parsed.ok ? parsed.review : parsed.parsed;
     if (value !== null && value !== undefined) writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(value, null, 2)}\n`);
     rmSync(lastMsg, { force: true });

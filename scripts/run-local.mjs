@@ -414,7 +414,7 @@ async function reviewLens(key, log, signal) {
     // One parser for both runners (#230): bare JSON, or exactly one fenced
     // block with or without prose around it, then the findings contract. A
     // finding outside the changed lines keeps its severity, marked (#201).
-    const result = parseReviewOutput(out, { lens: name, changed });
+    const result = parseReviewOutput(out, { lens: name, changed, root: repo });
     if (!result.ok) {
       // pi can exit 0 after a provider error; its session then says which.
       const failureClass = outcomeFromPiSession(session) || result.class;

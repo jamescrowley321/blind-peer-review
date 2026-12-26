@@ -12,6 +12,7 @@ quality is caught before anyone relies on the scores.
 import json
 from pathlib import Path
 
+from . import bounds
 from .nli import LABELS
 
 
@@ -70,6 +71,8 @@ def load_fixture(path):
         raise FixtureError("retrieval.passages must be non-empty strings")
     for n, q in enumerate(_req(r, "queries", list, "retrieval")):
         where = f"retrieval.queries[{n}]"
+        if not isinstance(q, dict):
+            raise FixtureError(f"{where} must be an object")
         unique(_req(q, "id", str, where), where)
         _req(q, "query", str, where)
         e = q.get("expected_first")
@@ -77,6 +80,12 @@ def load_fixture(path):
             raise FixtureError(f"{where}.expected_first must index retrieval.passages")
     if not fx["nli"] or not r["queries"]:
         raise FixtureError("fixture needs at least one nli case and one retrieval query")
+    # The benchmark sends the retrieval set as ONE request, so it must fit one.
+    if len(passages) > bounds.MAX_PASSAGES or len(r["queries"]) > bounds.MAX_QUERIES:
+        raise FixtureError(
+            f"retrieval has {len(passages)} passages / {len(r['queries'])} queries; "
+            f"one request allows {bounds.MAX_PASSAGES} / {bounds.MAX_QUERIES}"
+        )
     return fx
 
 

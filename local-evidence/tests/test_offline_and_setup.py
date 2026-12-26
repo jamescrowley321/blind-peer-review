@@ -49,7 +49,7 @@ def test_manifest_pins_every_model_to_a_full_commit_sha():
         assert e["license"] in {"MIT", "Apache-2.0"}, key
         assert "model.safetensors" in e["files"], key
         assert not any(f.endswith((".bin", ".pt", ".pth", ".pkl", ".ckpt", ".msgpack", ".h5")) for f in e["files"]), key
-        assert "model.safetensors" in e["sha256"], key
+        assert set(e["sha256"]) == set(e["files"]), f"{key}: every file needs a sha256"
 
 
 def test_missing_models_name_the_setup_command(tmp_path):
@@ -79,7 +79,10 @@ def _fake_manifest(content=b"weights"):
                 "role": "test",
                 "max_tokens": 8,
                 "files": ["config.json", "model.safetensors"],
-                "sha256": {"model.safetensors": hashlib.sha256(content).hexdigest()},
+                "sha256": {
+                    "config.json": hashlib.sha256(b"{}").hexdigest(),
+                    "model.safetensors": hashlib.sha256(content).hexdigest(),
+                },
             }
         },
     }
@@ -197,3 +200,69 @@ def test_benchmark_exits_nonzero_below_threshold(monkeypatch, tmp_path):
     code, body = run_cli(["benchmark"], {}, monkeypatch, tmp_path)
     assert code == cli.EXIT_BELOW_THRESHOLD
     assert body["passed"] is False
+
+
+def test_setup_refuses_a_manifest_file_without_a_hash(tmp_path):
+    m = _fake_manifest()
+    del m["models"]["nli"]["sha256"]["config.json"]
+    with pytest.raises(models.SetupError, match="sha256"):
+        models.setup(tmp_path, m, download=_downloader([]))
+
+
+def test_a_file_changed_after_setup_is_caught_at_load(tmp_path):
+    m = _fake_manifest()
+    models.setup(tmp_path, m, download=_downloader([]))
+    d = models.model_dir(tmp_path, m["models"]["nli"])
+    (d / "config.json").write_text('{"id2label": {"0": "entailment"}}')
+    with pytest.raises(models.ModelsCorrupt, match="config.json"):
+        models.require(tmp_path, m, ["nli"])
+
+
+def test_corrupt_models_exit_3_with_their_own_code(monkeypatch, tmp_path):
+    def boom(home):
+        raise models.ModelsCorrupt("sha256 of config.json changed; re-run setup")
+
+    monkeypatch.setattr(cli, "load_nli_engines", boom)
+    code, body = run_cli(["nli"], [{"claim": "c", "passage": "p"}], monkeypatch, tmp_path)
+    assert code == cli.EXIT_MODELS_MISSING
+    assert body["error"]["code"] == "models_corrupt"
+
+
+def test_any_setup_failure_is_a_json_error(monkeypatch, tmp_path):
+    def boom(home, manifest):
+        raise OSError("connection reset")
+
+    monkeypatch.setattr(models, "setup", boom)
+    code, body = run_cli(["setup"], {}, monkeypatch, tmp_path)
+    assert code == cli.EXIT_INTERNAL
+    assert body["error"]["code"] == "setup_failed"
+    assert "connection reset" in body["error"]["message"]
+
+
+def test_nli_labels_must_match_in_order():
+    from local_evidence.engines import check_labels
+
+    expected = ["contradiction", "entailment", "neutral"]
+    assert check_labels({0: "contradiction", 1: "entailment", 2: "neutral"}, expected) == {
+        0: "contradiction", 1: "entailment", 2: "neutral"
+    }
+    assert check_labels({"0": "CONTRADICTION", "1": "Entailment", "2": "neutral"}, expected)[0] == "contradiction"
+    with pytest.raises(RuntimeError, match="labels"):
+        check_labels({0: "entailment", 1: "contradiction", 2: "neutral"}, expected)  # swapped ids
+    with pytest.raises(RuntimeError, match="labels"):
+        check_labels({0: "contradiction", 1: "entailment"}, expected)
+
+
+def test_manifest_holds_nothing_but_its_schema():
+    # .gitleaks.toml exempts models.json (hash keys like "tokenizer.json" trip
+    # the generic-api-key rule). This keeps the exemption from hiding a secret.
+    import re
+
+    m = models.load_manifest()
+    assert set(m) == {"version", "_comment", "models"}
+    allowed = {"repo_id", "revision", "license", "role", "max_tokens", "files", "sha256", "query_prefix", "labels"}
+    for key, e in m["models"].items():
+        assert set(e) <= allowed, (key, set(e) - allowed)
+        assert re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", e["repo_id"]), key
+        for f, h in e["sha256"].items():
+            assert re.fullmatch(r"[0-9a-f]{64}", h), (key, f)

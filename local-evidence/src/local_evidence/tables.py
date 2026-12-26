@@ -33,13 +33,17 @@ def extract_tables(path):
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError as e:
         if os.path.islink(path):
-            raise InputError("path is a symlink; symlinks are refused") from None
+            raise InputError("path is a symlink; a symlink as the final path component is refused") from None
         raise InputError(f"path is not a regular file: {e.strerror}") from None
-    fh = os.fdopen(fd, "rb")
     try:
-        st = os.fstat(fh.fileno())
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise InputError("path is not a regular file")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
         if st.st_size > bounds.MAX_PDF_BYTES:
             raise InputError(f"PDF is {st.st_size} bytes (max {bounds.MAX_PDF_BYTES})")
         if fh.read(5) != b"%PDF-":

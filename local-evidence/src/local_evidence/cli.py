@@ -127,8 +127,8 @@ def main(argv=None, stdin=None, stdout=None):
         try:
             _emit(stdout, models.setup(home, models.load_manifest()))
             return EXIT_OK
-        except models.SetupError as e:
-            return _error(stdout, "setup_failed", str(e), EXIT_INTERNAL)
+        except Exception as e:  # noqa: BLE001 - network/HTTP/OS errors too: always a JSON error
+            return _error(stdout, "setup_failed", f"{type(e).__name__}: {e}", EXIT_INTERNAL)
 
     # Everything below is offline. Env first (read at import time by the HF
     # libraries), then the socket guard as the backstop.
@@ -148,6 +148,8 @@ def main(argv=None, stdin=None, stdout=None):
         return EXIT_OK
     except InputError as e:
         return _error(stdout, "input_error", str(e), EXIT_INPUT)
+    except models.ModelsCorrupt as e:
+        return _error(stdout, "models_corrupt", str(e), EXIT_MODELS_MISSING)
     except models.ModelsMissing as e:
         return _error(stdout, "models_missing", str(e), EXIT_MODELS_MISSING)
     except Exception as e:  # noqa: BLE001 - reported, never swallowed

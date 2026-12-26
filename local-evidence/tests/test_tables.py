@@ -96,3 +96,8 @@ def test_refuses_a_symlink_even_to_a_real_pdf(tmp_path):
     link.symlink_to(real)
     with pytest.raises(InputError, match="symlink"):
         extract_tables(str(link))
+
+
+def test_refuses_a_directory_without_crashing(tmp_path):
+    with pytest.raises(InputError, match="not a regular file"):
+        extract_tables(str(tmp_path))

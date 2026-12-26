@@ -68,3 +68,14 @@ def test_top_k_larger_than_pool_returns_whole_pool():
     req = validate_retrieve({"queries": ["budget"], "passages": PASSAGES[:2], "top_k": 5})
     out = run_retrieve(req, FakeEmbedder(VOCAB), FakeReranker())
     assert sorted(h["passage"] for h in out["results"][0]["ranked"]) == [0, 1]
+
+
+def test_long_queries_are_capped_and_reported_without_flagging_every_passage():
+    long_q = " ".join(["revenue"] * (bounds.RETRIEVE_MAX_QUERY_TOKENS + 20))
+    passages = ["revenue " * 40, "budget staff"]
+    req = validate_retrieve({"queries": [long_q, "budget"], "passages": passages})
+    rr = FakeReranker(max_tokens=512)
+    out = run_retrieve(req, FakeEmbedder(VOCAB, max_tokens=512), rr)
+    assert out["truncated_queries"] == [0]
+    assert out["truncated_passages"] == []
+    assert out["max_query_tokens"] == bounds.RETRIEVE_MAX_QUERY_TOKENS

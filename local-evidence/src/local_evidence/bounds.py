@@ -23,6 +23,7 @@ MAX_TEXT_CHARS = 20_000  # per query, passage or claim
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 50
 DEFAULT_CANDIDATES = 20  # embedding shortlist handed to the cross-encoder
+RETRIEVE_MAX_QUERY_TOKENS = 64  # longer queries are cut (and reported) before embedding/reranking
 MAX_CANDIDATES = 100
 
 # Model calls

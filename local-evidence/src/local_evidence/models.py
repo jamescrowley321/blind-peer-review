@@ -22,6 +22,10 @@ class ModelsMissing(RuntimeError):
     """Weights are absent or incomplete. Exit code 3; the fix is `setup`."""
 
 
+class ModelsCorrupt(ModelsMissing):
+    """A pinned file no longer matches its sha256. Exit code 3; re-run `setup`."""
+
+
 class SetupError(RuntimeError):
     pass
 
@@ -55,8 +59,18 @@ def _missing(home, entry):
     return gone
 
 
-def require(home, manifest, keys):
-    """Return {key: directory} for `keys`, or raise ModelsMissing naming the fix."""
+def _verify(home, entry):
+    d = model_dir(home, entry)
+    return [f for f in entry["files"] if _sha256(d / f) != entry["sha256"].get(f)]
+
+
+def require(home, manifest, keys, verify=True):
+    """Return {key: directory} for `keys`, or raise ModelsMissing naming the fix.
+
+    With `verify` (the default, used by every load) each file is re-hashed, so
+    a file swapped after `setup`, e.g. in a shared LOCAL_EVIDENCE_HOME, is
+    refused instead of silently skewing scores.
+    """
     problems, dirs = [], {}
     for key in keys:
         entry = manifest["models"][key]
@@ -70,6 +84,13 @@ def require(home, manifest, keys):
             f"local evidence models are not installed under {home}: {'; '.join(problems)}. "
             f"Run `{SETUP_HINT}` once (it is the only step that uses the network)."
         )
+    if verify:
+        changed = [f"{manifest['models'][k]['repo_id']}: {', '.join(bad)}" for k in keys if (bad := _verify(home, manifest["models"][k]))]
+        if changed:
+            raise ModelsCorrupt(
+                f"local evidence model files no longer match their pinned sha256 ({'; '.join(changed)}). "
+                f"Refusing to load them. Re-run `{SETUP_HINT}`."
+            )
     return dirs
 
 
@@ -94,9 +115,9 @@ def _check_manifest(manifest):
             raise SetupError(f"{key}: refusing pickle-format or wildcard files {bad}; safetensors only")
         if not any(f.endswith(".safetensors") for f in e["files"]):
             raise SetupError(f"{key}: no .safetensors weights listed")
-        for f in e["files"]:
-            if f.endswith(".safetensors") and f not in e.get("sha256", {}):
-                raise SetupError(f"{key}: no sha256 recorded for {f}")
+        unhashed = [f for f in e["files"] if f not in e.get("sha256", {})]
+        if unhashed:
+            raise SetupError(f"{key}: no sha256 recorded for {unhashed}; every file must be hashed")
 
 
 def _sha256(path):
@@ -120,7 +141,7 @@ def setup(home, manifest, download=None):
         absent = [f for f in e["files"] if not (d / f).is_file()]
         if absent:
             raise SetupError(f"{key}: download did not produce {absent}")
-        for f, want in e.get("sha256", {}).items():
+        for f, want in e["sha256"].items():
             got = _sha256(d / f)
             if got != want:
                 (d / f).unlink(missing_ok=True)

@@ -70,13 +70,13 @@ volume. They are never written inside the repository.
 
 1. refuses the manifest unless the revision is a full 40-character commit SHA,
    every listed file is non-pickle (no `.bin`, `.pt`, `.ckpt`, `.msgpack` and
-   so on) with no wildcards, and every `.safetensors` file has a recorded
-   sha256;
+   so on) with no wildcards, and **every** file (weights, config and
+   tokenizer) has a recorded sha256;
 2. calls `huggingface_hub.snapshot_download(repo_id, revision=<sha>,
    allow_patterns=<exact file list>)`, so only those files at that commit are
    fetched;
-3. checks the sha256 of each weight file against the manifest, and deletes the
-   file and fails if one doesn't match;
+3. checks the sha256 of every file against the manifest, and deletes the file
+   and fails if one doesn't match;
 4. only then writes a completion marker.
 
 Every other command is offline, in three layers:
@@ -84,9 +84,13 @@ Every other command is offline, in three layers:
 - **Environment.** The CLI sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`,
   `HF_DATASETS_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1` and
   `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` before importing any Hugging Face library.
-- **Loading.** Models load with `local_files_only=True`,
-  `use_safetensors=True` and `trust_remote_code=False`, from the pinned
-  directory only.
+- **Loading.** Every file is re-hashed before each load. A file changed after
+  `setup`, for example in a shared `LOCAL_EVIDENCE_HOME`, is refused with exit
+  3 and `models_corrupt`, which costs about 0.7 s for the 715 MB NLI weights.
+  Models then load with `local_files_only=True`, `use_safetensors=True` and
+  `trust_remote_code=False`, from the pinned directory only. The NLI model's
+  `id2label` must match the manifest's label order exactly, so swapped ids
+  can't turn every entailment into a contradiction.
 - **Socket guard.** Outbound `connect`, `create_connection` and `getaddrinfo`
   raise `NetworkBlocked` in-process. Anything that still tries to reach the
   network fails loudly instead of downloading quietly.
@@ -113,7 +117,13 @@ succeeded.
 
 Each license was read from the model card at the pinned revision. The weights
 are not redistributed by this repository; `setup` fetches them from Hugging
-Face. The sha256 of every weight file is in `models.json`.
+Face. The sha256 of every file is in `models.json`:
+
+- for the LFS files (`model.safetensors`, `spm.model`), the hashes are the
+  sha256 values the Hugging Face API reports;
+- for the rest, the hashes were computed from files downloaded at the pinned
+  revision. Each of those files was checked against the git blob ID the API
+  reports at that commit.
 
 **Changing a model** means editing `models.json`: the revision, the file list,
 the sha256 values and, if needed, `max_tokens` and `labels`. Then run `setup`
@@ -150,6 +160,7 @@ over the first N passages looks exactly like a ranking over all of them.
 | request size (stdin) | 8 MiB |
 | queries / passages per `retrieve` | 64 / 2000 |
 | `top_k` / embedding shortlist (`candidates`) | default 5 / 20, max 50 / 100 |
+| tokens per `retrieve` query | 64 (longer queries are cut and listed in `truncated_queries`) |
 | pairs per `nli` | 256 |
 | characters per query, passage or claim | 20,000 |
 | sequences per forward pass | 16 |
@@ -160,14 +171,27 @@ over the first N passages looks exactly like a ranking over all of them.
 
 Text that is cut to fit a model window is always reported. `retrieve` lists
 `truncated_passages`, the passages that lost text past the window; split them
-before sending if that matters. `nli` sets `claim_truncated` and
+before sending if that matters. It also lists `truncated_queries`. `nli` sets `claim_truncated` and
 `passage_windowed`.
 
-The bridge adds its own limits: a 120 s timeout that kills the whole process
-tree (uv **and** the Python process it starts), a 16 MiB stdout limit (output
-past it is refused, never truncated), the 8 MiB input limit checked before
-spawning, and an allowlisted environment that never passes provider keys,
-`GITHUB_TOKEN`, `HF_TOKEN`, `NODE_OPTIONS` and similar.
+The bridge adds its own limits:
+
+- a 120 s timeout that kills the whole process tree (uv **and** the Python
+  process it starts);
+- a 16 MiB stdout limit; output past it is refused, never truncated;
+- the 8 MiB input limit, checked before spawning;
+- an allowlisted environment that never passes provider keys,
+  `GITHUB_TOKEN`, `HF_TOKEN`, `NODE_OPTIONS` and similar.
+
+The child runs in its own process group so that the timeout can kill the whole
+tree. The bridge also kills that group when the parent exits or receives
+SIGINT, SIGTERM or SIGHUP. If its handler is the only one for the signal, it
+then re-raises the signal, so the parent's default behaviour is unchanged.
+Process-tree killing is POSIX-only. On Windows only uv itself is killed.
+
+Memory is not capped. A hostile PDF, such as a decompression bomb, can use a
+lot of memory before the timeout fires. Only pass `tables` PDFs that you
+would open yourself.
 
 ## How `nli` handles long passages
 
@@ -254,13 +278,13 @@ else use(r.result.results);                                  // indices into YOU
 
 Every call resolves to one of these:
 
-- `{available: false, reason}`: the package isn't installed, uv isn't found,
-  there's no `.venv`, the models aren't set up, or the `tables` extra is
-  missing;
+- `{available: false, reason}`: the package isn't installed, uv isn't found
+  or can't be started, there's no `.venv`, the models aren't set up or no
+  longer match their sha256, or the `tables` extra is missing;
 - `{available: true, ok: true, result}`: the CLI's JSON;
 - `{available: true, ok: false, error: {code, message}}`, where `code` is one
   of `timeout`, `output_too_large`, `malformed_output`, `input_too_large`,
-  `input_error` or `failed`.
+  `input_error` (including a payload that can't be serialised) or `failed`.
 
 It never throws for an environment problem. It rejects only for an unknown
 subcommand, which is a programmer error. Options: `dir` (default
@@ -284,8 +308,10 @@ separate download path to pin) and a much larger dependency tree. It can be
 added later as a second extra, with its models pinned in `models.json` in the
 same way.
 
-The path must be absolute and a regular file (symlinks are refused) with a
-`%PDF-` header.
+The path must be absolute and name a regular file with a `%PDF-` header. It is
+opened once with `O_NOFOLLOW`, and every check runs on that descriptor. A
+symlink as the **final** path component is refused. Symlinked parent
+directories are still followed, so pass paths you control.
 
 ## Tests
 

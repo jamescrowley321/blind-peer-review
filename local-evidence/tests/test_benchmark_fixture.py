@@ -97,3 +97,19 @@ def test_score_fails_below_the_threshold_and_names_the_misses():
     assert rep["nli"]["failures"]
     assert all({"id", "expected", "got"} <= set(f) for f in rep["nli"]["failures"])
     assert set(rep["nli"]["per_label"]) == {"entailment", "contradiction", "neutral"}
+
+
+def test_non_object_query_entries_are_a_fixture_error(tmp_path):
+    fx = committed()
+    fx["retrieval"]["queries"][0] = "not an object"
+    with pytest.raises(FixtureError, match="queries"):
+        load_fixture(write(tmp_path, fx))
+
+
+def test_fixture_over_the_request_bounds_is_refused_up_front(tmp_path, monkeypatch):
+    from local_evidence import bounds
+
+    fx = committed()
+    monkeypatch.setattr(bounds, "MAX_PASSAGES", 3)
+    with pytest.raises(FixtureError, match="passages"):
+        load_fixture(write(tmp_path, fx))

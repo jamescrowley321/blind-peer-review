@@ -25,13 +25,26 @@ def _similarities(embedder, qv, pv):
     return [[sum(a * b for a, b in zip(q, p)) for p in pv] for q in qv]
 
 
+def _cap(text, tok, limit):
+    offs = tok.offsets(text)
+    if len(offs) <= limit:
+        return text, False
+    return text[: offs[limit - 1][1]], True
+
+
 def run_retrieve(req, embedder, reranker):
+    # A query is a claim or question, not a document: cap it, so it cannot
+    # crowd passages out of the cross-encoder window, and say so.
+    capped = [_cap(q, reranker.tokenizer, bounds.RETRIEVE_MAX_QUERY_TOKENS) for q in req.queries]
+    queries = [q for q, _ in capped]
+    truncated_queries = [i for i, (_, cut) in enumerate(capped) if cut]
+
     pv = _batched(embedder.embed, req.passages, is_query=False)
-    qv = _batched(embedder.embed, req.queries, is_query=True)
+    qv = _batched(embedder.embed, queries, is_query=True)
     sims = _similarities(embedder, qv, pv)
 
     shortlist = [top_k(row, req.candidates) for row in sims]
-    pairs = [(req.queries[q], req.passages[p]) for q, cands in enumerate(shortlist) for p in cands]
+    pairs = [(queries[q], req.passages[p]) for q, cands in enumerate(shortlist) for p in cands]
     flat = _batched(reranker.score, pairs)
 
     results, pos = [], 0
@@ -55,7 +68,7 @@ def run_retrieve(req, embedder, reranker):
 
     # Text past a model's window is not scored. Say which passages lost text,
     # so the caller can split them rather than trust a partial score.
-    longest_query = max(reranker.tokenizer.count(q) for q in req.queries)
+    longest_query = max(reranker.tokenizer.count(q) for q in queries)
     limit = max(
         1,
         min(
@@ -67,5 +80,7 @@ def run_retrieve(req, embedder, reranker):
     return {
         "results": results,
         "truncated_passages": truncated,
+        "truncated_queries": truncated_queries,
+        "max_query_tokens": bounds.RETRIEVE_MAX_QUERY_TOKENS,
         "max_tokens": {"embedder": embedder.max_tokens, "reranker": reranker.max_tokens},
     }

@@ -9,6 +9,18 @@ from . import bounds as _bounds
 from . import models as _models
 
 
+def check_labels(id2label, expected):
+    """id -> label, lower-cased, which must equal the manifest's list IN ORDER.
+
+    Comparing sets would accept a config.json whose ids were swapped, and
+    every entailment would then be reported as a contradiction.
+    """
+    got = {int(k): str(v).lower() for k, v in id2label.items()}
+    if [got.get(i) for i in range(len(expected))] != list(expected) or len(got) != len(expected):
+        raise RuntimeError(f"NLI model labels {got} do not match the manifest order {list(expected)}")
+    return got
+
+
 class TokenizerAdapter:
     """The two things the windowing code needs from a fast tokenizer."""
 
@@ -87,10 +99,7 @@ class Nli:
         self.torch, self.tok, self.model = _load(path, "AutoModelForSequenceClassification")
         self.max_tokens = _max_tokens(self.tok, self.model, entry)
         self.tokenizer = TokenizerAdapter(self.tok)
-        id2label = {int(k): v.lower() for k, v in self.model.config.id2label.items()}
-        if sorted(id2label.values()) != sorted(entry["labels"]):
-            raise RuntimeError(f"NLI model labels {id2label} do not match the manifest {entry['labels']}")
-        self.id2label = id2label
+        self.id2label = check_labels(self.model.config.id2label, entry["labels"])
 
     def predict(self, pairs):
         claims, passages = zip(*pairs)

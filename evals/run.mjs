@@ -32,7 +32,7 @@
 // keeps the provider key out of the environment of every step that runs
 // PR-controlled code, so a malicious edit to action.yml has no secret to reach.
 //
-// Zero npm dependencies. Node >= 20.
+// Zero npm dependencies. Node >= 24.
 
 import { writeFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";

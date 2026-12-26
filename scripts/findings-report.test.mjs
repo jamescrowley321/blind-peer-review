@@ -193,7 +193,7 @@ test("executable pi local runner preserves originals and emits PASS/BLOCK/FAILED
   const runner = fileURLToPath(new URL("./run-local.mjs", import.meta.url));
   const stub = join(repo, "stub-pi");
   for (const mode of ["PASS", "BLOCK", "FAILED"]) {
-    const output = mode === "FAILED" ? "not JSON" : JSON.stringify({ lens: "Security Review", summary: "s", findings: mode === "BLOCK" ? [finding({ severity: "MUST FIX" })] : [] });
+    const output = mode === "FAILED" ? "not JSON" : JSON.stringify({ lens: "Security Review", summary: "s", findings: mode === "BLOCK" ? [finding({ severity: "MUST FIX", location: "source.js:1" })] : [] });
     writeFileSync(stub, `#!/usr/bin/env node\nprocess.stdin.resume();process.stdin.on("end",()=>process.stdout.write(${JSON.stringify(output)}));\n`, { mode: 0o755 });
     const run = spawnSync(process.execPath, [runner, "--lens", "security"], { cwd: repo, encoding: "utf8", env: { ...process.env, PI_BIN: stub }, timeout: 10_000 });
     assert.equal(run.status, mode === "PASS" ? 0 : 1, run.stderr);

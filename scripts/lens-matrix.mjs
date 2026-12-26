@@ -14,10 +14,21 @@
 // Env in:  ACTION_PATH, ENABLED, LENS_MODELS, DEFAULT_MODEL, PRESET, GITHUB_OUTPUT
 //          (LENS_MODELS / DEFAULT_MODEL arrive already resolved against PRESET by
 //          scripts/presets.mjs; PRESET is only carried through to the lens jobs.)
-// Out:     matrix={"include":[{lens,name,model[,preset]}, ...]}
+//          MODELS_CONFIG, ALLOW_UNFLOORED_MODEL: optional; when the config job
+//          is given models_config, every model of every chain is checked
+//          against its floors here, as the lens step checks the one it runs.
+// Out:     matrix={"include":[{lens,name,model[,models][,preset]}, ...]}
+//
+// A model is a fallback chain (#212): `<lens> = a/b, c/d`, and default_model
+// takes the same list. `model` is the chain's first entry, which is what the
+// lens job runs; `models` (only for a chain of more than one) is the whole
+// chain. CI runs the first model only for now: see docs/model-selection.md.
 
 import { readFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { parseModelChain } from "./lens-chain.mjs";
+import { complianceFloorGap, modelKeyMismatch, validateModelsConfig } from "./models-config.mjs";
 
 /** key -> display name, from the shipped registry. */
 export function readRegistry(actionPath) {
@@ -50,7 +61,8 @@ export function parseList(raw) {
 }
 
 /**
- * `<lens> = <model>` per line.
+ * `<lens> = <model>[, <model>...]` per line: an ordered fallback chain (#212).
+ * Returns { <lens>: [models] }.
  *
  * An unknown lens key is an ERROR, not a skip. Ignoring it would leave the lens
  * quietly running on the default while the config claims a tiering that is not
@@ -68,7 +80,8 @@ export function parseLensModels(raw, names) {
       throw new Error(`lens_models names an unknown lens: ${lens} (known: ${Object.keys(names).join(", ")})`);
     }
     if (!model) throw new Error(`lens_models has no model for lens: ${lens}`);
-    out[lens] = model;
+    if (Object.prototype.hasOwnProperty.call(out, lens)) throw new Error(`lens_models names lens ${lens} more than once`);
+    out[lens] = parseModelChain(model, `lens_models.${lens}`);
   }
   return out;
 }
@@ -89,13 +102,40 @@ export function buildMatrix({ enabled, lensModels, defaultModel, names, preset =
     throw new Error(`Review lens enabled more than once: ${[...new Set(dupes)].join(", ")}`);
   }
   const models = parseLensModels(lensModels, names);
-  const dflt = String(defaultModel || "").trim();
+  const dflt = parseModelChain(String(defaultModel || ""), "default_model");
   // The preset rides on each entry so the lens job resolves the same
   // models_config the config job resolved the models from — named once.
   const p = String(preset || "").trim();
   return {
-    include: keys.map((k) => ({ lens: k, name: names[k], model: models[k] || dflt, ...(p ? { preset: p } : {}) })),
+    include: keys.map((k) => {
+      const chain = models[k] || dflt;
+      return { lens: k, name: names[k], model: chain[0] || "", ...(chain.length > 1 ? { models: chain } : {}), ...(p ? { preset: p } : {}) };
+    }),
   };
+}
+
+/** Every model of every entry's chain. */
+export const entryChain = (entry) => entry.models || (entry.model ? [entry.model] : []);
+
+/**
+ * Check every chain entry against the models_config floors: the same
+ * complianceFloorGap (an error unless allowUnflooredModel, then a warning) and
+ * modelKeyMismatch (a warning) the lens step applies to the model it runs.
+ * @returns {{errors: string[], warnings: string[]}}
+ */
+export function chainFloorProblems(matrix, modelsConfig, { allowUnflooredModel = false } = {}) {
+  const errors = [], warnings = [];
+  if (!String(modelsConfig || "").trim()) return { errors, warnings };
+  const config = validateModelsConfig(modelsConfig);
+  for (const entry of matrix.include) {
+    for (const model of entryChain(entry)) {
+      const gap = complianceFloorGap(config, model);
+      if (gap) { (allowUnflooredModel ? warnings : errors).push(`${entry.lens} chain: ${gap}`); continue; }
+      const mismatch = modelKeyMismatch(config, model);
+      if (mismatch) warnings.push(`${entry.lens} chain: ${mismatch}`);
+    }
+  }
+  return { errors: [...new Set(errors)], warnings: [...new Set(warnings)] };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -108,12 +148,23 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       names,
       preset: process.env.PRESET,
     });
+    const floors = chainFloorProblems(matrix, process.env.MODELS_CONFIG, { allowUnflooredModel: process.env.ALLOW_UNFLOORED_MODEL === "true" });
+    for (const w of floors.warnings) console.log(`::warning::${w}`);
+    if (floors.errors.length) {
+      for (const e of floors.errors) console.log(`::error::${e}`);
+      process.exit(1);
+    }
     appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify(matrix)}\n`);
     const shown = matrix.include
-      .map((i) => `${i.lens}=${i.model || "<action default>"}`)
+      .map((i) => `${i.lens}=${entryChain(i).join(" > ") || "<action default>"}`)
       .join(", ");
     console.log(`Lenses: ${shown}`);
-    const used = [...new Set(matrix.include.map((i) => i.model))].filter(Boolean);
+    const chained = matrix.include.filter((i) => i.models);
+    if (chained.length) {
+      console.log(`::notice::Fallback chains are set for ${chained.map((i) => i.lens).join(", ")}. ` +
+        "In CI each lens job runs its chain's first model only; the fallback runs in local reviews (run-local.mjs, dispatch.mjs). See docs/model-selection.md.");
+    }
+    const used = [...new Set(matrix.include.flatMap(entryChain))].filter(Boolean);
     console.log(
       `Distinct models: ${used.join(", ") || "<action default>"} — ` +
       `each needs a models_config entry, or its routing floor is not in force.`,

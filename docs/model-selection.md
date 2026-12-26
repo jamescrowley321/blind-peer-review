@@ -736,10 +736,10 @@ current catalogue price. This document does not record `gpt-6.1-sol`'s price.
 
 **Local runs.** `--preset` (or `BPR_PRESET`; `--preset` wins) picks each
 lens's model. `--model` / `MODEL` overrides it for every lens, and the runner
-says so. `--preset` with no value is an error. The preset's routing floors are not yet written locally: the
-runner never edits `~/.pi/agent/models.json`, so a local request is routed by
-that file and your account settings. An isolated per-run pi config (#215) is
-what applies the floors locally.
+says so. `--preset` or `--model` with no value, or a blank `BPR_PRESET`, is
+an error. The preset's routing floors are not yet applied locally: pi runs in a
+private config (#228) whose floors come from `MODELS_CONFIG` only. Writing the
+preset's `models_config` into that config is #239.
 
 **Format** (for #212 and new presets): `{ name, summary, default_model,
 lens_models: { <lens>: <slug> }, models_config, evidence: { <slug>: { results:

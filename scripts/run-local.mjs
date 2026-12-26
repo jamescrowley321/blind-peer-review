@@ -77,7 +77,12 @@ let PI_BIN = process.env.PI_BIN || "pi";
 let PROVIDER = process.env.PROVIDER || "openrouter";
 let MODEL = process.env.MODEL || "z-ai/glm-5.2";
 let modelExplicit = Boolean(process.env.MODEL);
-let PRESET = process.env.BPR_PRESET || "";
+let PRESET = (process.env.BPR_PRESET ?? "").trim();
+// Set but blank is a mistake, not "no preset": say so rather than run without one.
+if (process.env.BPR_PRESET !== undefined && process.env.BPR_PRESET !== "" && !PRESET) {
+  console.error("error: BPR_PRESET is set but blank; unset it or name a preset");
+  process.exit(1);
+}
 let THINKING = process.env.THINKING || "medium";
 
 const argv = process.argv.slice(2);
@@ -100,9 +105,13 @@ for (let i = 0; i < argv.length; i++) {
     if (!v) { console.error("error: --lens requires a value"); process.exit(1); }
     (lensOverride ??= []).push(v.trim());
   }
-  else if (a === "--model") { MODEL = argv[++i]; modelExplicit = true; }
+  else if (a === "--model") {
+    MODEL = argv[++i]?.trim();
+    if (!MODEL) { console.error("error: --model requires a value"); process.exit(1); }
+    modelExplicit = true;
+  }
   else if (a === "--preset") {
-    PRESET = argv[++i];
+    PRESET = argv[++i]?.trim();
     if (!PRESET) { console.error("error: --preset requires a value"); process.exit(1); }
   }
   else if (a === "--provider") PROVIDER = argv[++i];
@@ -119,8 +128,8 @@ if (models.preset && modelExplicit) {
   console.error(`${how} overrides preset '${models.preset.name}': every lens runs ${MODEL}, not the preset's per-lens models.`);
 } else if (models.preset) {
   console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json. ` +
-    "Its routing floors (models_config) are not written to your ~/.pi/agent/models.json; " +
-    "locally the request is routed by that file and your account settings.");
+    "Its routing floors (models_config) are not applied to local runs yet (#239); " +
+    "set MODELS_CONFIG to floor them.");
 }
 
 let lenses;

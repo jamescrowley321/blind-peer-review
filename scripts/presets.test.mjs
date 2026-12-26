@@ -196,6 +196,18 @@ test("a reserved key in lens_models fails", () => {
   assert.throws(() => validate(p), /lens/);
 });
 
+test("a lens_models that is not an object fails", () => {
+  for (const bad of ["x", [], 1, ["z-ai/glm-5.2"]]) {
+    assert.throws(() => validate(preset({ lens_models: bad })), /lens_models must be an object of <lens>: <model>/, JSON.stringify(bad));
+  }
+});
+
+test("a preset that is not an object fails before any field is read", () => {
+  for (const bad of [null, [], "budget", 1, undefined]) {
+    assert.throws(() => validate(bad), /^Error: preset must be an object$/, String(bad));
+  }
+});
+
 test("a non-object models_config fails", () => {
   for (const bad of ["x", [], null, 1]) {
     assert.throws(() => validate(preset({ models_config: bad })), /models_config must be an object/, JSON.stringify(bad));
@@ -541,6 +553,28 @@ test("run-local --preset with no value is an error, not a silent no-preset run",
     const { res, argv, out } = runLocal(args);
     assert.equal(res.status, 1, out);
     assert.match(out, /--preset requires a value/);
+    assert.equal(argv.length, 0, "pi must not run");
+  }
+});
+
+test("run-local --preset or BPR_PRESET that is only whitespace is an error", () => {
+  for (const [args, env, re] of [
+    [["--preset", "  ", "--lens", "cold_read"], {}, /--preset requires a value/],
+    [["--lens", "cold_read"], { BPR_PRESET: " \t" }, /BPR_PRESET is set but blank/],
+  ]) {
+    const { res, argv, out } = runLocal(args, env);
+    assert.equal(res.status, 1, out);
+    assert.match(out, re);
+    assert.equal(argv.length, 0, "pi must not run");
+  }
+});
+
+test("run-local --model with no value is an error, not 'every lens runs undefined'", () => {
+  for (const args of [["--preset", "budget", "--lens", "cold_read", "--model"], ["--lens", "cold_read", "--model", ""], ["--model", " ", "--lens", "cold_read"]]) {
+    const { res, argv, out } = runLocal(args);
+    assert.equal(res.status, 1, out);
+    assert.match(out, /--model requires a value/);
+    assert.doesNotMatch(out, /undefined/);
     assert.equal(argv.length, 0, "pi must not run");
   }
 });

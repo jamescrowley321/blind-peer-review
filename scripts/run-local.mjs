@@ -162,7 +162,7 @@ for (const key of lenses) {
   if (res.error) {
     console.log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
     diagnose(name, res.error.message);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}`, failure: classifyFailure({ text: `${res.error.code} ${res.error.message}` }) });
+    verdicts.push({ key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}`, failure: classifyFailure({ code: res.error.code, signal: res.signal, text: res.stderr }) });
     continue;
   }
   const out = res.stdout || "";
@@ -177,7 +177,7 @@ for (const key of lenses) {
   if (res.status !== 0) {
     console.log(`  ! exit ${res.status} (see ${join(OUT, `${key}.err`)})`);
     diagnose(name, res.stderr);
-    const failure = classifyFailure({ text: res.stderr, signal: res.signal, exitCode: res.status });
+    const failure = classifyFailure({ text: res.stderr, signal: res.signal });
     verdicts.push({ key, name, state: "FAILED", must: 0, note: `exit ${res.status}, ${failure.class}`, failure });
     continue;
   }

@@ -384,7 +384,10 @@ async function dispatch(key) {
       ({ stdout } = await child);
     } catch (e) {
       return { key, ok: false, why: `${reviewer.reviewer} failed: ${failure(e)}`,
-        failure: classifyFailure({ text: `${e.stderr || ""}\n${e.message || ""}`, killed: e.killed, signal: e.signal, exitCode: e.code }) };
+        // Classify from stderr and the structured fields only: e.message
+        // embeds the command line (paths, --output-schema), which must not
+        // pick the class.
+        failure: classifyFailure({ text: e.stderr, code: e.code, killed: e.killed, signal: e.signal }) };
     }
     // Codex writes its final message to a file; the others print it.
     let text = stdout;

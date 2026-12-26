@@ -162,8 +162,8 @@ test("an empty result set cannot pass", () => {
 
 const cliPath = fileURLToPath(new URL("./dispatch.mjs", import.meta.url));
 function cli(t, result, args = [], { fail = false, stderr = "", missing = false, raw = false, override = false, symlinkResult = false, symlinkDir = false,
-  reviewer = "codex", env = {}, repoConfig = null, userConfig = null } = {}) {
-  const repo = mkdtempSync(join(tmpdir(), "bpr-dispatch-"));
+  reviewer = "codex", env = {}, repoConfig = null, userConfig = null, repoPrefix = "bpr-dispatch-" } = {}) {
+  const repo = mkdtempSync(join(tmpdir(), repoPrefix));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   mkdirSync(join(repo, "bin"));
   writeFileSync(join(repo, "diff.patch"), "diff --git a/x b/x\n");
@@ -448,6 +448,15 @@ test("executable CLI classifies a provider failure and keeps its raw text out of
     assert.match(md, /## Tooling/);
     assert.equal((run.stdout + run.stderr).includes("RAW_PROVIDER_SENTINEL"), diag, "raw text reaches the terminal only when asked");
   }
+});
+
+test("executable CLI classifies a failure from stderr and exit fields, never from the command line", (t) => {
+  // execFile's e.message embeds the argv: codex's --output-schema path and a
+  // repo path that here contains "billing". Neither may pick the class.
+  const run = cli(t, clean, [], { fail: true, stderr: "", repoPrefix: "bpr-billing-budget-network-" });
+  assert.equal(run.status, 1);
+  const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.equal(report.tooling[0].class, "unknown");
 });
 
 test("executable CLI keeps a mis-identified review's findings as non-blocking leads", (t) => {

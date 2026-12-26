@@ -13,6 +13,7 @@
 //   PI_BIN=pi MODEL=z-ai/glm-5.2 node scripts/run-local.mjs
 //   node scripts/run-local.mjs --slots 1           # at most 1 model call at a time
 //   node scripts/run-local.mjs --private-diagnostics   # raw reviewer output to this terminal only
+//   node scripts/run-local.mjs --preset budget      # or BPR_PRESET=budget; per-lens models from presets/
 //
 // Lenses run in parallel through one pool of model-call slots: at most N pi
 // processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
@@ -44,6 +45,7 @@ import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
+import { localModelChooser } from "./presets.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -83,6 +85,8 @@ let lensOverride = null;
 let PI_BIN = process.env.PI_BIN || "pi";
 let PROVIDER = process.env.PROVIDER || "openrouter";
 let MODEL = process.env.MODEL || "z-ai/glm-5.2";
+let modelExplicit = Boolean(process.env.MODEL);
+let PRESET = process.env.BPR_PRESET || "";
 let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
 // Raw reviewer output is printed to this terminal only, never into a report.
@@ -109,7 +113,8 @@ for (let i = 0; i < argv.length; i++) {
     if (!v) { console.error("error: --lens requires a value"); process.exit(1); }
     (lensOverride ??= []).push(v.trim());
   }
-  else if (a === "--model") MODEL = argv[++i];
+  else if (a === "--model") { MODEL = argv[++i]; modelExplicit = true; }
+  else if (a === "--preset") PRESET = argv[++i] ?? "";
   else if (a === "--provider") PROVIDER = argv[++i];
   else if (a === "--slots") {
     slotsFlag = argv[++i];
@@ -124,6 +129,16 @@ let slots;
 try { slots = resolveSlots({ flag: slotsFlag, env: process.env }); }
 catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
+
+// A preset picks each lens's model; an explicit --model / MODEL overrides it.
+let models;
+try { models = localModelChooser({ preset: PRESET, model: modelExplicit ? MODEL : null, fallback: MODEL, root: ROOT }); }
+catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
+if (models.preset) {
+  console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json. ` +
+    "Its routing floors (models_config) are not written to your ~/.pi/agent/models.json; " +
+    "locally the request is routed by that file and your account settings.");
+}
 
 let lenses;
 try { lenses = chooseLenses(manifest, lensOverride?.join(",") ?? null); }
@@ -173,13 +188,13 @@ const piEnv = sandbox.env(process.env);
 // contract as the spawnSync call it replaces: the prompt on stdin, stdout and
 // stderr collected (64 MiB cap each), `error` set if pi could not be run.
 const MAX_BUFFER = 64 * 1024 * 1024;
-function runPi(input) {
+function runPi(input, model) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
     // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
     // would otherwise be able to turn retries or compaction back on.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, "--no-approve"], {
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, "--no-approve"], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     live.add(child);
@@ -242,7 +257,7 @@ async function reviewLens(key, log) {
   ].join("\n");
 
   log(`── ${name} ──`);
-  const res = await runPi(prompt);
+  const res = await runPi(prompt, models.modelFor(key));
   if (res.error) {
     log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
     diagnose(name, res.error.message);

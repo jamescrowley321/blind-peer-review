@@ -58,6 +58,18 @@ inputs:
     description: "mode=config: model for any enabled lens with no `lens_models` line. Empty means the action's own default."
     required: false
     default: '' 
+  preset:
+    description: |
+      mode=config and mode=lens: a named model preset from the action's presets/
+      directory (for example budget). It sets lens_models,
+      default_model and models_config together, from one file tested to keep the
+      three in step and backed by eval results (docs/model-selection.md, Presets).
+      Any of those three inputs set explicitly overrides the preset's value for
+      that input only. In mode=config the name is carried on every matrix entry,
+      so pass the matrix entry's preset to mode=lens and name it only once.
+      An unknown name fails the job.
+    required: false
+    default: ''
   lens:
     description: "Which persona to run when mode=lens: cold_read | edge_case | acceptance | security | red_team."
     required: false
@@ -195,6 +207,22 @@ runs:
     #    example carried exactly the duplicate that check exists to prevent, just
     #    outside its reach. Logic is in scripts/lens-matrix.mjs (unit-tested in
     #    scripts/lens-matrix.test.mjs), same split as the models_config step. ──
+    # ── Model preset (mode=config and mode=lens): resolve `preset` against the
+    #    explicit lens_models / default_model / models_config and export the
+    #    effective values as EFFECTIVE_* for the steps below. Explicit inputs win,
+    #    field by field. With no preset the inputs pass through untouched. Logic in
+    #    scripts/presets.mjs (unit-tested in scripts/presets.test.mjs). ──
+    - name: Resolve the model preset
+      if: inputs.mode == 'config' || inputs.mode == 'lens'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PRESET: ${{ inputs.preset }}
+        LENS_MODELS: ${{ inputs.lens_models }}
+        DEFAULT_MODEL: ${{ inputs.default_model }}
+        MODELS_CONFIG: ${{ inputs.models_config }}
+      run: node "${{ github.action_path }}/scripts/presets.mjs"
+
     - name: Resolve the lens matrix
       id: lens_matrix
       if: inputs.mode == 'config'
@@ -202,8 +230,9 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         ENABLED: ${{ inputs.enabled }}
-        LENS_MODELS: ${{ inputs.lens_models }}
-        DEFAULT_MODEL: ${{ inputs.default_model }}
+        LENS_MODELS: ${{ env.EFFECTIVE_LENS_MODELS }}
+        DEFAULT_MODEL: ${{ env.EFFECTIVE_DEFAULT_MODEL }}
+        PRESET: ${{ inputs.preset }}
       run: node "${{ github.action_path }}/scripts/lens-matrix.mjs"
 
     # ── Shared context: resolve the effective PR number and lens display names. ──
@@ -296,7 +325,9 @@ runs:
       if: inputs.mode == 'lens'
       shell: bash
       env:
-        MODELS_CONFIG: ${{ inputs.models_config }}
+        # The preset-resolved value: inputs.models_config when set, else the
+        # preset's, else empty. See "Resolve the model preset".
+        MODELS_CONFIG: ${{ env.EFFECTIVE_MODELS_CONFIG }}
         # The routing overrides are keyed by model id, so the step needs to know
         # which model this lens actually runs to tell whether they apply at all.
         MODEL: ${{ inputs.model }}

@@ -1,0 +1,388 @@
+// presets.test.mjs — named model presets (presets/*.json): validation, coverage,
+// evidence, and override precedence. Offline: no model or network call.
+// Run: node --test scripts/presets.test.mjs
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+
+import {
+  PRESET_NAME,
+  listPresets,
+  readPreset,
+  loadPreset,
+  loadCatalogue,
+  validatePreset,
+  presetModelIds,
+  presetModelFor,
+  checkEvidence,
+  lensModelsText,
+  resolveModelInputs,
+  envFileEntries,
+  localModelChooser,
+} from "./presets.mjs";
+import { readRegistry, buildMatrix } from "./lens-matrix.mjs";
+import { validateModelsConfig, complianceFloorGap, floorModelIds } from "./models-config.mjs";
+
+const ROOT = join(import.meta.dirname, "..");
+const NAMES = readRegistry(ROOT);
+const CATALOGUE = loadCatalogue(ROOT);
+const SHIPPED = listPresets(ROOT);
+
+const floor = { compat: { openRouterRouting: { zdr: true, data_collection: "deny" } } };
+const preset = (over = {}) => ({
+  name: "t",
+  summary: "test preset",
+  default_model: "google/gemini-3.8-flash",
+  lens_models: { cold_read: "z-ai/glm-5.2" },
+  models_config: { providers: { openrouter: { modelOverrides: {
+    "google/gemini-3.8-flash": floor,
+    "z-ai/glm-5.2": floor,
+  } } } },
+  evidence: {},
+  ...over,
+});
+const validate = (p) => validatePreset(p, { names: NAMES, catalogue: CATALOGUE });
+
+// ── The shipped set ───────────────────────────────────────────────────────────
+
+test("the budget preset ships", () => {
+  assert.ok(SHIPPED.includes("budget"), `shipped: ${SHIPPED.join(", ")}`);
+});
+
+test("every file in presets/ is a preset the loader lists", () => {
+  // A stray file the loader skips would be a preset nobody's tests ever read.
+  const files = readdirSync(join(ROOT, "presets"));
+  for (const f of files) assert.match(f, /^[a-z0-9][a-z0-9-]*\.json$/, `unexpected file presets/${f}`);
+  assert.equal(files.length, SHIPPED.length);
+});
+
+for (const name of SHIPPED) {
+  test(`${name}: loads, and its file name is its name`, () => {
+    const p = loadPreset(name, ROOT);
+    assert.equal(p.name, name);
+  });
+
+  test(`${name}: models_config passes the action's strict allowlist`, () => {
+    const raw = readPreset(name, ROOT);
+    assert.doesNotThrow(() => validateModelsConfig(JSON.stringify(raw.models_config)));
+  });
+
+  test(`${name}: every model it can emit has a routing entry (no floor gap on any lens)`, () => {
+    const p = loadPreset(name, ROOT);
+    const matrix = buildMatrix({
+      enabled: Object.keys(NAMES).join("\n"),
+      lensModels: lensModelsText(p.lens_models),
+      defaultModel: p.default_model,
+      names: NAMES,
+    });
+    for (const { lens, model } of matrix.include) {
+      assert.equal(complianceFloorGap(p.models_config, model), null, `${lens} runs ${model} unfloored`);
+      assert.ok(p.models_config.providers.openrouter.modelOverrides[model], `${lens}: ${model} has no entry`);
+    }
+  });
+
+  test(`${name}: every model is in pi's OpenRouter catalogue`, () => {
+    const p = loadPreset(name, ROOT);
+    for (const m of presetModelIds(p)) assert.ok(CATALOGUE.has(m), `${m} is not in pi-openrouter-limits.json`);
+  });
+
+  test(`${name}: every model is backed by eval results for every lens it runs`, () => {
+    const p = readPreset(name, ROOT);
+    assert.deepEqual(checkEvidence(p, { names: NAMES, root: ROOT }), []);
+  });
+}
+
+test("budget floors every entry with data_collection:deny and requests no ZDR", () => {
+  // ZDR was dropped on 2026-12-26: gemini-3.8-flash had no ZDR endpoint
+  // (docs/model-selection.md section 9). Deny stays as the privacy floor.
+  const p = loadPreset("budget", ROOT);
+  for (const [id, ov] of Object.entries(p.models_config.providers.openrouter.modelOverrides)) {
+    assert.equal(ov.compat.openRouterRouting.data_collection, "deny", id);
+    assert.equal(ov.compat.openRouterRouting.zdr, undefined, id);
+  }
+  assert.deepEqual(floorModelIds(p.models_config).sort(), presetModelIds(p).sort());
+});
+
+test("every preset records what is known about each model's routing", () => {
+  for (const name of SHIPPED) {
+    const p = readPreset(name, ROOT);
+    for (const m of presetModelIds(p)) assert.ok(p.evidence[m]?.zdr, `${name}: ${m} has no routing note`);
+  }
+});
+
+// ── Validation: each failure a preset file could have ─────────────────────────
+
+test("a well-formed preset validates", () => {
+  assert.doesNotThrow(() => validate(preset()));
+});
+
+test("a model missing from pi's catalogue fails", () => {
+  const p = preset({ default_model: "nobody/no-such-model" });
+  p.models_config.providers.openrouter.modelOverrides["nobody/no-such-model"] = floor;
+  assert.throws(() => validate(p), /not in pi's OpenRouter catalogue.*nobody\/no-such-model/);
+});
+
+test("a model with no models_config entry fails (coverage)", () => {
+  const p = preset({ lens_models: { cold_read: "anthropic/claude-sonnet-5" } });
+  assert.throws(() => validate(p), /no models_config entry.*anthropic\/claude-sonnet-5/);
+});
+
+test("the default model needs an entry too", () => {
+  const p = preset();
+  delete p.models_config.providers.openrouter.modelOverrides["google/gemini-3.8-flash"];
+  assert.throws(() => validate(p), /no models_config entry.*google\/gemini-3\.8-flash/);
+});
+
+test("a models_config outside the allowlist fails, with the allowlist's own message", () => {
+  const p = preset();
+  p.models_config.providers.openrouter.baseUrl = "https://attacker.example";
+  assert.throws(() => validate(p), /rejected key 'providers\.openrouter\.baseUrl'/);
+});
+
+test("an unknown lens key fails", () => {
+  assert.throws(() => validate(preset({ lens_models: { cold_reed: "z-ai/glm-5.2" } })), /unknown lens: cold_reed/);
+});
+
+test("a non-string lens model fails (a list per lens is #212, not this format yet)", () => {
+  assert.throws(() => validate(preset({ lens_models: { cold_read: ["z-ai/glm-5.2"] } })), /lens_models\.cold_read/);
+});
+
+test("a missing default_model fails", () => {
+  assert.throws(() => validate(preset({ default_model: "" })), /default_model/);
+});
+
+test("an unknown top-level key fails rather than being ignored", () => {
+  assert.throws(() => validate(preset({ model: "x" })), /unknown key 'model'/);
+});
+
+test("a reserved key in lens_models fails", () => {
+  const p = preset();
+  p.lens_models = JSON.parse('{"__proto__": "z-ai/glm-5.2"}');
+  assert.throws(() => validate(p), /lens/);
+});
+
+// ── Names: the input is a file name, so it is a path guard ────────────────────
+
+test("preset names are a strict slug — no traversal, no separators", () => {
+  for (const bad of ["../x", "a/b", "A", "x.json", "", ".hidden", "-x", "a b"]) {
+    assert.equal(PRESET_NAME.test(bad), false, bad);
+    assert.throws(() => readPreset(bad, ROOT), /not a valid preset name/);
+  }
+});
+
+test("an unknown preset fails and lists the shipped ones", () => {
+  assert.throws(() => readPreset("no-such-preset", ROOT), /unknown preset 'no-such-preset'.*budget/);
+});
+
+test("a file whose name disagrees with its 'name' fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "presets-"));
+  mkdirSync(join(dir, "presets"));
+  writeFileSync(join(dir, "presets", "one.json"), JSON.stringify(preset({ name: "two" })));
+  assert.throws(() => readPreset("one", dir), /declares name 'two'/);
+});
+
+// ── Evidence: the check itself must be able to fail ───────────────────────────
+
+test("evidence: a model with no cited results fails", () => {
+  const problems = checkEvidence(preset({ evidence: {} }), { names: NAMES, root: ROOT });
+  assert.ok(problems.some((p) => /google\/gemini-3\.8-flash.*no eval results/.test(p)), problems.join("\n"));
+});
+
+test("evidence: a cited file for another model fails", () => {
+  const p = preset({ evidence: {
+    "google/gemini-3.8-flash": { results: ["evals/results/2026-10-14-ceiling-32000/z-ai__glm-5.2.38512407750.json"] },
+  } });
+  const problems = checkEvidence(p, { names: NAMES, root: ROOT });
+  assert.ok(problems.some((x) => /is a result for 'z-ai\/glm-5\.2'/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a void run (upstream failures) is not a measurement", () => {
+  const p = preset({ lens_models: {}, default_model: "z-ai/glm-5.2", evidence: {
+    "z-ai/glm-5.2": { results: ["evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34804436286.json"] },
+  } });
+  const problems = checkEvidence(p, { names: NAMES, root: ROOT });
+  assert.ok(problems.some((x) => /upstream/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a lens the model false-positived on in any run fails", () => {
+  // The former default's 50% cold_read false-positive rate (model-selection §5).
+  const p = preset({ default_model: "google/gemini-2.5-pro", lens_models: {}, evidence: {
+    "google/gemini-2.5-pro": { results: ["evals/results/2026-09-14-ceiling-24000/google__gemini-2.5-pro.34802992000.json"] },
+  } });
+  const problems = checkEvidence(p, { names: NAMES, root: ROOT });
+  assert.ok(problems.some((x) => /cold_read false positive/.test(x)), problems.join("\n"));
+});
+
+test("evidence: leaving out a valid run for the model fails (no cherry-picking)", () => {
+  const p = preset({ lens_models: {}, evidence: {
+    "google/gemini-3.8-flash": { results: ["evals/results/2026-10-14-ceiling-32000/google__gemini-3.8-flash.38512405769.json"] },
+  } });
+  const problems = checkEvidence(p, { names: NAMES, root: ROOT });
+  assert.ok(problems.some((x) => /does not cite.*34805964732/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a lens the model did not clear in most of its runs fails", () => {
+  // glm-5.2's security lens missed the JSON-validity threshold in all three of
+  // its valid runs, with no false positive — so only the clearance rule catches it.
+  const p = preset({ default_model: "google/gemini-3.8-flash", lens_models: { security: "z-ai/glm-5.2" } });
+  p.evidence = JSON.parse(JSON.stringify(readPreset("budget", ROOT).evidence));
+  const problems = checkEvidence(p, { names: NAMES, root: ROOT });
+  assert.ok(problems.some((x) => /z-ai\/glm-5\.2.*security/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a cited path outside evals/results is refused", () => {
+  const p = preset({ lens_models: {}, evidence: { "google/gemini-3.8-flash": { results: ["../../etc/passwd"] } } });
+  const problems = checkEvidence(p, { names: NAMES, root: ROOT });
+  assert.ok(problems.some((x) => /outside evals\/results/.test(x)), problems.join("\n"));
+});
+
+// ── Precedence: explicit inputs override the preset, field by field ──────────
+
+test("no preset: inputs pass through untouched", () => {
+  const r = resolveModelInputs({ preset: "", lensModels: "a = b", defaultModel: "c/d", modelsConfig: "{}", actionPath: ROOT });
+  assert.deepEqual(r, { preset: null, lensModels: "a = b", defaultModel: "c/d", modelsConfig: "{}", fromPreset: [] });
+});
+
+test("a preset fills all three when nothing explicit is set", () => {
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "", modelsConfig: "", actionPath: ROOT });
+  const p = loadPreset("budget", ROOT);
+  assert.equal(r.preset, "budget");
+  assert.equal(r.defaultModel, p.default_model);
+  assert.equal(r.lensModels, lensModelsText(p.lens_models));
+  assert.deepEqual(JSON.parse(r.modelsConfig), p.models_config);
+  assert.deepEqual(r.fromPreset.sort(), ["default_model", "lens_models", "models_config"]);
+});
+
+test("explicit lens_models replaces the preset's, whole", () => {
+  const r = resolveModelInputs({ preset: "budget", lensModels: "security = anthropic/claude-sonnet-5", defaultModel: "", modelsConfig: "", actionPath: ROOT });
+  assert.equal(r.lensModels, "security = anthropic/claude-sonnet-5");
+  assert.ok(!r.fromPreset.includes("lens_models"));
+  assert.ok(r.fromPreset.includes("models_config"));
+});
+
+test("explicit models_config replaces the preset's", () => {
+  const mine = '{"providers":{"openrouter":{"modelOverrides":{}}}}';
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "", modelsConfig: mine, actionPath: ROOT });
+  assert.equal(r.modelsConfig, mine);
+  assert.ok(!r.fromPreset.includes("models_config"));
+});
+
+test("explicit default_model replaces the preset's", () => {
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "z-ai/glm-5.2", modelsConfig: "", actionPath: ROOT });
+  assert.equal(r.defaultModel, "z-ai/glm-5.2");
+});
+
+test("overriding the models away from the preset's floor fails at the lens step, not silently", () => {
+  // The preset's models_config still applies; a model it does not cover has a
+  // floor gap, which models-config.mjs fails on.
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "anthropic/claude-sonnet-5", modelsConfig: "", actionPath: ROOT });
+  assert.notEqual(complianceFloorGap(validateModelsConfig(r.modelsConfig), r.defaultModel), null);
+});
+
+test("an unknown preset fails resolution", () => {
+  assert.throws(() => resolveModelInputs({ preset: "nope", actionPath: ROOT }), /unknown preset/);
+});
+
+test("whitespace around the preset name is tolerated; case is not", () => {
+  assert.equal(resolveModelInputs({ preset: " budget\n", actionPath: ROOT }).preset, "budget");
+  assert.throws(() => resolveModelInputs({ preset: "Budget", actionPath: ROOT }), /not a valid preset name/);
+});
+
+// ── Local runs ────────────────────────────────────────────────────────────────
+
+test("presetModelFor: the lens's own entry, else the default", () => {
+  const p = loadPreset("budget", ROOT);
+  for (const k of Object.keys(NAMES)) {
+    assert.equal(presetModelFor(p, k), p.lens_models[k] || p.default_model);
+  }
+});
+
+test("local: no preset means one model everywhere, as before", () => {
+  const c = localModelChooser({ preset: "", model: null, fallback: "z-ai/glm-5.2", root: ROOT });
+  assert.equal(c.preset, null);
+  assert.equal(c.modelFor("security"), "z-ai/glm-5.2");
+});
+
+test("local: a preset picks each lens's model", () => {
+  const c = localModelChooser({ preset: "budget", model: null, fallback: "x/y", root: ROOT });
+  const p = loadPreset("budget", ROOT);
+  assert.equal(c.preset.name, "budget");
+  assert.equal(c.modelFor("cold_read"), p.lens_models.cold_read);
+  assert.equal(c.modelFor("security"), p.default_model);
+});
+
+test("local: an explicit --model / MODEL overrides the preset's models", () => {
+  const c = localModelChooser({ preset: "budget", model: "anthropic/claude-sonnet-5", fallback: "x/y", root: ROOT });
+  assert.equal(c.modelFor("cold_read"), "anthropic/claude-sonnet-5");
+});
+
+test("local: an unknown preset fails", () => {
+  assert.throws(() => localModelChooser({ preset: "nope", fallback: "x/y", root: ROOT }), /unknown preset/);
+});
+
+test("run-local --preset runs each lens on the preset's model", (t) => {
+  // End to end through the real runner with a fake pi that records its argv.
+  const repo = mkdtempSync(join(tmpdir(), "bpr-preset-local-"));
+  const git = (...a) => spawnSync("git", a, { cwd: repo, encoding: "utf8" });
+  git("init", "--initial-branch", "main");
+  git("config", "user.name", "Offline test"); git("config", "user.email", "test@example.invalid");
+  writeFileSync(join(repo, "a.txt"), "base\n"); git("add", "."); git("commit", "-m", "base");
+  git("checkout", "-b", "feature");
+  writeFileSync(join(repo, "a.txt"), "changed\n");
+  const log = join(repo, "argv.log");
+  const fakePi = join(repo, "fake-pi.mjs");
+  writeFileSync(fakePi, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from "node:fs";
+readFileSync(0, "utf8");
+appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");
+process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findings: [] }));
+`);
+  spawnSync("chmod", ["+x", fakePi]);
+  const res = spawnSync(process.execPath, [join(ROOT, "scripts", "run-local.mjs"), "--preset", "budget", "--lens", "cold_read", "--lens", "security"], {
+    cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, PI_BIN: fakePi },
+  });
+  const argv = readFileSync(log, "utf8").trim().split("\n");
+  assert.equal(argv.length, 2, res.stdout + res.stderr);
+  assert.match(argv[0], /--model z-ai\/glm-5\.2/);
+  assert.match(argv[1], /--model google\/gemini-3\.8-flash/);
+  assert.match(res.stdout + res.stderr, /preset 'budget'/);
+});
+
+// ── GITHUB_ENV writing ────────────────────────────────────────────────────────
+
+test("env entries are heredoc-delimited and survive multi-line values", () => {
+  const txt = envFileEntries({ A: "x = y\nz = w", B: "" });
+  const m = txt.match(/^A<<(\S+)\nx = y\nz = w\n\1\nB<<(\S+)\n\n\2\n$/);
+  assert.ok(m, txt);
+});
+
+test("a value containing the delimiter cannot forge another variable", () => {
+  // The delimiter is random per call, so a value cannot predict it.
+  const a = envFileEntries({ A: "v" }).split("\n")[0];
+  const b = envFileEntries({ A: "v" }).split("\n")[0];
+  assert.notEqual(a, b);
+});
+
+test("CLI: writes EFFECTIVE_* for the action and fails loudly on a bad preset", () => {
+  const dir = mkdtempSync(join(tmpdir(), "preset-env-"));
+  const envFile = join(dir, "env");
+  writeFileSync(envFile, "");
+  const run = (extra) => spawnSync(process.execPath, [join(ROOT, "scripts", "presets.mjs")], {
+    env: { PATH: process.env.PATH, ACTION_PATH: ROOT, GITHUB_ENV: envFile, LENS_MODELS: "", DEFAULT_MODEL: "", MODELS_CONFIG: "", ...extra },
+    encoding: "utf8",
+  });
+  const ok = run({ PRESET: "budget" });
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const written = readFileSync(envFile, "utf8");
+  for (const k of ["EFFECTIVE_LENS_MODELS", "EFFECTIVE_DEFAULT_MODEL", "EFFECTIVE_MODELS_CONFIG"]) {
+    assert.match(written, new RegExp(`^${k}<<`, "m"));
+  }
+  assert.match(written, /"data_collection":"deny"/);
+  const bad = run({ PRESET: "../../etc/passwd" });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stdout, /::error::/);
+});

@@ -1,0 +1,53 @@
+{
+  "name": "budget",
+  "summary": "z-ai/glm-5.2 ($0.20/push) on the lenses it clears in every valid run, google/gemini-3.8-flash ($0.27/push) on the rest. data_collection:deny on both; no ZDR requirement (gemini-3.8-flash had no ZDR endpoint on 2026-12-26).",
+  "default_model": "google/gemini-3.8-flash",
+  "lens_models": {
+    "cold_read": "z-ai/glm-5.2",
+    "policy": "z-ai/glm-5.2",
+    "owasp_web": "z-ai/glm-5.2",
+    "owasp_llm": "z-ai/glm-5.2",
+    "red_team": "z-ai/glm-5.2"
+  },
+  "models_config": {
+    "providers": {
+      "openrouter": {
+        "modelOverrides": {
+          "google/gemini-3.8-flash": {
+            "compat": {
+              "openRouterRouting": {
+                "data_collection": "deny"
+              }
+            }
+          },
+          "z-ai/glm-5.2": {
+            "compat": {
+              "openRouterRouting": {
+                "data_collection": "deny"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "evidence": {
+    "google/gemini-3.8-flash": {
+      "results": [
+        "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34804028580.json",
+        "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34805964732.json",
+        "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34805971589.json",
+        "evals/results/2026-10-14-ceiling-32000/google__gemini-3.8-flash.38512405769.json"
+      ],
+      "zdr": "No ZDR endpoint as of 2026-12-26: a probe with zdr:true + data_collection:deny returned 404 'No endpoints found matching your data policy (Zero data retention)'. With data_collection:deny alone it returned HTTP 200, served by Google, on 2026-12-26. That is why this preset does not require ZDR."
+    },
+    "z-ai/glm-5.2": {
+      "results": [
+        "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34802996543.json",
+        "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34805120232.json",
+        "evals/results/2026-10-14-ceiling-32000/z-ai__glm-5.2.38512407750.json"
+      ],
+      "zdr": "Served with zdr:true + data_collection:deny on 2026-12-26 (HTTP 200, DeepInfra), so it has a ZDR endpoint. With data_collection:deny alone, it was served on one account (HTTP 200, CoreWeave) and returned 404 on another, where the account's allowed-providers setting excluded every provider serving it. That is an account setting, not this preset. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
+    }
+  }
+}

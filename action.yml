@@ -175,7 +175,7 @@ inputs:
     default: 'true'
 
   advisory_only:
-    description: "mode=lens: true posts COMMENT reviews with findings in the body and no inline threads. Never requests changes or dismisses prior reviews. Omit mode=gate for a report-only pilot; this input does not change a separately configured gate. Invalid values fail before posting."
+    description: "mode=lens: true posts COMMENT reviews with findings in the body and no inline threads. Never requests changes or dismisses prior reviews. A separately configured mode=gate still fails on any MUST FIX in an advisory review, so this input cannot turn a BLOCK into a passing gate; for a report-only pilot, omit mode=gate. Invalid values fail before posting."
     required: false
     default: 'false'
 

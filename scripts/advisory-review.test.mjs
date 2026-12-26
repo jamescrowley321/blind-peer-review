@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runParseStep, botReview, HEAD_SHA } from "../evals/lib/harness.mjs";
+import { createRequire } from "node:module";
+import { runParseStep, runGateStep, botReview, HEAD_SHA } from "../evals/lib/harness.mjs";
+const { parseReview } = createRequire(import.meta.url)("./findings-report.cjs");
 
 const response = JSON.stringify({ lens: "Security Review", summary: "A real defect.", findings: [{
   severity: "MUST FIX", location: "src/app.js:2", detail: "Unscoped lookup.", recommendation: "Check the tenant.",
@@ -46,4 +48,46 @@ test("advisory cannot dismiss an earlier enforcing review", async () => {
     advisoryOnly: "true", dismissSuperseded: "true", reviews: [review] });
   assert.equal(result.failed, null);
   assert.deepEqual(result.github.dismissed, []);
+});
+
+// The gate must fail closed on advisory reviews (#203): advisory_only changes
+// how a lens posts, never whether a configured merge gate blocks.
+const posted = async (agentResponse) => {
+  const result = await runParseStep({ lensName: "Security Review", agentResponse, advisoryOnly: "true" });
+  assert.equal(result.failed, null);
+  return result.github.created.at(-1);
+};
+
+test("a merge gate still blocks on an advisory MUST FIX", async () => {
+  const review = await posted(response);
+  assert.equal(review.state, "COMMENTED");
+  const gate = await runGateStep({ expected: ["Security Review"], reviews: [review] });
+  assert.equal(gate.passed, false, "advisory_only turned a BLOCK into a passing gate");
+  assert.match(gate.failed, /MUST FIX/);
+});
+
+test("an advisory review with no MUST FIX passes the gate", async () => {
+  const review = await posted(JSON.stringify({ lens: "Security Review", summary: "Minor.", findings: [{
+    severity: "SHOULD FIX", location: "src/app.js:2", detail: "Naming.", recommendation: "Rename.",
+  }] }));
+  const gate = await runGateStep({ expected: ["Security Review"], reviews: [review] });
+  assert.equal(gate.passed, true, gate.failed);
+});
+
+test("the advisory note does not break the canonical findings parser", async () => {
+  const review = await posted(response);
+  assert.match(review.body, /Advisory only/);
+  assert.deepEqual(parseReview(review.body).map((f) => f.severity), ["MUST FIX"]);
+});
+
+test("an unparseable COMMENT body that shows a MUST FIX item fails the gate closed", async () => {
+  const review = botReview({ lens: "Security Review", body: "## Security Review\n\n<!-- blind-peer-review:rendered-v1 -->\n\n- [MUST FIX] <code>x</code> — y\nstray line" });
+  const gate = await runGateStep({ expected: ["Security Review"], reviews: [review] });
+  assert.equal(gate.passed, false);
+});
+
+test("a human-dismissed review stays an override", async () => {
+  const review = { ...(await posted(response)), state: "DISMISSED" };
+  const gate = await runGateStep({ expected: ["Security Review"], reviews: [review] });
+  assert.equal(gate.passed, true, gate.failed);
 });

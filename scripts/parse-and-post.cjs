@@ -200,7 +200,11 @@ async function run({ core, github, context, env }) {
   core.info(`Parsed ${findings.length} finding(s) for "${lensName}".`);
 
   // ── 3. Render the review body: `## <Lens Name>` + summary + bullets. ──
-  const body = renderReview(lensName, summary, findings) + (advisory ? "\n\nAdvisory only: findings retain their severity; this review does not request changes or create inline threads." : "");
+  // The advisory note goes in the summary, above the first finding block: the
+  // canonical parser rejects any stray line after a finding, which would leave
+  // the gate's combined report unable to show an advisory review's findings.
+  const advisoryNote = "Advisory only: findings retain their severity; this review does not request changes or create inline threads. A merge gate still blocks on its MUST FIX findings.";
+  const body = renderReview(lensName, advisory ? [summary, advisoryNote].filter(Boolean).join("\n") : summary, findings);
   const event = !advisory && findings.some((f) => f.severity === "MUST FIX") ? "REQUEST_CHANGES" : "COMMENT";
 
   // ── 4. Build the inline comments: one per finding whose location maps to

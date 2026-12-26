@@ -265,7 +265,7 @@ function runPi(input, model, sessionDir) {
       child[stream].on("data", (d) => {
         out.bytes[stream] += d.length;
         if (out.bytes[stream] > MAX_BUFFER) {
-          overflow ??= new Error(`${stream} maxBuffer length exceeded`);
+          overflow ??= Object.assign(new Error(`${stream} maxBuffer length exceeded`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
           child.kill("SIGTERM");
           return;
         }
@@ -372,6 +372,14 @@ async function reviewLens(key, log, signal) {
       log(`  ! could not safely write review output: ${e.message}`);
       return { ok: false, class: "unknown", stop: true, note: e.message, meta };
     }
+    // Output over the cap: this runner killed pi, so its exit status says
+    // nothing about the provider. Classified before the status check, which
+    // would otherwise read the kill as a provider_error.
+    if (res.error) {
+      log(`  ! ${label}: ${res.error.message}, invalid_output`);
+      diagnose(name, res.error.message);
+      return { ok: false, class: classifyFailure({ code: res.error.code }).class, note: "invalid_output", meta };
+    }
     if (res.status !== 0) {
       diagnose(name, res.stderr);
       const cls = classifyFailure({ text: res.stderr, signal: res.signal, exitCode: res.status }).class;
@@ -384,9 +392,7 @@ async function reviewLens(key, log, signal) {
     // One parser for both runners (#230): bare JSON, or exactly one fenced
     // block with or without prose around it, then the findings contract, then
     // every finding inside the changed lines (#212).
-    const result = res.error
-      ? { ok: false, class: "invalid_output", why: res.error.message, parsed: null }
-      : parseReviewOutput(out, { lens: name, changed });
+    const result = parseReviewOutput(out, { lens: name, changed });
     if (!result.ok) {
       // pi can exit 0 after a provider error; its session then says which.
       const failureClass = outcomeFromPiSession(session) || result.class;

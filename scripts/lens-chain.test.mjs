@@ -615,3 +615,28 @@ test("dispatch --reviewer pi: the same carry-forward rule", (t) => {
   assert.equal(summary().verdict, "BLOCK");
   assert.deepEqual(summary().groups.map((g) => g.location), ["add.js:2"]);
 });
+
+test("run-local: output over the 64 MiB cap is invalid_output and the chain moves on (the overflow branch is live)", (t) => {
+  const repo = repoWithChange(t);
+  const bin = join(repo, "big-pi.mjs");
+  writeFileSync(bin, `#!/usr/bin/env node
+const argv = process.argv.slice(2);
+const model = argv[argv.indexOf("--model") + 1];
+process.stdin.resume();
+process.stdin.on("end", () => {
+  if (model === "m/good") { process.stdout.write(JSON.stringify({ lens: "Security Review", summary: "s", findings: [] })); return; }
+  const chunk = Buffer.alloc(1024 * 1024, 120);
+  let n = 0;
+  const pump = () => { while (n < 70) { n++; if (!process.stdout.write(chunk)) return process.stdout.once("drain", pump); } };
+  pump();
+});
+`);
+  chmodSync(bin, 0o755);
+  const run = spawnSync(process.execPath, [join(ROOT, "scripts/run-local.mjs"), "--lens", "security", "--model", "m/big, m/good"], {
+    cwd: repo, encoding: "utf8", timeout: 60_000,
+    env: { PATH: process.env.PATH, HOME: repo, TMPDIR: tmpdir(), PI_BIN: bin },
+  });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const report = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.deepEqual(report.ledger.map((a) => a.outcome), ["invalid_output", "ok"]);
+});

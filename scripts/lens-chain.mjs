@@ -105,7 +105,9 @@ export class LensChainError extends Error {
 
 /** The slot pool's isFatal: a chain stopped on quota/auth, or an attempt that said so. */
 export function isFatalChainError(e) {
-  return e instanceof LensChainError && (FATAL_CLASSES.has(e.failureClass) || e.fatal === true);
+  // Every LensChainError is fatal by construction: runLensChain throws one only
+  // for a quota/auth class or an attempt that said fatal.
+  return e instanceof LensChainError;
 }
 
 /**

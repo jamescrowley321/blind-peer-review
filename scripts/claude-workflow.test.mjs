@@ -243,6 +243,11 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     const r = postFixture({ review: good("quoted: sk-ant-oat01-SECRET\nSECRETSECRET  SECRET") });
     assert.notEqual(r.status, 0, "posted a review holding a line-wrapped credential");
     assert.equal(r.posted, null);
+    // A stored secret with a stray trailing space or CR is still found.
+    for (const stored of ["sk-ant-oat01-SECRETSECRETSECRETSECRET ", "sk-ant-oat01-SECRETSECRETSECRETSECRET\r"]) {
+      const w = postFixture({ review: good("quoted: sk-ant-oat01-SECRETSECRET\nSECRETSECRET"), env: { SECRET_1: stored } });
+      assert.notEqual(w.status, 0, `missed a line-wrapped credential stored as ${JSON.stringify(stored)}`);
+    }
   });
 
   test("a ~/.jq the session left behind cannot pass an incomplete review (#253)", () => {
@@ -250,6 +255,16 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     const r = postFixture({ review: "## Blind peer review — PR #140\nnothing else", jqrc });
     assert.notEqual(r.status, 0, "~/.jq redefined the completeness check");
     assert.equal(r.posted, null);
+  });
+
+  test("every jq in the steps after the session runs with an empty HOME, so ~/.jq is not sourced (#253)", () => {
+    for (const name of ["Post the review", "Check a review verdict was posted", "Summarise Claude tool calls"]) {
+      const script = extractStepScript(wf, name, "run");
+      const bare = script.split("\n").filter((l) => /(^|[\s($])jq\s/.test(l) && !/^\s*#/.test(l)
+        && !/HOME=\/nonexistent (command )?jq /.test(l));
+      const wrapped = /jq\(\) \{ HOME=\/nonexistent command jq "\$@"; \}/.test(script);
+      assert.ok(wrapped || bare.length === 0, `${name}: jq runs with the session's HOME: ${bare.join(" | ")}`);
+    }
   });
 
   // Claude Code Bash rules are globs over the command text; `*` is any run of characters.

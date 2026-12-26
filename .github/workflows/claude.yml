@@ -537,7 +537,10 @@ jobs:
           # session may write only the skill's output directory
           # (.blind-peer-review/out/) and the one review file "Post the review"
           # publishes. Anything else (downloaded actions, tool caches, ~/.jq,
-          # the plugin) has no allow rule, so a headless run denies it.
+          # the plugin) has no allow rule, so a headless run denies it. Per the
+          # Claude Code permissions docs, Bash output redirections are checked
+          # against the same Edit rules; re-check both when the action's pinned
+          # Claude Code version moves.
           # The former Bash(node $CLAUDE_PLUGIN_ROOT/scripts/:*) entry is gone for two
           # reasons: the variable expanded empty so it matched nothing, and the
           # only script it aimed at (the plugin's codex dispatch) never runs in
@@ -573,7 +576,9 @@ jobs:
           #   - WebFetch, WebSearch: network.
           #   - Reads of /proc (process environments), runner credential files
           #     (.credentials*, .runner; Bash text naming .cred* or .runn* is
-          #     denied too, as /proc is), and .git/config (the action writes its token into the origin URL;
+          #     denied too, as /proc is, but like every Bash rule here that
+          #     catches only the literal spelling, not a shell glob), and
+          #     .git/config (the action writes its token into the origin URL;
           #     any Bash text naming a .git/ path is denied too, but these are
           #     text rules, so an unusual spelling of the path is not caught).
           #   - Reads of the checkout's .blind-peer-review/lenses/ and
@@ -660,10 +665,12 @@ jobs:
             # Empty lines are dropped: an empty needle would match everything.
             # The second grep reads the review with all whitespace removed, so
             # a token split across lines still matches.
+            # Both sides lose their whitespace, so a stray space or CR in a
+            # stored secret does not hide it either.
             needles=$(printf '%s\n' "$s" | grep -v '^[[:space:]]*$' || true)
-            if [ -n "$needles" ] &&
-               { grep -qFf <(printf '%s\n' "$needles") -- "$REVIEW_FILE" ||
-                 grep -qFf <(printf '%s\n' "$needles") <(tr -d '[:space:]' < "$REVIEW_FILE"); }; then
+            flat=$(printf '%s' "$s" | tr -d '[:space:]')
+            if { [ -n "$needles" ] && grep -qFf <(printf '%s\n' "$needles") -- "$REVIEW_FILE"; } ||
+               { [ -n "$flat" ] && grep -qFf <(printf '%s\n' "$flat") <(tr -d '[:space:]' < "$REVIEW_FILE"); }; then
               fail "The review file contains one of this job's credentials; refusing to post it. Its content is not echoed here."
             fi
           done
@@ -712,6 +719,9 @@ jobs:
           SINCE: ${{ steps.started.outputs.at }}
         run: |
           set -o pipefail
+          # ~/.jq is sourced into every jq program and the session ran as this
+          # user, so jq runs here with an empty HOME, as in "Post the review".
+          jq() { HOME=/nonexistent command jq "$@"; }
           # A review-comment mention may answer in its review thread, so
           # review comments count as well as the PR's own comments.
           if ! comments=$(gh api "repos/$REPO/issues/$NUMBER/comments" --paginate --jq '.[]') ||
@@ -751,6 +761,9 @@ jobs:
         env:
           EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
         run: |
+          # ~/.jq is sourced into every jq program and the session ran as this
+          # user, so jq runs here with an empty HOME, as in "Post the review".
+          jq() { HOME=/nonexistent command jq "$@"; }
           if [ -z "${EXECUTION_FILE:-}" ] || [ ! -f "$EXECUTION_FILE" ]; then
             echo "No execution file reported by the action (output was '${EXECUTION_FILE:-}')."
             exit 0

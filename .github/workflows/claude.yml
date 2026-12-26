@@ -452,8 +452,9 @@ jobs:
       # progress comment. Other mentions (questions) get neither and are
       # answered in the progress comment as before. PR number and head SHA
       # come from the event on pull_request and from the API (the staging
-      # step) on a mention. Event values arrive through env, never spliced
-      # into the script.
+      # step) on a mention, even one whose payload carries pull_request: the
+      # staged SHA is the one "Post the review" compares with the checkout.
+      # Event values arrive through env, never spliced into the script.
       - name: Build the review prompt
         id: prompt
         if: >-
@@ -463,10 +464,10 @@ jobs:
           (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude review this PR'))
         env:
           EVENT: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || steps.trusted.outputs.pr_number }}
+          PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || steps.trusted.outputs.pr_number }}
           REPO: ${{ github.repository }}
           BASE: ${{ github.event.pull_request.base.ref || steps.trusted.outputs.base_ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || steps.trusted.outputs.head_sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || steps.trusted.outputs.head_sha }}
           REVIEW_FILE: ${{ steps.trusted.outputs.review_file }}
         run: |
           set -euo pipefail
@@ -606,12 +607,17 @@ jobs:
           # session may write only the skill's output directory
           # (.blind-peer-review/out/) and the one review file "Post the review"
           # publishes. Anything else (downloaded actions, tool caches, ~/.jq,
-          # the plugin) has no allow rule, so a headless run denies a Write
-          # there. This bounds the file tools and redirections only: the
-          # granted scope-diff.mjs writes where its --out names. Per the
-          # Claude Code permissions docs, Bash output redirections are checked
-          # against the same Edit rules; re-check both when the action's pinned
-          # Claude Code version moves.
+          # the plugin) has no allow rule. That is a narrower allow list, not
+          # yet a hard boundary: the pinned action starts the session in
+          # `--permission-mode auto` (src/modes/permission-mode.ts), which also
+          # allows edits inside the workspace and sends any other call no rule
+          # covers to auto mode's safety check instead of denying it. A
+          # `--permission-mode dontAsk` here would make the allow list the
+          # whole boundary; that is left until live reviews run green again.
+          # It bounds the file tools and redirections only: the granted
+          # scope-diff.mjs writes where its --out names. Per the Claude Code
+          # permissions docs, Bash output redirections are checked against the
+          # same Edit rules; re-check all of this when the pin moves.
           # The former Bash(node $CLAUDE_PLUGIN_ROOT/scripts/:*) entry is gone for two
           # reasons: the variable expanded empty so it matched nothing, and the
           # only script it aimed at (the plugin's codex dispatch) never runs in
@@ -712,10 +718,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || steps.trusted.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || steps.trusted.outputs.head_sha }}
+          PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || steps.trusted.outputs.pr_number }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || steps.trusted.outputs.head_sha }}
           REVIEW_FILE: ${{ steps.trusted.outputs.review_file }}
           TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+          EVENT: ${{ github.event_name }}
           SECRET_1: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           SECRET_2: ${{ github.token }}
           SECRET_3: ${{ steps.claude.outputs.github_token }}
@@ -724,6 +731,15 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           # An empty SHA would satisfy the completeness check's contains().
           [[ "$PR_NUMBER" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "No valid PR number or head SHA for this review; nothing was posted."
+          # On a mention the action checked out the PR branch after the inputs
+          # were staged; a push in between means the session reviewed another
+          # commit than the one the review names. (A pull_request run checks
+          # out the merge commit, so its HEAD is not the head SHA.) The
+          # session cannot move HEAD: .git/ is denied to it.
+          if [ "$EVENT" != pull_request ]; then
+            reviewed=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+            [ "$reviewed" = "$HEAD_SHA" ] || fail "The PR moved to $reviewed after $HEAD_SHA was staged; nothing was posted. Ask for the review again."
+          fi
           dir=$(dirname -- "$REVIEW_FILE")
           [ -e "$REVIEW_FILE" ] || fail "The session wrote no review to $REVIEW_FILE, so nothing was posted."
           if [ -L "$dir" ] || [ -L "$REVIEW_FILE" ] || [ ! -f "$REVIEW_FILE" ] ||

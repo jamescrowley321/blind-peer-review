@@ -130,7 +130,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
       cwd: dir,
       env: {
         PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, REPO: "acme/widget", PR_NUMBER: "14", HEAD_SHA: HEAD,
-        REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x",
+        REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x", EVENT: "pull_request",
         SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "ghs_jobtoken000000000000000000000000000", SECRET_3: "",
         ...env,
       },
@@ -247,6 +247,33 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     for (const stored of ["sk-ant-oat01-SECRETSECRETSECRETSECRET ", "sk-ant-oat01-SECRETSECRETSECRETSECRET\r"]) {
       const w = postFixture({ review: good("quoted: sk-ant-oat01-SECRETSECRET\nSECRETSECRET"), env: { SECRET_1: stored } });
       assert.notEqual(w.status, 0, `missed a line-wrapped credential stored as ${JSON.stringify(stored)}`);
+    }
+  });
+
+  test("an empty PR number or head SHA refuses the post (an empty SHA would pass the completeness check)", () => {
+    for (const env of [{ HEAD_SHA: "" }, { PR_NUMBER: "" }]) {
+      const r = postFixture({ review: good(), env });
+      assert.notEqual(r.status, 0, `posted with ${JSON.stringify(env)}`);
+      assert.equal(r.posted, null);
+    }
+  });
+
+  test("a mention review is posted only if the checkout is still the head SHA it names", () => {
+    const dir = scratch();
+    try {
+      execFileSync("git", ["init", "-q", dir]);
+      execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+      const sha = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      const at = (s) => good().replace(HEAD, s);
+      const ok = postFixture({ review: at(sha), env: { EVENT: "issue_comment", HEAD_SHA: sha, GITHUB_WORKSPACE: dir, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      const moved = postFixture({ review: good(), env: { EVENT: "issue_comment", GITHUB_WORKSPACE: dir, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      assert.notEqual(moved.status, 0, "posted a review naming a commit other than the checkout's");
+      assert.equal(moved.posted, null);
+      // A pull_request run checks out the merge commit, so it is not compared.
+      assert.equal(postFixture({ review: good(), env: { EVENT: "pull_request", GITHUB_WORKSPACE: dir } }).status, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -474,8 +501,10 @@ describe("claude.yml: a review-request mention is written to the fixed file and 
   test("PR number and head SHA come from the staging step's API lookup when the event has no pull_request", () => {
     for (const re of [/^name: Build the review prompt\n/, /^name: Post the review\n/]) {
       const h = header(stepBlock(re));
-      assert.match(h, /PR_NUMBER: \$\{\{ github\.event\.pull_request\.number \|\| steps\.trusted\.outputs\.pr_number \}\}/);
-      assert.match(h, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| steps\.trusted\.outputs\.head_sha \}\}/);
+      // Only a pull_request event takes them from the payload: a review event
+      // carries pull_request too, but its SHA may be older than the staged one.
+      assert.match(h, /PR_NUMBER: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.number \|\| steps\.trusted\.outputs\.pr_number \}\}/);
+      assert.match(h, /HEAD_SHA: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.sha \|\| steps\.trusted\.outputs\.head_sha \}\}/);
     }
   });
 

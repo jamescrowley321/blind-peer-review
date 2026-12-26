@@ -895,7 +895,15 @@ action cannot loop over, so `action.yml` unrolls the chain:
    the chain. Its 404 (a model unavailable to the account) skips the agent run
    for that model and moves on. So does any non-success when
    `require_successful_probe` is true, or a routing floor the probe cannot
-   verify for that model. Each attempt has its own `submit_findings` file.
+   verify for that model. `require_successful_probe` must be exactly `true` or
+   `false`: a typo such as `True` or `yes` fails the step instead of meaning
+   non-strict. A provider check that crashes stops the chain at any attempt;
+   its validate step does not run, so the crash is never read as `unknown` and
+   moved past. Each attempt has its own `submit_findings` file, and its
+   provider check removes that file before the agent can run, so nothing
+   written there earlier in the job is read as this attempt's review. When the
+   last attempt failed for a standing reason (a 404, or a routing floor the
+   check could not verify), the failure says a re-run will not help.
 4. **Post the lens review** replays the recorded attempts through
    `runLensChain` and `lensOutcome` (`scripts/ci-chain.mjs`), so CI follows the
    local runners' rules, and posts **one** review for the final outcome. A

@@ -340,6 +340,17 @@ describe("posting the final outcome (runChainPost)", () => {
     assert.doesNotMatch(core.failed, /Re-run this job to retry/);
   });
 
+  test("a routing floor the provider check could not verify does not advise a re-run (#252 review)", async () => {
+    const { core, calls } = await post([rec(1, "m/one", { probeClass: "provider_error", probeKind: "routing", env: envFor("") })], { chain: ["m/one"] });
+    assert.equal(calls.createReview.length, 0);
+    assert.match(core.failed, /routing floor.*could not be verified/);
+    assert.match(core.failed, /Re-running will not help/);
+    assert.doesNotMatch(core.failed, /Re-run this job to retry/);
+    // A transient last failure still advises a re-run.
+    const transient = await post([rec(1, "m/one", { env: envFor(""), sessionText: session("error", "timed out") })], { chain: ["m/one"] });
+    assert.match(transient.core.failed, /Re-run this job to retry/);
+  });
+
   test("the PR's files cannot be read: a carried BLOCK is still posted, every MUST FIX kept", async () => {
     const d = tmp();
     try {
@@ -590,6 +601,7 @@ function simulate(scenario, { model = "m/one", models = '["m/one","m/two","m/thr
       chain.attempted.forEach((x, i) => { outputs.chain[`model_${i + 1}`] = x; });
       for (let i = chain.attempted.length; i < 3; i++) outputs.chain[`model_${i + 1}`] = "";
     } else if (m && m[1] === "probe") {
+      if (scenario[m[2]]?.probeCrashes) { outcomes[s.id] = "failure"; failed = true; outputs[s.id] = {}; continue; }
       const c = scenario[m[2]]?.probe ?? "ok";
       outputs[s.id] = { class: c, run: ["ok"].includes(c) ? "true" : "false" };
     } else if (m && m[1] === "pi") {
@@ -600,7 +612,8 @@ function simulate(scenario, { model = "m/one", models = '["m/one","m/two","m/thr
     } else if (m && m[1] === "validate") {
       const n = Number(m[2]);
       const r = judgeAttempt({ attempt: n, limit: chain.limit, model: chain.attempted[n - 1],
-        probeClass: outputs[`probe_${n}`]?.class, piOutcome: outcomes[`pi_${n}`], sessionText: scenario[n]?.session ?? "",
+        // As the CLI reads it: an unset PROBE_CLASS is "unknown".
+        probeClass: outputs[`probe_${n}`]?.class || "unknown", piOutcome: outcomes[`pi_${n}`], sessionText: scenario[n]?.session ?? "",
         env: envFor(outputs[`pi_${n}`]?.response ?? "") });
       outputs[s.id] = { class: r.class, advance: r.advance ? "true" : "false" };
     }
@@ -634,6 +647,14 @@ describe("action.yml gating (the shipped if: expressions, evaluated)", () => {
       assert.deepEqual(attemptSteps(simulate({ 1: { response: "x", session: session() }, 2: { probe: c } })),
         ["probe_1", "pi_1", "validate_1", "probe_2", "validate_2"], c);
     }
+  });
+
+  test("a crashed provider check stops the chain at every attempt, not only the first (#252 review)", () => {
+    assert.deepEqual(attemptSteps(simulate({ 1: { probeCrashes: true } })), ["probe_1"]);
+    assert.deepEqual(attemptSteps(simulate({ 1: { response: "x", session: session() }, 2: { probeCrashes: true } })),
+      ["probe_1", "pi_1", "validate_1", "probe_2"], "attempt 2's crash is not judged as unknown and advanced past");
+    assert.deepEqual(attemptSteps(simulate({ 1: { response: "x", session: session() }, 2: { response: "x", session: session() }, 3: { probeCrashes: true } })),
+      ["probe_1", "pi_1", "validate_1", "probe_2", "pi_2", "validate_2", "probe_3"]);
   });
 
   test("a chain of one runs one attempt, however it fails", () => {
@@ -670,6 +691,21 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
 
   test("every uses: in action.yml is pinned to a full commit SHA", () => {
     for (const s of steps.filter((x) => x.uses)) assert.match(s.uses, /@[0-9a-f]{40}(\s|$)/, s.name);
+  });
+
+  test("every validate step is gated on its own provider check having succeeded", () => {
+    for (const n of [1, 2, 3]) assert.match(byId[`validate_${n}`].if, new RegExp(`steps\\.probe_${n}\\.outcome == 'success'`), `validate_${n}`);
+  });
+
+  test("each attempt's provider check clears that attempt's findings file, before its agent runs", () => {
+    for (const n of [1, 2, 3]) {
+      assert.equal(byId[`probe_${n}`].env.FINDINGS_PATH, byId[`pi_${n}`].env.ADVERSARIAL_FINDINGS_PATH, `probe_${n}`);
+    }
+  });
+
+  test("the ledger step is given the chain's attempt limit", () => {
+    const ledger = steps.find((s) => s.name === "Record attempt ledger");
+    assert.equal(ledger.env.LIMIT, "${{ steps.chain.outputs.limit }}");
   });
 
   test("attempt N+1 is gated on attempt N's validated advance output", () => {
@@ -728,5 +764,53 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
   test("the example caller passes the matrix entry's chain to mode=lens", () => {
     const example = readFileSync(join(ROOT, "examples", "caller-workflow.yml"), "utf8");
     assert.match(example, /^\s+models: \$\{\{ toJSON\(matrix\.models\) \}\}\s*$/m);
+  });
+});
+
+// ── provider-check.mjs in a chain (PROBE_CHAIN=true), offline ────────────────
+
+describe("provider-check.mjs in a fallback-chain attempt", () => {
+  const PROBE = join(ROOT, "scripts", "provider-check.mjs");
+  // No OPENROUTER_API_KEY: the check stops before any network call.
+  const run = (env) => {
+    const d = tmp();
+    const out = join(d, "out");
+    writeFileSync(out, "");
+    const r = spawnSync(process.execPath, [PROBE], { encoding: "utf8",
+      env: { PATH: process.env.PATH, PROBE_CHAIN: "true", LENS_MODEL: "m/one", GITHUB_OUTPUT: out, ...env(d) } });
+    const outputs = Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").filter(Boolean).map((l) => l.split("=")));
+    rmSync(d, { recursive: true, force: true });
+    return { ...r, outputs };
+  };
+
+  test("require_successful_probe must be exactly true or false: a typo fails the step, it is never non-strict", () => {
+    for (const v of ["True", "yes", "1", "TRUE", " true", "on"]) {
+      const r = run(() => ({ REQUIRE_SUCCESSFUL_PROBE: v }));
+      assert.notEqual(r.status, 0, v);
+      assert.match(r.stdout + r.stderr, /require_successful_probe must be true or false/, v);
+      assert.notEqual(r.outputs.run, "true", `${v}: the agent must not run`);
+    }
+    for (const v of ["true", "false", ""]) {
+      const r = run(() => ({ REQUIRE_SUCCESSFUL_PROBE: v }));
+      assert.equal(r.status, 0, `${v}: ${r.stdout}${r.stderr}`);
+      assert.equal(r.outputs.class, "auth", "then the missing key is reported as before");
+    }
+  });
+
+  test("the attempt's findings file is removed before anything else, so no earlier write can be read as this attempt's", () => {
+    const d = tmp();
+    try {
+      const f = join(d, "adversarial-findings-2.json");
+      writeFileSync(f, review([must()]));
+      const r = run(() => ({ FINDINGS_PATH: f }));
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(existsSync(f), false);
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("a findings path that cannot be cleared fails the step", () => {
+    const r = run((d) => ({ FINDINGS_PATH: d }));
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout + r.stderr, /findings file/);
   });
 });

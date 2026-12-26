@@ -88,20 +88,27 @@ const quiet = { info() {}, warning() {} };
  * @param {number} a.limit            attempts this job may make
  * @param {string} a.model            the model this attempt asked for
  * @param {string} [a.probeClass]     the provider check's class; anything but "ok" means pi did not run
+ * @param {string} [a.probeKind]      the provider check's kind: "routing" when this model's routing
+ *                                    floor could not be verified (a configuration error)
  * @param {string} [a.piOutcome]      steps.pi_N.outcome
  * @param {string} [a.sessionText]    the attempt's pi session JSONL
  * @param {object} a.env              LENS_NAME, LENS_HEADING, AGENT_RESPONSE, AGENT_SUCCESS, FINDINGS_PATH for parseAgentReview
  * @returns {{attempt, model, class, advance: boolean, review?: {summary, findings}, carried: object[], leads: object[], why?: string, ledger: object}}
  */
-export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeStatus = "", piOutcome = "", sessionText = "", durationSeconds = "", env, core = quiet }) {
+export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeStatus = "", probeKind = "", piOutcome = "", sessionText = "", durationSeconds = "", env, core = quiet }) {
   const usage = usageFromPiSession(sessionText);
   const raw = String(durationSeconds ?? "").trim();
   const seconds = raw ? Number(raw) : NaN;
   const elapsedMs = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
-  let cls, review, why, carried = [], leads = [];
+  let cls, review, why, carried = [], leads = [], permanent = false;
   if (probeClass && probeClass !== "ok") {
     cls = FAILURE_CLASSES.includes(probeClass) ? probeClass : "unknown";
-    why = `the provider check failed (${cls}${probeStatus === "404" ? ": the model is unavailable to this account (404)" : ""}), so the agent did not run`;
+    // Both are this account's or this config's state, not a passing fault:
+    // the same attempt fails the same way on a re-run.
+    permanent = probeStatus === "404" || probeKind === "routing";
+    const detail = probeStatus === "404" ? ": the model is unavailable to this account (404)"
+      : probeKind === "routing" ? ": the model's routing floor in models_config could not be verified" : "";
+    why = `the provider check failed (${cls}${detail}), so the agent did not run`;
   } else {
     const got = parseAgentReview({ core, env });
     if (got.ok) {
@@ -122,7 +129,7 @@ export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeSt
   }
   const advance = cls !== "ok" && ADVANCE_CLASSES.has(cls) && attempt < limit;
   return {
-    attempt, model, class: cls, advance, ...(review ? { review } : {}), carried, leads, ...(why ? { why } : {}),
+    attempt, model, class: cls, advance, ...(review ? { review } : {}), carried, leads, ...(why ? { why } : {}), ...(permanent ? { permanent } : {}),
     ledger: { requestedModel: model, usage, elapsedMs, outcome: cls },
   };
 }
@@ -138,9 +145,9 @@ export async function replayChain(records, { chain, limit }) {
   const models = chain && chain.length ? chain : records.map((r) => r.model);
   const attempt = async (model, n) => {
     const r = byN.get(n);
-    if (!r || r.model !== model) return { ok: false, class: "unknown", stop: true, why: `attempt ${n} was not recorded` };
+    if (!r || r.model !== model) return { ok: false, class: "unknown", stop: true, why: `attempt ${n} was not recorded: a step of that attempt failed before it was judged (see its log)` };
     if (r.class === "ok") return { ok: true, value: r.review };
-    return { ok: false, class: r.class, carried: r.carried, why: r.why };
+    return { ok: false, class: r.class, carried: r.carried, why: r.why, permanent: Boolean(r.permanent) };
   };
   try {
     return await runLensChain({ chain: models, maxAttempts: limit || models.length, attempt });
@@ -244,7 +251,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       if (!model) throw new Error(`attempt ${attempt} has no model`);
       const rec = judgeAttempt({
         attempt, limit: Number.isSafeInteger(limit) ? limit : attempt, model,
-        probeClass: env.PROBE_CLASS || "unknown", probeStatus: /^\d{3}$/.test(env.PROBE_STATUS || "") ? env.PROBE_STATUS : "", piOutcome: env.PI_OUTCOME,
+        probeClass: env.PROBE_CLASS || "unknown", probeStatus: /^\d{3}$/.test(env.PROBE_STATUS || "") ? env.PROBE_STATUS : "",
+        probeKind: env.PROBE_KIND === "routing" ? "routing" : "", piOutcome: env.PI_OUTCOME,
         sessionText: readSession(env.SESSION_JSONL_PATH), durationSeconds: env.DURATION_SECONDS,
         env, core: actionsCore,
       });

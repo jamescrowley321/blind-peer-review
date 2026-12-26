@@ -71,7 +71,7 @@ export async function probe({ model, key, provider = "openrouter", modelsConfig 
       routing = active?.compat?.openRouterRouting;
     }
   } catch {
-    return { ok: false, fatal: true, reason: "provider routing configuration could not be verified" };
+    return { ok: false, fatal: true, routing: true, reason: "provider routing configuration could not be verified" };
   }
   const maxTokens = requestBudget(model);
   if (!maxTokens) return { ok: false, fatal: false, reason: "the model has no verified output budget in the pinned SDK snapshot — affordability was not checked" };
@@ -181,15 +181,32 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   // the "Validate lens output" step classifies the attempt and the chain
   // decides whether the next model runs. The step never fails the job.
   if (process.env.PROBE_CHAIN === "true") {
-    const { appendFileSync } = await import("node:fs");
+    const { appendFileSync, rmSync } = await import("node:fs");
     const out = (name, value) => { if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`); };
+    // This attempt's findings file, cleared before its agent can run: nothing
+    // an earlier attempt (or step) wrote there is read as this attempt's
+    // review. A path that cannot be cleared fails the step, and the chain.
+    if (process.env.FINDINGS_PATH) {
+      try { rmSync(process.env.FINDINGS_PATH, { force: true }); }
+      catch (e) {
+        console.log(`::error::provider-check: the findings file could not be cleared (${e.code || "error"}); the agent does not run.`);
+        process.exit(1);
+      }
+    }
+    // Strict, as outside a chain: a typo (True, yes, 1) must not quietly mean
+    // non-strict. The step fails, so no attempt runs on a misread setting.
+    const strictRaw = process.env.REQUIRE_SUCCESSFUL_PROBE || "false";
+    if (!["true", "false"].includes(strictRaw)) {
+      console.log("::error::provider-check: require_successful_probe must be true or false");
+      process.exit(3);
+    }
     const key = process.env.OPENROUTER_API_KEY;
     if (!key || !model) {
       console.log(`::error::provider-check: ${!key ? "OPENROUTER_API_KEY" : "LENS_MODEL"} is not set`);
       out("class", !key ? "auth" : "unknown"); out("run", "false");
       process.exit(0);
     }
-    const strict = process.env.REQUIRE_SUCCESSFUL_PROBE === "true";
+    const strict = strictRaw === "true";
     const r = await probe({ model, key, provider: process.env.LENS_PROVIDER || "openrouter",
       modelsConfig: process.env.MODELS_CONFIG || "",
       allowUnflooredModel: process.env.ALLOW_UNFLOORED_MODEL === "true" });
@@ -200,6 +217,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     else console.log(`::error::Provider unavailable for "${model}": ${r.reason}. No model can run, so the chain stops; this is NOT a review result.`);
     out("class", c.class); out("run", c.run ? "true" : "false");
     out("status", Number.isInteger(r.status) ? String(r.status) : "");
+    // A routing floor that could not be verified is a configuration error:
+    // the post step must not advise a re-run for it.
+    out("kind", r.routing ? "routing" : "");
     process.exit(0);
   }
   const key = process.env.OPENROUTER_API_KEY;

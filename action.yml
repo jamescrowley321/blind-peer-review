@@ -441,6 +441,9 @@ runs:
         OPENROUTER_API_KEY: ${{ inputs.api_key }}
         LENS_MODEL: ${{ steps.chain.outputs.model_1 }}
         PROBE_CHAIN: 'true'
+        # Removed before this attempt's agent runs, so nothing written to it
+        # earlier in the job can be read as this attempt's review.
+        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-1.json
         LENS_PROVIDER: ${{ inputs.provider }}
         REQUIRE_SUCCESSFUL_PROBE: ${{ inputs.require_successful_probe }}
         # The same preset-resolved config the models.json step writes, so a
@@ -480,6 +483,10 @@ runs:
         # attacker-reachable write target. One file per attempt.
         ADVERSARIAL_FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-1.json
 
+    # A validate step runs only when its provider check succeeded. A check
+    #    that crashed set no class, which would otherwise read as `unknown`
+    #    and move the chain on; this way a crash stops the chain at any
+    #    attempt, and the post step reports the attempt as not recorded.
     - name: Validate lens output (attempt 1)
       id: validate_1
       if: inputs.mode == 'lens' && !cancelled() && steps.probe_1.outcome == 'success'
@@ -491,6 +498,7 @@ runs:
         MODEL: ${{ steps.chain.outputs.model_1 }}
         PROBE_CLASS: ${{ steps.probe_1.outputs.class }}
         PROBE_STATUS: ${{ steps.probe_1.outputs.status }}
+        PROBE_KIND: ${{ steps.probe_1.outputs.kind }}
         PI_OUTCOME: ${{ steps.pi_1.outcome }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}
@@ -510,6 +518,7 @@ runs:
         OPENROUTER_API_KEY: ${{ inputs.api_key }}
         LENS_MODEL: ${{ steps.chain.outputs.model_2 }}
         PROBE_CHAIN: 'true'
+        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-2.json
         LENS_PROVIDER: ${{ inputs.provider }}
         REQUIRE_SUCCESSFUL_PROBE: ${{ inputs.require_successful_probe }}
         MODELS_CONFIG: ${{ env.EFFECTIVE_MODELS_CONFIG }}
@@ -540,7 +549,7 @@ runs:
 
     - name: Validate lens output (attempt 2)
       id: validate_2
-      if: inputs.mode == 'lens' && !cancelled() && steps.validate_1.outputs.advance == 'true'
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_1.outputs.advance == 'true' && steps.probe_2.outcome == 'success'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -549,6 +558,7 @@ runs:
         MODEL: ${{ steps.chain.outputs.model_2 }}
         PROBE_CLASS: ${{ steps.probe_2.outputs.class }}
         PROBE_STATUS: ${{ steps.probe_2.outputs.status }}
+        PROBE_KIND: ${{ steps.probe_2.outputs.kind }}
         PI_OUTCOME: ${{ steps.pi_2.outcome }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}
@@ -568,6 +578,7 @@ runs:
         OPENROUTER_API_KEY: ${{ inputs.api_key }}
         LENS_MODEL: ${{ steps.chain.outputs.model_3 }}
         PROBE_CHAIN: 'true'
+        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-3.json
         LENS_PROVIDER: ${{ inputs.provider }}
         REQUIRE_SUCCESSFUL_PROBE: ${{ inputs.require_successful_probe }}
         MODELS_CONFIG: ${{ env.EFFECTIVE_MODELS_CONFIG }}
@@ -598,7 +609,7 @@ runs:
 
     - name: Validate lens output (attempt 3)
       id: validate_3
-      if: inputs.mode == 'lens' && !cancelled() && steps.validate_2.outputs.advance == 'true'
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_2.outputs.advance == 'true' && steps.probe_3.outcome == 'success'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -607,6 +618,7 @@ runs:
         MODEL: ${{ steps.chain.outputs.model_3 }}
         PROBE_CLASS: ${{ steps.probe_3.outputs.class }}
         PROBE_STATUS: ${{ steps.probe_3.outputs.status }}
+        PROBE_KIND: ${{ steps.probe_3.outputs.kind }}
         PI_OUTCOME: ${{ steps.pi_3.outcome }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}
@@ -665,6 +677,8 @@ runs:
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         MODEL: ${{ steps.chain.outputs.model_1 }}
         CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+        # The attempts this chain may make, for "attempt 2 of 3" in a fallback label.
+        LIMIT: ${{ steps.chain.outputs.limit }}
         SESSION_JSONL_PATH: ${{ steps.pi_1.outputs.session_jsonl_path }}
         DURATION_SECONDS: ${{ steps.pi_1.outputs.duration_seconds }}
         PI_OUTCOME: ${{ steps.pi_1.outcome }}

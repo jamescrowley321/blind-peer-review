@@ -648,6 +648,19 @@ the same round and the same account that rejected other models with
 ZDR endpoint remains, OpenRouter returns a 404 and the lens fails rather than
 routing to a retaining one.
 
+**Live probe, 2026-12-26.** One request per model with
+`provider: { zdr: true, data_collection: "deny" }` and `max_tokens: 16`:
+
+| Model | HTTP | Served by | Outcome |
+|---|---|---|---|
+| `google/gemini-3.8-flash` | **404** | — | `No endpoints found matching your data policy (Zero data retention)` |
+| `z-ai/glm-5.2` | 200 | DeepInfra | served |
+
+So **`gemini-3.8-flash` has no ZDR endpoint as of 2026-12-26**, whatever served
+it in September. With these floors, every lens assigned to it fails with a 404.
+That covers all of `zdr-strict` and three lenses of `budget`. Neither preset
+is usable as shipped until this is resolved.
+
 **Not shipped, and why:**
 
 - `multi-family` (lenses spread over 3 or more provider families). Only two

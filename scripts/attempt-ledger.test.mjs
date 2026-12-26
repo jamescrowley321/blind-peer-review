@@ -20,16 +20,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, chmodSync, statSync, realpathSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, isAbsolute } from "node:path";
 import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { makeCore, makeGithub, makeContext, botReview, HEAD_SHA } from "../evals/lib/harness.mjs";
 
 const require = createRequire(import.meta.url);
 const ledgerTools = require("./attempt-ledger.cjs");
-const { OUTCOMES, COST_SOURCES, usageFromPiSession, outcomeFromPiSession, readPiSessionDir, createLedger, normalizeAttempt, summarizeLedger, readLedgerDir } = ledgerTools;
+const { OUTCOMES, COST_SOURCES, usageFromPiSession, outcomeFromPiSession, readPiSessionDir, createLedger, normalizeAttempt, summarizeLedger, readLedgerDir, privateSessionDir } = ledgerTools;
 const { buildReport, renderReport, renderReview } = require("./findings-report.cjs");
 const { FAILURE_CLASSES } = require("./reviewer-failure.cjs");
 const gate = require("./gate.cjs");
@@ -216,13 +216,20 @@ function gitRepo(t) {
 }
 
 // A stub pi that writes a session file where --session-dir says, then prints the review.
-function stubPi(path, session, review, { exit = 0 } = {}) {
+// With `record`, it also writes { dir, mode } of its --session-dir there; with
+// `unreadable`, the session file it writes cannot be read back.
+function stubPi(path, session, review, { exit = 0, record = null, unreadable = false } = {}) {
   writeFileSync(path, `#!/usr/bin/env node
 const fs = require("node:fs"), p = require("node:path");
 const a = process.argv.slice(2), i = a.indexOf("--session-dir");
 process.stdin.resume();
 process.stdin.on("end", () => {
-  if (i !== -1 && ${JSON.stringify(session)}) fs.writeFileSync(p.join(a[i + 1], "2026-12-26T00-00-00-000Z_0000.jsonl"), ${JSON.stringify(session)});
+  if (${JSON.stringify(record)}) fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(i === -1 ? null : { dir: a[i + 1], mode: fs.statSync(a[i + 1]).mode & 0o777 }));
+  if (i !== -1 && ${JSON.stringify(session)}) {
+    const f = p.join(a[i + 1], "2026-12-26T00-00-00-000Z_0000.jsonl");
+    fs.writeFileSync(f, ${JSON.stringify(session)});
+    if (${unreadable}) fs.chmodSync(f, 0);
+  }
   if (${exit}) { process.stderr.write("RAW_PROVIDER_SENTINEL 429 Too Many Requests"); process.exit(${exit}); }
   process.stdout.write(${JSON.stringify(review)});
 });
@@ -289,7 +296,7 @@ test("dispatch: the ledger is in review-summary.json for a pi reviewer", (t) => 
 
 // ── CI: lens job → artifact → gate ──
 
-function lensStep(t, { session, postOutcome = "success", piOutcome = "success", lens = "red_team", name = "Red Team", sha = HEAD_SHA } = {}) {
+function lensStep(t, { session, postOutcome = "success", piOutcome = "success", lens = "red_team", name = "Red Team", sha = HEAD_SHA, duration = "12.5" } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), "bpr-ledger-ci-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   const sessionPath = join(tmp, "session.jsonl");
@@ -300,7 +307,7 @@ function lensStep(t, { session, postOutcome = "success", piOutcome = "success", 
   const ledgerDir = join(tmp, "ledger");
   return { core, ledgerDir, tmp, get summary() { return summary; }, run: () => ledgerTools.run({ core, github: {}, context: makeContext(), env: {
     LENS_KEY: lens, LENS_NAME: name, MODEL: REQUESTED, SESSION_JSONL_PATH: session == null ? "" : sessionPath, POST_OUTCOME: postOutcome, PI_OUTCOME: piOutcome,
-    DURATION_SECONDS: "12.5", HEAD_SHA: sha, LEDGER_DIR: ledgerDir } }) };
+    DURATION_SECONDS: duration, HEAD_SHA: sha, LEDGER_DIR: ledgerDir } }) };
 }
 
 test("CI lens step writes a sanitized ledger file and a collapsed table to the job summary", async (t) => {
@@ -341,18 +348,55 @@ test("gate: a ledger artifact names why a missing lens failed, and shows the led
   const err = assistant({ stopReason: "error", errorMessage: "429 rate limited", u: usage({ fromProvider: false, total: 0, input: 0, output: 0 }) });
   const step = lensStep(t, { session: jsonl(header, user, err), postOutcome: "failure", piOutcome: "failure" });
   await step.run();
+  // The gate downloads each artifact into its own directory, named for its lens.
+  const downloaded = join(step.tmp, "downloaded");
+  artifact(downloaded, "red_team", readFileSync(join(step.ledgerDir, "red_team.json"), "utf8"));
   // A stale artifact for another commit, and a hostile file, are both ignored.
-  writeFileSync(join(step.ledgerDir, "stale.json"), JSON.stringify({ version: 1, headSha: "0".repeat(40), attempts: [{ lens: "security", lensName: "Security Review", outcome: "quota" }] }));
-  writeFileSync(join(step.ledgerDir, "junk.json"), "{not json");
+  artifact(downloaded, "security", JSON.stringify({ version: 1, headSha: "0".repeat(40), attempts: [{ lens: "security", lensName: "Security Review", outcome: "quota" }] }));
+  writeFileSync(join(downloaded, "junk.json"), "{not json");
   const core = makeCore();
   let summary = "";
   core.summary = { addRaw: (v) => { summary += v; return core.summary; }, write: async () => {} };
   const review = botReview({ lens: "Security Review", body: renderReview("Security Review", "s", []) });
-  await gate.run({ core, github: makeGithub({ reviews: [review] }), context: makeContext(), env: { EXPECTED: "Security Review|Red Team", PR_NUMBER: "42", LEDGER_DIR: step.ledgerDir } });
+  await gate.run({ core, github: makeGithub({ reviews: [review] }), context: makeContext(), env: { EXPECTED: "Security Review|Red Team", PR_NUMBER: "42", LEDGER_DIR: downloaded } });
   assert.match(core.failed, /Missing well-formed review from: Red Team/, "the ledger is display-only; the gate still fails");
   assert.match(summary, /\| Red Team \| rate\\_limit \|/);
   assert.match(summary, /Attempt ledger: 1 attempt/);
   assert.doesNotMatch(summary, /quota/);
+});
+
+// One downloaded artifact: <dir>/bpr-attempt-ledger-<artifactLens>/<file>.json.
+function artifact(dir, artifactLens, body, file = artifactLens) {
+  mkdirSync(join(dir, `bpr-attempt-ledger-${artifactLens}`), { recursive: true });
+  writeFileSync(join(dir, `bpr-attempt-ledger-${artifactLens}`, `${file}.json`), body);
+}
+
+test("gate: a ledger artifact counts only for its own lens", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bpr-ledger-bind-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const doc = (attempts) => JSON.stringify({ version: 1, headSha: HEAD_SHA, attempts });
+  // Red Team's artifact claims an attempt for Security Review: dropped.
+  artifact(dir, "red_team", doc([{ lens: "security", lensName: "Security Review", outcome: "quota" }, { lens: "red_team", lensName: "Security Review", outcome: "auth" }]));
+  // An artifact under another name carrying a lens's file: ignored.
+  artifact(dir, "evil", doc([{ lens: "cold_read", lensName: "Cold Read", outcome: "timeout" }]), "cold_read");
+  // An artifact whose file does not match its artifact name: ignored.
+  artifact(dir, "edge_case", doc([{ lens: "cold_read", lensName: "Cold Read", outcome: "timeout" }]), "cold_read");
+  const lenses = new Map([["red_team", "Red Team"], ["security", "Security Review"], ["cold_read", "Cold Read"], ["edge_case", "Edge Cases"]]);
+  const rows = readLedgerDir(dir, { headSha: HEAD_SHA, lenses });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].lens, "red_team");
+  assert.equal(rows[0].lensName, "Red Team", "the lens name comes from the trusted lens list, not the artifact");
+  assert.equal(rows[0].outcome, "auth");
+  assert.deepEqual(readLedgerDir(dir, { headSha: HEAD_SHA }), [], "with no lens list nothing is trusted");
+
+  const core = makeCore();
+  let summary = "";
+  core.summary = { addRaw: (v) => { summary += v; return core.summary; }, write: async () => {} };
+  await gate.run({ core, github: makeGithub({ reviews: [] }), context: makeContext(), env: { EXPECTED: "Security Review|Red Team|Cold Read", PR_NUMBER: "42", LEDGER_DIR: dir } });
+  assert.match(summary, /\| Red Team \| auth \|/);
+  assert.match(summary, /\| Security Review \| unknown \|/);
+  assert.match(summary, /\| Cold Read \| unknown \|/);
+  assert.doesNotMatch(summary, /quota|timeout \|/);
 });
 
 test("gate: no ledger directory changes nothing", async () => {
@@ -397,4 +441,114 @@ test("dispatch's pi argv persists the session only into the private dir it is gi
   assert.ok(!withDir.includes("--no-session"));
   const [, without] = reviewerArgv({ reviewer: "pi", model: "m" }, {});
   assert.ok(without.includes("--no-session") && !without.includes("--session-dir"));
+});
+
+// ── review findings on #235 ──
+
+test("a blank or missing pi duration is unknown, never 0 ms", async (t) => {
+  for (const duration of ["", "  ", null]) {
+    const step = lensStep(t, { session: jsonl(header, user, assistant()), duration });
+    await step.run();
+    const [a] = JSON.parse(readFileSync(join(step.ledgerDir, "red_team.json"), "utf8")).attempts;
+    assert.equal(a.elapsedMs, null, `duration ${JSON.stringify(duration)}`);
+    assert.match(step.summary, /\| unknown \| [^|]+ \| reported \|/);
+    assert.doesNotMatch(step.summary, /\b0 ms/);
+  }
+});
+
+test("a provider-prefixed, thinking-suffixed or partial model is not a served-model mismatch", () => {
+  const served = "z-ai/glm-5.2";
+  const same = (requestedModel, extra = {}) => normalizeAttempt({ requestedModel, servedModel: served, provider: "openrouter", ...extra }).mismatch;
+  assert.equal(same("z-ai/glm-5.2"), false);
+  assert.equal(same("openrouter/z-ai/glm-5.2"), false, "provider prefix");
+  assert.equal(same("z-ai/glm-5.2:high"), false, "thinking suffix");
+  assert.equal(same("openrouter/z-ai/glm-5.2:medium"), false, "both");
+  assert.equal(same("Z-AI/GLM-5.2"), false, "case");
+  assert.equal(same("glm-5.2"), false, "a partial pattern pi resolved");
+  // Real routing is still flagged.
+  assert.equal(same("deepseek/deepseek-v4-flash"), true);
+  assert.equal(same("openrouter/deepseek/deepseek-v4-flash"), true);
+  assert.equal(same("deepseek"), true, "a partial that the served model does not contain");
+  // A different provider's prefix is not stripped.
+  assert.equal(same("anthropic/z-ai/glm-5.2"), true);
+  // A glob cannot be judged.
+  assert.equal(same("*glm*"), null);
+});
+
+test("readPiSessionDir degrades to null when the session cannot be read", { skip: process.getuid?.() === 0 && "root can read mode-0 files" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bpr-ledger-unreadable-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "s.jsonl");
+  writeFileSync(f, jsonl(header, user, assistant()));
+  chmodSync(f, 0);
+  assert.equal(readPiSessionDir(dir), null);
+  assert.equal(readPiSessionDir(join(dir, "missing")), null);
+});
+
+test("privateSessionDir is a 0700 temp dir outside the repo, and refuses one inside it", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "bpr-ledger-repo-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const dir = privateSessionDir(repo);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.ok(dir && !isInside(realpathSync(repo), realpathSync(dir)), dir);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  // A TMPDIR inside the reviewed repo would put the session where lenses can read it.
+  assert.equal(privateSessionDir(repo, { tmp: join(repo, "tmp") }), null);
+  assert.equal(privateSessionDir(repo, { tmp: repo }), null);
+});
+
+function isInside(root, p) {
+  const rel = relative(root, p);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function dispatchPi(t, { session = jsonl(header, user, assistant()), unreadable = false } = {}) {
+  const repo = mkdtempSync(join(tmpdir(), "bpr-ledger-dispatch-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  mkdirSync(join(repo, "bin"));
+  writeFileSync(join(repo, "diff.patch"), "diff --git a/x b/x\n");
+  const record = join(repo, "session-dir.json");
+  stubPi(join(repo, "bin", "pi"), session, JSON.stringify({ lens: "Security Review", summary: "s", findings: [] }), { record, unreadable });
+  const cli = fileURLToPath(new URL("./dispatch.mjs", import.meta.url));
+  const env = { ...process.env, XDG_CONFIG_HOME: join(repo, "xdg"), PATH: `${join(repo, "bin")}:${process.env.PATH}` };
+  for (const k of ["BPR_REVIEWER", "BPR_MODEL", "BPR_REVIEWER_CMD"]) delete env[k];
+  const run = spawnSync(process.execPath, [cli, "--repo", repo, "--diff", "diff.patch", "--lens", "security", "--reviewer", "pi", "--model", REQUESTED], { encoding: "utf8", env, timeout: 10_000 });
+  return { repo, run, recorded: JSON.parse(readFileSync(record, "utf8")) };
+}
+
+test("dispatch: each pi lens's session dir is a private temp dir outside the reviewed repo, removed after", (t) => {
+  const { repo, run, recorded } = dispatchPi(t);
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.ok(recorded, "pi was given a --session-dir");
+  assert.ok(!isInside(realpathSync(repo), recorded.dir), `${recorded.dir} is inside ${repo}: another lens could read it`);
+  assert.equal(recorded.mode, 0o700);
+  assert.equal(existsSync(recorded.dir), false, "the session dir is removed");
+});
+
+test("dispatch: an unreadable session degrades to unknown ledger fields and is still removed", { skip: process.getuid?.() === 0 && "root can read mode-0 files" }, (t) => {
+  const { repo, run, recorded } = dispatchPi(t, { unreadable: true });
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  const [a] = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8")).ledger;
+  assert.equal(a.outcome, "ok");
+  assert.equal(a.servedModel, null);
+  assert.deepEqual(a.cost, { usd: null, source: "unknown" });
+  assert.equal(existsSync(recorded.dir), false);
+});
+
+test("run-local: the session dir is outside the repo, 0700, and removed even when it cannot be read", { skip: process.getuid?.() === 0 && "root can read mode-0 files" }, (t) => {
+  for (const unreadable of [false, true]) {
+    const repo = gitRepo(t);
+    const stub = join(repo, "stub-pi"), record = join(repo, "..", `bpr-record-${process.pid}-${unreadable}.json`);
+    t.after(() => rmSync(record, { force: true }));
+    stubPi(stub, jsonl(header, user, assistant()), JSON.stringify({ lens: "Security Review", summary: "s", findings: [] }), { record, unreadable });
+    const runner = fileURLToPath(new URL("./run-local.mjs", import.meta.url));
+    const run = spawnSync(process.execPath, [runner, "--lens", "security", "--model", REQUESTED], { cwd: repo, encoding: "utf8", env: { ...process.env, PI_BIN: stub }, timeout: 10_000 });
+    assert.equal(run.status, 0, run.stderr + run.stdout);
+    const recorded = JSON.parse(readFileSync(record, "utf8"));
+    assert.ok(!isInside(realpathSync(repo), recorded.dir), recorded.dir);
+    assert.equal(recorded.mode, 0o700);
+    assert.equal(existsSync(recorded.dir), false);
+    const [a] = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8")).ledger;
+    assert.equal(a.cost.source, unreadable ? "unknown" : "reported");
+  }
 });

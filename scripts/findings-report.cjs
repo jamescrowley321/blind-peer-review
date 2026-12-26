@@ -108,6 +108,9 @@ function buildReport(entries, { verdict, context = "", ledger = null } = {}) {
       }
       continue;
     }
+    // A completed lens may still carry leads: findings it reported outside the
+    // changed lines, dropped from its review and never adjudicated (#239).
+    for (const lead of salvageLeads({ findings: entry.leads || [] })) leads.push({ lens: entry.name, ...lead });
     for (const f of entry.findings || []) {
       const label = evidenceGapOf(f);
       if (label) evidenceGaps.push({ lens: entry.name, location: f.location, label });
@@ -172,11 +175,6 @@ function renderReport(report) {
     if (bytes + size > MAX_REPORT_BYTES - 1000) return false;
     lines.push(...block); bytes += size; return true;
   };
-  if (gaps.length) {
-    fits(["## Evidence gap", "", "These findings say the reviewer could not check a claim. They keep their severity below; they are listed here so a gap is not read as evidence.", ""]);
-    for (const g of gaps) if (!fits([`- ${one(g.lens, 500)} at <code>${encodeCode(String(g.location).slice(0, 2000))}</code>: ${display(g.label, 100)}`])) omittedGaps++;
-    fits([""]);
-  }
   fits(["## Findings", "", "Findings are grouped by location. Distinct text and severity remain separate; grouping never changes an independent verdict.", ""]);
   for (const group of report.groups) {
     if (group.shared) {
@@ -195,8 +193,13 @@ function renderReport(report) {
     }
   }
   if (!report.groups.length) lines.push("No parsed findings. See each lens verdict for missing or unreadable reviews.");
+  // After the findings, so gap notes never spend the byte budget a finding needs.
+  if (gaps.length) {
+    fits(["", "## Evidence gap", "", "These findings say the reviewer could not check a claim. They keep their severity above; they are listed here so a gap is not read as evidence.", ""]);
+    for (const g of gaps) if (!fits([`- ${one(g.lens, 500)} at <code>${encodeCode(String(g.location).slice(0, 2000))}</code>: ${display(g.label, 100)}`])) omittedGaps++;
+  }
   if (leads.length) {
-    fits(["", "## Leads from failed reviews", "", "Reported by an attempt that then failed. Leads are non-blocking and were never adjudicated; they are not findings. Re-run the lens to confirm them.", ""]);
+    fits(["", "## Leads from failed reviews", "", "Reported by an attempt that then failed, or at a location outside the changed lines. Leads are non-blocking and were never adjudicated; they are not findings. Re-run the lens to confirm them.", ""]);
     for (const l of leads) {
       const block = [`- ${one(l.lens, 500)}, reported as ${display(l.severity, 20)} at <code>${encodeCode(String(l.location).slice(0, 2000))}</code>`, "",
         ...display(l.detail).split("\n").map((x) => `  > ${x}`), "", "  Fix:", "", ...display(l.recommendation).split("\n").map((x) => `  > ${x}`), ""];

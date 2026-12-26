@@ -1,6 +1,6 @@
 {
   "name": "budget",
-  "summary": "z-ai/glm-5.2 ($0.20/push) on the lenses it clears in every valid run, google/gemini-3.8-flash ($0.27/push) on the rest. data_collection:deny on both; no ZDR requirement (gemini-3.8-flash had no ZDR endpoint on 2026-12-26).",
+  "summary": "z-ai/glm-5.2 ($0.20/push) on the lenses it clears in every valid run, google/gemini-3.8-flash ($0.27/push) on the rest. Quality floors: the open-weight glm-5.2 must be served at fp8 or better by a provider that honours every request parameter; gemini-3.8-flash (closed, first-party) gets data_collection:deny only. No ZDR, no price sort.",
   "default_model": "google/gemini-3.8-flash",
   "lens_models": {
     "cold_read": "z-ai/glm-5.2",
@@ -23,7 +23,14 @@
           "z-ai/glm-5.2": {
             "compat": {
               "openRouterRouting": {
-                "data_collection": "deny"
+                "data_collection": "deny",
+                "quantizations": [
+                  "fp8",
+                  "fp16",
+                  "bf16",
+                  "fp32"
+                ],
+                "require_parameters": true
               }
             }
           }
@@ -47,7 +54,7 @@
         "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34805120232.json",
         "evals/results/2026-10-14-ceiling-32000/z-ai__glm-5.2.38512407750.json"
       ],
-      "zdr": "Served with zdr:true + data_collection:deny on 2026-12-26 (HTTP 200, DeepInfra), so it has a ZDR endpoint. With data_collection:deny alone, it was served on one account (HTTP 200, CoreWeave) and returned 404 on another, where the account's allowed-providers setting excluded every provider serving it. That is an account setting, not this preset. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
+      "zdr": "Has a ZDR endpoint: served with zdr:true + data_collection:deny on 2026-12-26 (HTTP 200, DeepInfra). Served on 2026-12-26 with this preset's floors (deny + fp8-or-better + require_parameters): a forced tool call succeeded via BaseTen (orchestrator probe). An earlier 404 on the same day came from account provider settings, which have since been cleared. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
     }
   }
 }

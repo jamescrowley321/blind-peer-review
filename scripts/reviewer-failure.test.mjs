@@ -51,6 +51,29 @@ test("provider error text is classified, not echoed", () => {
   }
 });
 
+test("only a kill by the runner's own time limit is a timeout", () => {
+  // execFile's timeout: the parent killed the child (killed: true).
+  assert.equal(classifyFailure({ killed: true, signal: "SIGTERM" }).class, "timeout");
+  assert.equal(classifyFailure({ timedOut: true }).class, "timeout");
+  // spawnSync's timeout surfaces as an ETIMEDOUT error code.
+  assert.equal(classifyFailure({ code: "ETIMEDOUT", signal: "SIGTERM" }).class, "timeout");
+  // A crash, an OOM kill or a user's Ctrl-C is not a timeout.
+  for (const signal of ["SIGSEGV", "SIGABRT", "SIGKILL", "SIGINT", "SIGTERM"]) {
+    assert.equal(classifyFailure({ signal }).class, "provider_error", signal);
+  }
+  // A signal death still reads stderr first.
+  assert.equal(classifyFailure({ signal: "SIGTERM", text: "429 Too Many Requests" }).class, "rate_limit");
+});
+
+test("a maxBuffer overflow is invalid_output, not a timeout", () => {
+  // execFile: the parent kills the child and reports ERR_CHILD_PROCESS_STDIO_MAXBUFFER.
+  assert.equal(classifyFailure({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true, signal: "SIGTERM" }).class, "invalid_output");
+  // spawnSync reports ENOBUFS.
+  assert.equal(classifyFailure({ code: "ENOBUFS", signal: "SIGTERM" }).class, "invalid_output");
+  // A launch failure code is a provider_error, whatever the text says.
+  assert.equal(classifyFailure({ code: "ENOENT", text: "spawn /home/u/billing/pi ENOENT" }).class, "provider_error");
+});
+
 test("a real OpenRouter rejection of an invalid model ID is a provider_error", () => {
   // Shape captured from one live pi call with a deliberately invalid slug
   // (2026-12-26); the slug is a placeholder and nothing account-specific is kept.

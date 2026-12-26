@@ -67,8 +67,8 @@
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, isAbsolute } from "node:path";
 import { promisify } from "node:util";
 
@@ -82,12 +82,12 @@ import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
-import { isFatalChainError, LensChainError, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
+import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession } = ledgerTools;
+const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
@@ -176,6 +176,29 @@ export function resolveReviewer({ flag = null, model = null, env = {}, repoConfi
   return resolved;
 }
 
+/**
+ * pi flags that keep a review read-only and cut off the repo's own agent setup:
+ * no session file, no context files (AGENTS.md/CLAUDE.md), skills, extensions or
+ * MCP servers, project-local .pi/ ignored (--no-approve), read-only tools. Shared
+ * with run-local.mjs so both local pi paths isolate the reviewer the same way.
+ */
+export const PI_ISOLATION_ARGS = Object.freeze([
+  "--no-session",
+  "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
+  "--tools", "read,grep,find,ls",
+]);
+
+/**
+ * PI_ISOLATION_ARGS, with the session persisted only into `sessionDir` when one
+ * is given (a private 0700 temp dir outside the repo that the caller removes,
+ * where the attempt ledger reads served model and cost, #213). Every other
+ * isolation flag is unchanged.
+ */
+export function piIsolationArgs(sessionDir) {
+  if (!sessionDir) return [...PI_ISOLATION_ARGS];
+  return PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f]));
+}
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
 export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir }) {
   if (reviewer === "codex") {
@@ -192,15 +215,11 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   if (reviewer === "pi") {
     // Read-only tools and nothing from the repo's own agent setup: no context
     // files, skills, extensions or MCP servers — the diff is the only input.
-    // With a sessionDir (a private temp dir the caller removes) pi persists the
+    // With a sessionDir (a private temp dir outside the repo, which the caller
+    // removes) pi persists the
     // session there, which is where the attempt ledger reads the served model
     // and cost (#213); without one, nothing is persisted.
-    return ["pi", [
-      "-p", ...(sessionDir ? ["--session-dir", sessionDir] : ["--no-session"]),
-      "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
-      "--tools", "read,grep,find,ls",
-      ...(model ? ["--model", model] : []),
-    ]];
+    return ["pi", ["-p", ...piIsolationArgs(sessionDir), ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -250,11 +269,17 @@ export function adjudicate(results) {
       continue;
     }
     const mustFix = r.result.findings.filter((f) => f.severity === "MUST FIX");
+    // Findings outside the changed lines were dropped from the review (#239):
+    // flagged as leads, never adjudicated.
+    const leads = salvageLeads({ findings: r.outside || [] });
+    const carried = r.carriedFrom?.length ? `, MUST FIX carried from attempt ${r.carriedFrom.join(", ")}` : "";
+    const incomplete = r.incomplete ? `; the chain did not complete (${r.incomplete})` : "";
     rows.push({
       key: r.key,
       verdict: mustFix.length ? "BLOCK" : "PASS",
-      note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX`,
+      note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX${carried}${incomplete}`,
       mustFix,
+      ...(leads.length || r.leads?.length ? { leads: [...leads, ...(r.leads || [])] } : {}),
     });
   }
   // BLOCK only from a completed lens's MUST FIX; a failure alone is
@@ -418,11 +443,20 @@ async function dispatch(key, model, meta = {}) {
   try {
     prepareOutput(join(outDir, `${key}.json`));
     rmSync(join(outDir, `${key}.json`), { force: true });
-    privateOut = mkdtempSync(join(outDir, ".reviewer-output-"));
+    // codex's final message goes to a private 0700 temp dir outside the repo,
+    // like the pi session dirs (#235): lenses run in parallel with read tools
+    // rooted at the repo, so a file under outDir could be read by another lens.
+    privateOut = mkdtempSync(join(tmpdir(), "bpr-reviewer-output-"));
+    chmodSync(privateOut, 0o700);
     lastMsg = join(privateOut, "last.json");
-    sessionDir = join(privateOut, "session");
-    mkdirSync(sessionDir);
-  } catch (e) { return { key, ok: false, why: e.message, local: true }; }
+  } catch (e) {
+    if (privateOut) rmSync(privateOut, { recursive: true, force: true });
+    return { key, ok: false, why: e.message, local: true };
+  }
+  // pi's session goes to a private 0700 temp dir outside the repo: lenses run
+  // in parallel with read tools rooted at the repo, so a transcript under
+  // outDir could be read by another lens. Null means no session is kept.
+  if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
   try {
     const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath, lastMsg, sessionDir });
     let stdout;
@@ -434,7 +468,10 @@ async function dispatch(key, model, meta = {}) {
       ({ stdout } = await child);
     } catch (e) {
       return { key, ok: false, why: `${reviewer.reviewer} failed: ${failure(e)}`,
-        failure: classifyFailure({ text: `${e.stderr || ""}\n${e.message || ""}`, killed: e.killed, signal: e.signal, exitCode: e.code }) };
+        // Classify from stderr and the structured fields only: e.message
+        // embeds the command line (paths, --output-schema), which must not
+        // pick the class.
+        failure: classifyFailure({ text: e.stderr, code: e.code, killed: e.killed, signal: e.signal }) };
     }
     // Codex writes its final message to a file; the others print it.
     let text = stdout;
@@ -450,15 +487,24 @@ async function dispatch(key, model, meta = {}) {
     rmSync(lastMsg, { force: true });
     if (!parsed.ok) {
       return { key, ok: false, why: value == null ? `final message is not a review (${parsed.why})` : parsed.why,
-        failure: { class: parsed.class }, leads: salvageLeads(value) };
+        failure: { class: parsed.class }, leads: salvageLeads(value), carried: parsed.carried || [] };
     }
-    return { key, ok: true, result: parsed.review };
+    return { key, ok: true, result: parsed.review, outside: parsed.outside || [] };
   } finally {
-    if (started !== undefined) {
-      const session = readPiSessionDir(sessionDir)?.text;
-      Object.assign(meta, { elapsedMs: performance.now() - started, usage: usageFromPiSession(session), sessionOutcome: outcomeFromPiSession(session) });
+    try {
+      if (started !== undefined) {
+        // Display only: a session that cannot be read is unknown fields, never a lens failure.
+        let session = "";
+        try { session = sessionDir ? readPiSessionDir(sessionDir)?.text ?? "" : ""; } catch { session = ""; }
+        let usage, sessionOutcome = null;
+        try { usage = usageFromPiSession(session); } catch { usage = usageFromPiSession(""); }
+        try { sessionOutcome = outcomeFromPiSession(session); } catch { sessionOutcome = null; }
+        Object.assign(meta, { elapsedMs: performance.now() - started, usage, sessionOutcome });
+      }
+    } finally {
+      removeSessionDir(sessionDir, (m) => console.error(`dispatch: warning: ${m}`));
+      rmSync(privateOut, { recursive: true, force: true });
     }
-    rmSync(privateOut, { recursive: true, force: true });
   }
 }
 
@@ -483,10 +529,27 @@ async function reviewLens(key, signal) {
       if ((cls === "unknown" || cls === "invalid_output") && meta.sessionOutcome) cls = meta.sessionOutcome;
       if (result.failure) result.failure = { ...result.failure, class: cls };
       // A local refusal (an output symlink) is not the model's fault: stop.
-      return { ok: false, class: cls, stop: Boolean(result.local), value: result, meta };
+      return { ok: false, class: cls, stop: Boolean(result.local), value: result, carried: result.carried || [], meta };
     },
   });
-  return r.ok ? r.value : r.last?.value ?? { key, ok: false, why: "cancelled before its first attempt", failure: { class: r.class } };
+  return chainResult(key, r);
+}
+
+/**
+ * A chain's result as dispatch()'s result shape, with carried MUST FIX findings
+ * applied (lens-chain.mjs lensOutcome): a later PASS cannot clear one, and a
+ * chain that never completes still BLOCKs on it, as a review of the carried
+ * findings that says the chain did not complete.
+ */
+function chainResult(key, r) {
+  const o = lensOutcome(r, (v) => v.result.findings);
+  const carried = o.carried.length ? { carriedFrom: [...new Set(o.carried.map((c) => c.attempt))] } : {};
+  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried };
+  if (o.state === "BLOCK") {
+    return { key, ok: true, ...carried, incomplete: r.class, leads: r.last?.value?.leads || [],
+      result: { lens: byKey.get(key).name, summary: `MUST FIX carried from a failed attempt; the chain did not complete (${r.class}).`, findings: o.findings } };
+  }
+  return r.last?.value ?? { key, ok: false, why: "cancelled before its first attempt", failure: { class: r.class } };
 }
 
 // A chain stopped on an exhausted budget or a bad key is fatal (#216 classes,
@@ -494,7 +557,7 @@ async function reviewLens(key, signal) {
 // before their next attempt.
 const pool = createSlotPool({ size: slots.slots, isFatal: isFatalChainError });
 const results = await Promise.all(keys.map((key) => pool.schedule(({ signal }) => reviewLens(key, signal)).catch((e) => {
-  if (e instanceof LensChainError) return e.result.last.value;
+  if (e instanceof LensChainError) return chainResult(key, e.result);
   if (e instanceof SlotsCancelledError) {
     return { key, ok: false, why: e.message, failure: { class: e.cause instanceof LensChainError ? e.cause.failureClass : "unknown" } };
   }

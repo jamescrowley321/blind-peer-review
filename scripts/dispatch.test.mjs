@@ -1,9 +1,9 @@
 // Offline helper and executable CLI regression tests (stub codex; no model calls).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, existsSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chooseLenses, personaPath, adjudicate, resolveReviewer, readConfig, reviewerArgv, failure, onPath } from "./dispatch.mjs";
@@ -162,8 +162,8 @@ test("an empty result set cannot pass", () => {
 
 const cliPath = fileURLToPath(new URL("./dispatch.mjs", import.meta.url));
 function cli(t, result, args = [], { fail = false, stderr = "", missing = false, raw = false, override = false, symlinkResult = false, symlinkDir = false,
-  reviewer = "codex", env = {}, repoConfig = null, userConfig = null } = {}) {
-  const repo = mkdtempSync(join(tmpdir(), "bpr-dispatch-"));
+  reviewer = "codex", env = {}, repoConfig = null, userConfig = null, repoPrefix = "bpr-dispatch-" } = {}) {
+  const repo = mkdtempSync(join(tmpdir(), repoPrefix));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   mkdirSync(join(repo, "bin"));
   writeFileSync(join(repo, "diff.patch"), "diff --git a/x b/x\n");
@@ -179,6 +179,7 @@ process.stdin.on("end", () => {
   fs.writeFileSync(${JSON.stringify(capture)}, prompt);
   if (${fail}) { process.stderr.write(${JSON.stringify(stderr)}); process.exit(7); }
   const path = process.argv[process.argv.indexOf("--output-last-message") + 1];
+  fs.writeFileSync(${JSON.stringify(join(repo, "codex-last.json"))}, JSON.stringify({ path, mode: fs.statSync(require("node:path").dirname(path)).mode & 0o777 }));
   if (!${missing}) fs.writeFileSync(path, ${JSON.stringify(payload)});
 });
 `, { mode: 0o755 });
@@ -253,6 +254,21 @@ test("executable CLI reads local persona override and valid clean reviews pass",
   assert.deepEqual(JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/security.json"))), clean);
   assert.match(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.md"), "utf8"), /Verdict: \*\*PASS\*\*/);
   assert.equal(JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json"))).lenses[0].verdict, "PASS");
+});
+
+test("codex's last-message dir is a private 0700 temp dir outside the reviewed repo, removed afterwards", (t) => {
+  // Lenses run in parallel with read tools rooted at the repo: a final message
+  // under <repo>/.blind-peer-review/out could be read by another lens.
+  const tmp = mkdtempSync(join(tmpdir(), "bpr-dispatch-tmp-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const run = cli(t, clean, [], { env: { TMPDIR: tmp } });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const { path, mode } = JSON.parse(readFileSync(join(run.repo, "codex-last.json"), "utf8"));
+  assert.ok(!path.startsWith(run.repo + "/"), `${path} is inside the reviewed repo`);
+  assert.ok(path.startsWith(tmp + "/"), `${path} is not under the temp dir`);
+  assert.equal(mode, 0o700);
+  assert.equal(existsSync(dirname(path)), false, "removed after the lens");
+  assert.deepEqual(readdirSync(tmp), []);
 });
 
 test("executable CLI blocks real MUST FIX fields but passes SHOULD FIX prose", (t) => {
@@ -446,8 +462,31 @@ test("executable CLI classifies a provider failure and keeps its raw text out of
   }
 });
 
-test("executable CLI keeps a mis-identified review's findings as non-blocking leads", (t) => {
+test("executable CLI classifies a failure from stderr and exit fields, never from the command line", (t) => {
+  // execFile's e.message embeds the argv: codex's --output-schema path and a
+  // repo path that here contains "billing". Neither may pick the class.
+  const run = cli(t, clean, [], { fail: true, stderr: "", repoPrefix: "bpr-billing-budget-network-" });
+  assert.equal(run.status, 1);
+  const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.equal(report.tooling[0].class, "unknown");
+});
+
+test("executable CLI: a mis-identified review is not a review, but its in-diff MUST FIX is carried and blocks (#239)", (t) => {
+  // The review names the wrong lens, so it fails validation and its findings
+  // are never taken as this lens's review. A well-formed MUST FIX inside the
+  // change is still never dropped: the lens BLOCKs on it, noting the chain did
+  // not complete, rather than reading INCOMPLETE with the blocker lost.
   const run = cli(t, { ...clean, lens: "Cold Read", findings: [must] });
+  assert.equal(run.status, 1);
+  const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
+  assert.equal(report.verdict, "BLOCK");
+  assert.equal(report.groups.length, 1);
+  assert.match(report.lenses[0].note, /carried from attempt 1.*did not complete/);
+  assert.match(run.stdout, /^MUST FIX/m);
+});
+
+test("executable CLI: a mis-identified review with no MUST FIX keeps its findings as non-blocking leads", (t) => {
+  const run = cli(t, { ...clean, lens: "Cold Read", findings: [{ ...must, severity: "SHOULD FIX" }] });
   assert.equal(run.status, 1);
   const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
   assert.equal(report.verdict, "INCOMPLETE");

@@ -48,26 +48,49 @@ export function reviewError(result, expectedLens) {
 
 /**
  * The lines a unified diff shows, per path: every new-side line of each hunk
- * (added and context), and for a deleted file its old-side lines. Returns null
- * for a diff with no hunks, which gives nothing to judge a location against.
+ * (added and context), and for a deleted file its old-side lines. A hunk that
+ * only deletes lines (`+N,0`) shows no new-side line, so it is anchored at the
+ * lines that bracket the removal, N and N+1 (line 1 at the top of the file): a
+ * finding on the removed code points there. Returns null for a diff with no
+ * hunks, which gives nothing to judge a location against.
+ *
+ * Parsed with hunk state: inside a hunk, its counts say how many old and new
+ * lines follow, so a removed line that reads `--- x` or an added line that
+ * reads `+++ y` is content, never a file header.
  * @returns {Map<string, Array<[number, number]>> | null}  path -> [start, end] ranges
  */
 export function changedLines(diffText) {
   const byPath = new Map();
   let oldPath = null, newPath = null;
+  let oldLeft = 0, newLeft = 0;
   const strip = (p) => (p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p);
+  // A header path may be followed by a tab and a timestamp (diff -u).
+  const headerPath = (line) => line.slice(4).split("\t")[0].trim();
   for (const line of String(diffText ?? "").split("\n")) {
+    if (oldLeft > 0 || newLeft > 0) {
+      const c = line[0];
+      if (c === " ") { oldLeft--; newLeft--; continue; }
+      if (c === "-") { oldLeft--; continue; }
+      if (c === "+") { newLeft--; continue; }
+      if (c === "\\") continue; // "\ No newline at end of file"
+      // Anything else ends a malformed or truncated hunk; read it as a header.
+      oldLeft = newLeft = 0;
+    }
     if (line.startsWith("diff --git ")) { oldPath = newPath = null; continue; }
-    if (line.startsWith("--- ")) { oldPath = line.slice(4).trim(); continue; }
-    if (line.startsWith("+++ ")) { newPath = line.slice(4).trim(); continue; }
+    if (line.startsWith("--- ")) { oldPath = headerPath(line); continue; }
+    if (line.startsWith("+++ ")) { newPath = headerPath(line); continue; }
     const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-    if (!m || (!newPath && !oldPath)) continue;
+    if (!m) continue;
+    oldLeft = Number(m[2] ?? 1);
+    newLeft = Number(m[4] ?? 1);
+    if (!newPath && !oldPath) continue;
     const deleted = newPath === "/dev/null";
     const path = strip(deleted ? oldPath : newPath);
     const start = Number(deleted ? m[1] : m[3]);
     const count = Number((deleted ? m[2] : m[4]) ?? 1);
     if (!byPath.has(path)) byPath.set(path, []);
     if (count > 0) byPath.get(path).push([start, start + count - 1]);
+    else if (!deleted) byPath.get(path).push(start > 0 ? [start, start + 1] : [1, 1]);
   }
   return byPath.size ? byPath : null;
 }
@@ -89,6 +112,22 @@ export function findingsOutsideDiff(findings, changed) {
     if (!inside) out.push({ index, location: f.location });
   }
   return out;
+}
+
+/**
+ * The well-formed MUST FIX findings of a review that failed validation, whose
+ * location is inside the change (or is not a `path:line` to judge). A failed
+ * attempt carries these forward so that no later attempt can drop them: see
+ * lens-chain.mjs, "carried MUST FIX". Only the four contract fields are kept.
+ * @returns {Array<{severity: "MUST FIX", location: string, detail: string, recommendation: string}>}
+ */
+export function carriedMustFix(parsed, changed) {
+  const findings = parsed && typeof parsed === "object" && Array.isArray(parsed.findings) ? parsed.findings : [];
+  const wellFormed = findings.filter((f) => f && typeof f === "object" && f.severity === "MUST FIX" &&
+    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()));
+  const outside = new Set(findingsOutsideDiff(wellFormed, changed).map((x) => x.index));
+  return wellFormed.filter((_, i) => !outside.has(i))
+    .map((f) => ({ severity: f.severity, location: f.location, detail: f.detail, recommendation: f.recommendation }));
 }
 
 /** Every fenced block in `text`: { tag, body }, or { unclosed: true } for a fence that never closes. */
@@ -130,21 +169,35 @@ export function extractReviewJson(text) {
  * @param {string} text  the reviewer's final output
  * @param {{lens?: string, changed?: Map|null}} [opts]  the lens name the review
  *   must declare; the diff's changedLines(), to require findings inside it
- * @returns {{ok: true, review: object}
- *         | {ok: false, class: "invalid_output", why: string, parsed: unknown}}
+ * @returns {{ok: true, review: object, outside: object[]}
+ *         | {ok: false, class: "invalid_output", why: string, parsed: unknown, carried: object[]}}
  *   `parsed` is the JSON value when it parsed but failed validation (for
- *   salvageLeads), else null.
+ *   salvageLeads), else null. `outside` holds the findings dropped from a
+ *   valid review for pointing outside the change (leads, never adjudicated).
+ *   `carried` holds a failed review's well-formed in-diff MUST FIX findings.
+ *
+ * Out-of-diff findings: if the review is otherwise valid and still has a MUST
+ * FIX inside the change, it is a valid review of its in-diff findings (a
+ * BLOCK). Otherwise it is invalid_output and the chain moves on.
  */
 export function parseReviewOutput(text, { lens, changed = null } = {}) {
   const got = extractReviewJson(text);
-  if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null };
+  if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null, carried: [] };
   const why = reviewError(got.json, lens);
-  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json };
+  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed) };
   const outside = findingsOutsideDiff(got.json.findings, changed);
   if (outside.length) {
-    return { ok: false, class: "invalid_output", parsed: got.json,
+    const out = new Set(outside.map((x) => x.index));
+    const inside = got.json.findings.filter((_, i) => !out.has(i));
+    // A schema-valid review with a MUST FIX inside the change is a valid BLOCK:
+    // the out-of-diff findings are dropped from it (and flagged as leads by the
+    // caller), never allowed to void the MUST FIX and move the chain on.
+    if (inside.some((f) => f.severity === "MUST FIX")) {
+      return { ok: true, review: { ...got.json, findings: inside }, outside: got.json.findings.filter((_, i) => out.has(i)) };
+    }
+    return { ok: false, class: "invalid_output", parsed: got.json, carried: [],
       why: `finding ${outside[0].index} location ${JSON.stringify(outside[0].location)} is outside the changed lines` +
         (outside.length > 1 ? ` (and ${outside.length - 1} more)` : "") };
   }
-  return { ok: true, review: got.json };
+  return { ok: true, review: got.json, outside: [] };
 }

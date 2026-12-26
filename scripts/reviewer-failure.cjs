@@ -30,9 +30,9 @@ const DESCRIPTIONS = Object.freeze({
   auth: "The provider rejected the reviewer's credentials (missing, invalid or unauthorized key).",
   quota: "The provider account is out of quota, credits or budget.",
   rate_limit: "The provider rate-limited the reviewer.",
-  timeout: "The reviewer timed out or was stopped before it finished.",
+  timeout: "The reviewer ran past its time limit and was stopped.",
   invalid_output: "The reviewer's output was not a valid review object.",
-  provider_error: "The provider or the reviewer process failed (server, network or launch error).",
+  provider_error: "The provider or the reviewer process failed (server, network or launch error, or a crash).",
   unknown: "The reviewer did not return a usable review, and the cause was not classified.",
 });
 
@@ -52,23 +52,40 @@ function describeFailure(cls) {
   return DESCRIPTIONS[cls] || DESCRIPTIONS.unknown;
 }
 
+// Structured error codes from Node's child_process, checked before any text.
+const CODES = Object.freeze({
+  ERR_CHILD_PROCESS_STDIO_MAXBUFFER: "invalid_output", // execFile: output over maxBuffer
+  ENOBUFS: "invalid_output", // spawnSync: output over maxBuffer
+  ETIMEDOUT: "timeout", // spawnSync: its timeout option fired
+  ENOENT: "provider_error", EACCES: "provider_error", ENOEXEC: "provider_error", // could not launch
+});
+
 /**
  * Classify one failed reviewer attempt.
  *
  * Input (all optional): `kind` an already-known class (wins when valid);
- * `text` error/stderr text, read and discarded; `killed`/`signal` from the
- * child process; `exitCode`.
+ * `code` the Node error code; `killed` true when this runner killed the child
+ * (execFile's own timeout); `timedOut` an explicit timeout flag; `signal` the
+ * signal that ended the child; `text` the reviewer's stderr, read and
+ * discarded. Pass stderr only, never an error message that embeds the command
+ * line: its paths and flags (`--output-schema`) would steer the class.
+ *
+ * Order: kind, then code, then a kill by our own time limit, then stderr. A
+ * death by any other signal (crash, OOM kill, Ctrl-C) is a provider_error, not
+ * a timeout.
  *
  * Output: { lane: "tooling", class, summary }. Nothing in it is
  * derived from `text` beyond the choice of class, so it is safe to post.
  */
-function classifyFailure({ kind, text, killed, signal } = {}) {
+function classifyFailure({ kind, text, code, killed, timedOut, signal } = {}) {
   let cls = FAILURE_CLASSES.includes(kind) ? kind : null;
-  if (!cls && (killed || signal)) cls = "timeout";
+  if (!cls && typeof code === "string" && Object.hasOwn(CODES, code)) cls = CODES[code];
+  if (!cls && (killed || timedOut)) cls = "timeout";
   if (!cls) {
     const t = String(text ?? "");
-    cls = (PATTERNS.find(([, re]) => re.test(t)) || ["unknown"])[0];
+    cls = (PATTERNS.find(([, re]) => re.test(t)) || [null])[0];
   }
+  if (!cls) cls = signal ? "provider_error" : "unknown";
   return { lane: LANES.TOOLING, class: cls, summary: describeFailure(cls) };
 }
 

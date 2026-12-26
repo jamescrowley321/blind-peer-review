@@ -626,13 +626,22 @@ routing entry. Choose a preset with `preset:` on the action, or `--preset` /
 
 | Preset | Lenses → model | Floor | Use it when |
 |---|---|---|---|
-| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | `data_collection: deny` (no ZDR) | You want a lower cost per push. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`, the only model with a full clean scorecard. |
+| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | glm-5.2: `data_collection: deny`, `quantizations: [fp8, fp16, bf16, fp32]`, `require_parameters: true`. gemini-3.8-flash: `data_collection: deny`. No ZDR, no `sort`. | You want a lower cost per push without giving up review quality. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`, the only model with a full clean scorecard. |
 
 **Precedence.** An explicit `lens_models`, `default_model` or `models_config`
 replaces the preset's value for that input only. If you replace the models but
 keep the preset's floors, a model without an entry fails the lens step
 (`complianceFloorGap`). It does not run unfloored. To require ZDR, pass your
 own `models_config` with `"zdr": true`, using only models you have checked.
+
+**`mode: lens` takes the model from `model`, not the preset.** In the lens job
+the preset supplies `models_config` only. The lens runs the `model` input, which
+should be `${{ matrix.model }}`: the config job has already resolved the preset
+into each entry's model. The lens job cannot pick the model from the preset
+because `model` has a non-empty default, so "unset" and "set to the default"
+look the same. It also never sees a config-job override of `lens_models`. When
+`model` differs from the preset's model for that lens, the job prints a warning
+and runs `model`. If `model` has no routing entry, the floor check fails the job.
 
 **What every shipped preset is tested for** (`scripts/presets.test.mjs`, offline):
 
@@ -645,6 +654,41 @@ own `models_config` with `"zdr": true`, using only models you have checked.
   positive in any run (the axis that replicates, §6), and it must clear the
   scorecard in its most recent run and in a majority of runs.
 
+### Quality floors: open-weight and closed models get different ones
+
+An open-weight model is served by many third-party providers, at whatever
+precision each one chooses. A closed first-party model is served by its maker.
+The floors follow from that.
+
+- **Open-weight (`z-ai/glm-5.2`).** `quantizations: ["fp8","fp16","bf16","fp32"]`
+  keeps the lens off sub-fp8 quantized endpoints. `require_parameters: true`
+  routes only to providers that honour every request parameter, including the
+  forced `submit_findings` tool call. Plus `data_collection: deny`.
+- **Closed first-party (`google/gemini-3.8-flash`).** `data_collection: deny`
+  only. Its endpoints report quantization as `unknown`, so a quantization
+  filter without `unknown` finds no endpoint. `require_parameters` has broken
+  `tool_choice` on a closed model (claude-haiku), so it stays off.
+- **No preset sorts by price.** OpenRouter's
+  [Auto Exacto](https://openrouter.ai/docs/guides/routing/auto-exacto) sends
+  tool-calling requests to the providers most reliable at tool calls by
+  default. A `sort: price` turns that off. Every lens is a tool call, so
+  `validatePreset` rejects a price sort in a preset, and a test asserts no
+  shipped preset has one.
+
+Forced-tool-call probe through the open-weight floors, 2026-12-26 (run by the
+orchestrating session; not re-run for this section):
+
+| Model | Floors | Result | Served by |
+|---|---|---|---|
+| `z-ai/glm-5.2` | deny + fp8-or-better + require_parameters | tool call succeeded | BaseTen |
+| `z-ai/glm-5.3` | same | tool call succeeded | BaseTen |
+| `deepseek/deepseek-v4-flash` | same | tool call succeeded | DeepInfra |
+| `anthropic/claude-haiku-*` | `require_parameters: true` | `tool_choice` broke | — |
+| closed first-party models | a quantization filter without `unknown` | `No endpoints found` | — |
+
+Only `glm-5.2` from that list is in a preset. The others have no replicated
+eval evidence (§5).
+
 ### Routing probe, 2026-12-26
 
 One request per model, with `max_tokens: 16`, on two OpenRouter accounts:
@@ -656,17 +700,18 @@ One request per model, with `max_tokens: 16`, on two OpenRouter accounts:
 | previous | `google/gemini-3.8-flash` | `data_collection: deny` | 404 | — | blocked by that account's own organization-level ZDR setting |
 | previous | `z-ai/glm-5.2` | `data_collection: deny` | 200 | CoreWeave | served |
 | current | `google/gemini-3.8-flash` | `data_collection: deny` | **200** | Google | served |
-| current | `z-ai/glm-5.2` | `data_collection: deny` | **404** | — | `No allowed providers are available for the selected model` (the account's allowed-providers setting excludes every provider serving it) |
+| current, before settings change | `z-ai/glm-5.2` | `data_collection: deny` | 404 | — | `No allowed providers are available for the selected model` (account allowed-providers setting) |
+| current, after settings change | `z-ai/glm-5.2` | preset floors (deny + fp8-or-better + require_parameters), forced tool call | **200** | BaseTen | served (orchestrator probe) |
 
 `gemini-3.8-flash` has **no ZDR endpoint** as of this date. That is why no
 preset requires ZDR, and why the earlier `zdr-strict` preset was dropped before
 release. With `data_collection: deny` alone it is served.
 
-The other 404s are **account settings, not the preset**. These are the two
-filters described in §2. Whether `budget` runs end to end depends on the
-account: on the current one, its five `glm-5.2` lenses need one of glm's
-serving providers (for example `deepinfra` or `coreweave`) added to the
-allowed-providers list. Each preset records this per model under
+The 404s for `glm-5.2` were **account settings, not the preset** (the two
+filters in §2). After the account's allowed and ignored provider lists were
+cleared and its ZDR setting was set to "No models", `glm-5.2` was **served on
+2026-12-26** with the preset's floors: a forced tool call succeeded via
+BaseTen (orchestrator probe). Each preset records this per model under
 `evidence.<model>.zdr`.
 
 **Not shipped, and why:**
@@ -691,12 +736,14 @@ Before you dispatch, price each run with §6's formula,
 `(123 × 20k / 1e6) × $in + (123 × 1.5k / 1e6) × $out`, using the candidate's
 current catalogue price. This document does not record `gpt-6.1-sol`'s price.
 
-**Local runs.** `--preset` picks each lens's model (or chain, §10), and
-`--model` / `MODEL` overrides it. The preset's routing floors are written to
-the run's private pi config (#215), never to `~/.pi/agent/models.json`, unless
-`MODELS_CONFIG` is set, which replaces them, field by field as in the action.
-An explicit model the preset's floors do not cover fails before pi starts,
-exactly as the lens step fails in CI, unless `ALLOW_UNFLOORED_MODEL=true`.
+**Local runs.** `--preset` (or `BPR_PRESET`; `--preset` wins) picks each
+lens's model (or chain, §10). `--model` / `MODEL` overrides it for every lens,
+and the runner says so. `--preset` with no value is an error. The preset's
+routing floors are written to the run's private pi config (#215), never to
+`~/.pi/agent/models.json`, unless `MODELS_CONFIG` is set, which replaces them,
+field by field as in the action. An explicit model the preset's floors do not
+cover fails before pi starts, exactly as the lens step fails in CI, unless
+`ALLOW_UNFLOORED_MODEL=true`.
 
 **Format:** `{ name, summary, default_model, lens_models: { <lens>: <slug> |
 [<slug>, ...] }, models_config, evidence: { <slug>: { results: [paths], zdr }
@@ -737,14 +784,30 @@ failure classes of the Tooling lane (`scripts/reviewer-failure.cjs`):
 | Provider error (5xx, 400 for a rejected model id, 404 no allowed provider) | `provider_error` | tries the next model |
 | Timed out or killed | `timeout` | tries the next model |
 | Rate-limited | `rate_limit` | tries the next model |
-| Not JSON, several fenced blocks, a schema failure, a finding whose `file:line` is outside the changed lines | `invalid_output` | tries the next model |
+| Not JSON, several fenced blocks, a schema failure, a finding whose `file:line` is outside the changed lines (and no MUST FIX inside them) | `invalid_output` | tries the next model, carrying any MUST FIX inside the change |
 | Failed for a reason the classifier does not recognise | `unknown` | tries the next model |
 | Budget, credits or quota exhausted | `quota` | **stops, and cancels the queued lenses** |
 | Missing or rejected key | `auth` | **stops, and cancels the queued lenses** |
 | pi cannot be started, or a local output path is refused | config | **stops** (a pi that cannot start also cancels the queued lenses) |
 
 The first valid result is final. A valid MUST FIX is never retried in the hope
-that another model returns a PASS. A quota or auth failure would fail the same
+that another model returns a PASS.
+
+**A MUST FIX is never lost to a later attempt.** A MUST FIX at a location
+inside the change, from any attempt, is kept:
+
+- A review whose only fault is a finding outside the changed lines, and that
+  still has a MUST FIX inside them, is a valid BLOCK review of its in-diff
+  findings. The chain stops there. The out-of-diff findings are dropped from it
+  and listed as leads.
+- An attempt that fails for another reason (a schema failure, for example) but
+  holds well-formed MUST FIX findings inside the change carries them forward.
+  **A later PASS cannot clear a carried MUST FIX**: the lens BLOCKs on it. A
+  chain that ends with no valid review at all (exhausted, stopped, cancelled,
+  or fatal) also BLOCKs on a carried MUST FIX, with a note that the chain did
+  not complete. It never reads PASS, or INCOMPLETE with the blocker dropped.
+- With a chain, `run-local.mjs` also writes each attempt's raw output to
+  `<key>.attempt-N.json`, so a later attempt never overwrites an earlier one. A quota or auth failure would fail the same
 way on every model and every lens, so it is fatal for the run's slot pool: the
 lenses still queued never start, and the ones already running stop before their
 next attempt. The lens is FAILED (INCOMPLETE in the summary), never a PASS.
@@ -759,8 +822,10 @@ its outcome.
 **A finding outside the change.** The contract asks for a `file:line` that
 appears in the change. A finding whose path is not in the diff, or whose line no
 hunk of that file shows (added or context lines; old-side lines for a deleted
-file), makes the review `invalid_output`, and the lens moves on. Its findings are
-kept as non-blocking leads. A location that is not `path:line` (for example the
+file; for a hunk that only deletes lines, the new-side line where the removed
+lines were), is outside the change. If the review has no MUST FIX inside the
+change it is `invalid_output` and the lens moves on, its findings kept as
+non-blocking leads; otherwise it is a BLOCK as above. A location that is not `path:line` (for example the
 PR description) is not judged.
 
 **Routing floors apply to every entry.** Each chain entry must be covered by the

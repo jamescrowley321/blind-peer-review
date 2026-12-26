@@ -43,7 +43,7 @@
 // as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -51,7 +51,7 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses } from "./dispatch.mjs";
+import { chooseLenses, piIsolationArgs } from "./dispatch.mjs";
 import { parseReviewOutput } from "./review-output.mjs";
 const { writeLocalReport } = reportTools;
 
@@ -61,11 +61,11 @@ import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
-import { isFatalChainError, LensChainError, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
+import { isFatalChainError, LensChainError, lensOutcome, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession } = ledgerTools;
+const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -135,7 +135,10 @@ for (let i = 0; i < argv.length; i++) {
     (lensOverride ??= []).push(v.trim());
   }
   else if (a === "--model") { MODEL = argv[++i]; modelExplicit = true; }
-  else if (a === "--preset") PRESET = argv[++i] ?? "";
+  else if (a === "--preset") {
+    PRESET = argv[++i];
+    if (!PRESET) { console.error("error: --preset requires a value"); process.exit(1); }
+  }
   else if (a === "--provider") PROVIDER = argv[++i];
   else if (a === "--slots") {
     slotsFlag = argv[++i];
@@ -162,7 +165,10 @@ catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 let models;
 try { models = localModelChooser({ preset: PRESET, model: modelExplicit ? MODEL : null, fallback: MODEL, root: ROOT }); }
 catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
-if (models.preset) {
+if (models.preset && modelExplicit) {
+  const how = process.argv.includes("--model") ? `--model ${MODEL}` : `MODEL=${MODEL}`;
+  console.error(`${how} overrides preset '${models.preset.name}': every lens runs ${MODEL}, not the preset's per-lens models.`);
+} else if (models.preset) {
   console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json` +
     ((process.env.MODELS_CONFIG || "").trim() ? "; MODELS_CONFIG overrides its routing floors." : ", with its routing floors (models_config)."));
 }
@@ -197,9 +203,23 @@ console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 // removed) first: the sandbox's handler re-raises the signal, and a listener
 // still attached at that moment would swallow it.
 const live = new Set();
+// The private pi session dirs of the attempts in flight (#213). Each is removed
+// in its attempt's finally; these handlers cover the ways out that never reach
+// it (a signal, an uncaught error, process.exit), so no transcript is left in
+// the temp dir.
+const liveSessions = new Set();
+const dropSessions = () => {
+  for (const dir of liveSessions) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+  liveSessions.clear();
+};
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
-const forward = (sig) => { for (const child of live) child.kill(sig); };
+const forward = (sig) => { for (const child of live) child.kill(sig); dropSessions(); };
 for (const sig of SIGNALS) process.once(sig, forward);
+// And on a way out with no signal (an uncaught error, process.exit): an "exit"
+// listener can only do synchronous work, which kill() and rmSync are.
+// Registered before the sandbox's own exit handler, so pi is stopped before its
+// config is deleted.
+process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); dropSessions(); });
 
 // Every attempt of every lens's chain, in the attempt ledger (#213).
 const ledger = createLedger();
@@ -236,9 +256,14 @@ function runPi(input, model, sessionDir) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
-    // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
-    // would otherwise be able to turn retries or compaction back on.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, "--no-approve", "--session-dir", sessionDir], {
+    // piIsolationArgs (shared with dispatch.mjs): read-only tools, and nothing
+    // from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
+    // extensions or MCP servers. The session goes only into this attempt's
+    // private sessionDir (for the attempt ledger, #213). --no-approve also
+    // matters for the sandbox: a repo's .pi/settings.json overrides agent-dir
+    // settings, and could turn retries or compaction back on. The lens still
+    // reads the patch and source files, so the read tools stay.
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...piIsolationArgs(sessionDir)], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     live.add(child);
@@ -248,7 +273,7 @@ function runPi(input, model, sessionDir) {
       child[stream].on("data", (d) => {
         out.bytes[stream] += d.length;
         if (out.bytes[stream] > MAX_BUFFER) {
-          overflow ??= new Error(`${stream} maxBuffer length exceeded`);
+          overflow ??= Object.assign(new Error(`${stream} maxBuffer length exceeded`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
           child.kill("SIGTERM");
           return;
         }
@@ -317,28 +342,51 @@ async function reviewLens(key, log, signal) {
   // failure class (and, for a failure no model can fix, stop/fatal).
   const attempt = async (model, n) => {
     const label = planned > 1 ? `attempt ${n}/${planned} ${model}` : model;
-    // A private session dir, read for the attempt ledger and then removed: pi's
-    // session holds the served model and the cost (#213).
-    const sessionDir = mkdtempSync(join(OUT, ".pi-session-"));
-    const started = performance.now();
-    const res = await runPi(prompt, model, sessionDir);
-    const session = readPiSessionDir(sessionDir)?.text;
-    const meta = { elapsedMs: performance.now() - started, usage: usageFromPiSession(session) };
-    rmSync(sessionDir, { recursive: true, force: true });
+    // A private 0700 session dir outside the repo, read for the attempt ledger
+    // and then removed: pi's session holds the served model and the cost
+    // (#213). Outside the repo, because every lens's read tools are rooted
+    // there. Null means no session is kept and the ledger reads "unknown".
+    // Removed in a finally, so an attempt that throws leaves nothing behind.
+    const sessionDir = privateSessionDir(repo);
+    if (sessionDir) liveSessions.add(sessionDir);
+    let res, session = "", meta;
+    try {
+      const started = performance.now();
+      res = await runPi(prompt, model, sessionDir);
+      const elapsedMs = performance.now() - started;
+      try { session = sessionDir ? readPiSessionDir(sessionDir)?.text ?? "" : ""; } catch { session = ""; }
+      let usage;
+      try { usage = usageFromPiSession(session); } catch { usage = usageFromPiSession(""); }
+      meta = { elapsedMs, usage };
+    } finally {
+      removeSessionDir(sessionDir, (m) => log(`  ! warning: ${m}`));
+      liveSessions.delete(sessionDir);
+    }
     if (res.error && res.status === undefined) {
       // pi could not be started: every lens and every model would fail the
       // same way, so this is a config error that stops the run.
       log(`  ! ${label}: could not run ${PI_BIN}: ${res.error.message}`);
       diagnose(name, res.error.message);
-      return { ok: false, class: classifyFailure({ text: `${res.error.code} ${res.error.message}` }).class, stop: true, fatal: true, note: `could not run ${PI_BIN}`, meta };
+      return { ok: false, class: classifyFailure({ code: res.error.code }).class, stop: true, fatal: true, note: `could not run ${PI_BIN}`, meta };
     }
     const out = res.stdout || "";
     try {
       writeOutput(join(OUT, `${key}.json`), out);
+      // With a chain, every attempt's raw output is also kept on its own, so a
+      // later attempt never overwrites what an earlier one reported.
+      if (planned > 1) writeOutput(join(OUT, `${key}.attempt-${n}.json`), out);
       if (res.status !== 0) writeOutput(join(OUT, `${key}.err`), res.stderr || "");
     } catch (e) {
       log(`  ! could not safely write review output: ${e.message}`);
       return { ok: false, class: "unknown", stop: true, note: e.message, meta };
+    }
+    // Output over the cap: this runner killed pi, so its exit status says
+    // nothing about the provider. Classified before the status check, which
+    // would otherwise read the kill as a provider_error.
+    if (res.error) {
+      log(`  ! ${label}: ${res.error.message}, invalid_output`);
+      diagnose(name, res.error.message);
+      return { ok: false, class: classifyFailure({ code: res.error.code }).class, note: "invalid_output", meta };
     }
     if (res.status !== 0) {
       diagnose(name, res.stderr);
@@ -352,17 +400,19 @@ async function reviewLens(key, log, signal) {
     // One parser for both runners (#230): bare JSON, or exactly one fenced
     // block with or without prose around it, then the findings contract, then
     // every finding inside the changed lines (#212).
-    const result = res.error
-      ? { ok: false, class: "invalid_output", why: res.error.message, parsed: null }
-      : parseReviewOutput(out, { lens: name, changed });
+    const result = parseReviewOutput(out, { lens: name, changed });
     if (!result.ok) {
       // pi can exit 0 after a provider error; its session then says which.
       const failureClass = outcomeFromPiSession(session) || result.class;
       log(`  ! ${label}: ${join(OUT, `${key}.json`)} is not a valid review (${failureClass})`);
       diagnose(name, `${result.why}\n${out}`);
-      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), meta };
+      // Its in-diff MUST FIX findings are carried: no later attempt can drop them.
+      const carried = result.carried || [];
+      if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX inside the change carried forward`);
+      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta };
     }
-    return { ok: true, value: result.review, meta };
+    if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines dropped to leads`);
+    return { ok: true, value: { review: result.review, outside: result.outside || [] }, meta };
   };
 
   const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push(a) });
@@ -370,17 +420,27 @@ async function reviewLens(key, log, signal) {
 }
 
 /** A chain's result as the lens's verdict row. */
+// A carried MUST FIX (lens-chain.mjs lensOutcome): a later PASS cannot clear
+// it, and a chain that never completes still BLOCKs on it.
 function lensVerdict(key, name, r, log) {
+  const o = lensOutcome(r, (v) => v.review.findings);
+  const carriedNote = o.carried.length
+    ? `${o.carried.length} MUST FIX carried from attempt ${[...new Set(o.carried.map((c) => c.attempt))].join(", ")}` : "";
   if (r.ok) {
-    const must = r.value.findings.filter((f) => f && f.severity === "MUST FIX").length;
-    log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""})`);
-    return { key, name, state: must ? "BLOCK" : "PASS", must, findings: r.value.findings };
+    log(`  → ${join(OUT, `${key}.json`)} (${o.must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""}${carriedNote ? `; ${carriedNote}` : ""})`);
+    const leads = r.value.outside?.length ? { leads: salvageLeads({ findings: r.value.outside }) } : {};
+    return { key, name, state: o.state, must: o.must, findings: o.findings, ...leads };
   }
   if (r.cancelled) log(`  ! run cancelled: no further attempts`);
-  else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s) — lens FAILED`);
+  else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s)${o.state === "BLOCK" ? "" : " — lens FAILED"}`);
   else if (r.stopped && r.attempts.length) log(`  ! stopped on ${r.class}: another model cannot fix it`);
+  const leads = r.last?.leads ? { leads: r.last.leads } : {};
+  if (o.state === "BLOCK") {
+    log(`  → BLOCK: ${carriedNote}; the chain did not complete (${r.class})`);
+    return { key, name, state: "BLOCK", must: o.must, findings: o.findings, note: `${carriedNote}; chain incomplete (${r.class})`, ...leads };
+  }
   return { key, name, state: "FAILED", must: 0, note: r.last?.note || r.class,
-    failure: classifyFailure({ kind: r.class }), ...(r.last?.leads ? { leads: r.last.leads } : {}) };
+    failure: classifyFailure({ kind: r.class }), ...leads };
 }
 
 // A chain stopped on an exhausted budget, a bad key or a pi that cannot run is

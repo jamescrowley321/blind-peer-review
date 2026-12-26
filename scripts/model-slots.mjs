@@ -29,6 +29,9 @@
 // Size: --slots N, else BPR_SLOTS, else 3.
 
 export const DEFAULT_SLOTS = 3;
+// More slots than this is unbounded parallelism under another name: a run has
+// at most a handful of lenses, and each holds one slot for its whole chain.
+export const MAX_SLOTS = 16;
 
 /** Thrown to the callers of tasks that were queued when the pool was cancelled. */
 export class SlotsCancelledError extends Error {
@@ -43,13 +46,17 @@ export function isFatalError(error) {
   return error !== null && typeof error === "object" && error.fatal === true;
 }
 
-/** Parse a pool size. Digits only: "1.5", "1e2" and "3x" are mistakes, not 1, 100 and 3. */
+/**
+ * Parse a pool size. Digits only: "1.5", "1e2" and "3x" are mistakes, not 1, 100
+ * and 3. Capped at MAX_SLOTS.
+ */
 export function parseSlots(value, source) {
   const s = String(value ?? "").trim();
   const n = /^\d+$/.test(s) ? Number(s) : NaN;
   if (!Number.isSafeInteger(n) || n < 1) {
     throw new Error(`${source} must be a positive integer, got ${JSON.stringify(value)}`);
   }
+  if (n > MAX_SLOTS) throw new Error(`${source} must be at most ${MAX_SLOTS}, got ${n}`);
   return n;
 }
 
@@ -75,18 +82,25 @@ export function resolveSlots({ flag = null, env = {} } = {}) {
  *   cancel: (reason: unknown) => void,
  *   readonly running: number,
  *   readonly queued: number,
+ *   readonly isCancelled: boolean,
  *   readonly cancelled: unknown,
  * }}
  */
 export function createSlotPool({ size = DEFAULT_SLOTS, isFatal = isFatalError } = {}) {
-  if (!Number.isSafeInteger(size) || size < 1) throw new RangeError(`slot pool size must be a positive integer, got ${size}`);
+  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_SLOTS) {
+    throw new RangeError(`slot pool size must be an integer from 1 to ${MAX_SLOTS}, got ${size}`);
+  }
   const queue = [];              // { task, resolve, reject }, FIFO
   const controller = new AbortController();
   let running = 0;
+  // Whether the pool is cancelled is its own flag, not the truthiness of the
+  // reason: a task may throw "" or 0, and that must still stop the queue.
+  let isCancelled = false;
   let cancelled = null;          // the first fatal reason, once cancelled
 
   function cancel(reason) {
-    if (cancelled) return;
+    if (isCancelled) return;
+    isCancelled = true;
     cancelled = reason ?? new Error("cancelled");
     controller.abort(cancelled);
     for (const job of queue.splice(0)) job.reject(new SlotsCancelledError(cancelled));
@@ -113,7 +127,7 @@ export function createSlotPool({ size = DEFAULT_SLOTS, isFatal = isFatalError } 
 
   function schedule(task) {
     if (typeof task !== "function") throw new TypeError("schedule() needs a function");
-    if (cancelled) return Promise.reject(new SlotsCancelledError(cancelled));
+    if (isCancelled) return Promise.reject(new SlotsCancelledError(cancelled));
     return new Promise((resolve, reject) => {
       queue.push({ task, resolve, reject });
       next();
@@ -126,6 +140,8 @@ export function createSlotPool({ size = DEFAULT_SLOTS, isFatal = isFatalError } 
     cancel,
     get running() { return running; },
     get queued() { return queue.length; },
+    get isCancelled() { return isCancelled; },
+    /** The reason the pool was cancelled with (may itself be falsy); null until then. Test isCancelled. */
     get cancelled() { return cancelled; },
   };
 }

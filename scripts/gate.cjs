@@ -17,7 +17,7 @@
 const { buildReport, renderReport, parseReview } = require(__dirname + "/findings-report.cjs");
 const { headSha: resolveHeadSha } = require(__dirname + "/head-sha.cjs");
 const { combinedVerdict } = require(__dirname + "/reviewer-failure.cjs");
-const { readLedgerDir } = require(__dirname + "/attempt-ledger.cjs");
+const { readLedgerDir, lensKeysFor } = require(__dirname + "/attempt-ledger.cjs");
 
 async function run({ core, github, context, env }) {
   // Validated here, not assumed. action.yml always sets both, but a module that
@@ -78,7 +78,8 @@ async function run({ core, github, context, env }) {
     // Ledger files the lens jobs of this run uploaded (#213), for this head
     // only. Display only: they name why a lens failed and what each attempt
     // cost, but never change a verdict or the setFailed calls below.
-    const ledger = env.LEDGER_DIR ? readLedgerDir(env.LEDGER_DIR, { headSha }) : [];
+    // Each artifact is bound to its expected lens by key; see readLedgerDir.
+    const ledger = env.LEDGER_DIR ? readLedgerDir(env.LEDGER_DIR, { headSha, lenses: lensKeysFor(EXPECTED) }) : [];
     const lastFailure = (name) => ledger.filter((a) => a.lensName === name && a.outcome !== "ok").at(-1)?.outcome;
     const entries = EXPECTED.map((name) => {
       const review = latestByLens.get(name);

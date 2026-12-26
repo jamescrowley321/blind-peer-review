@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { extractReviewJson, parseReviewOutput } from "./review-output.mjs";
+import { changedLines, extractReviewJson, findingsOutsideDiff, parseReviewOutput } from "./review-output.mjs";
 import * as dispatchModule from "./dispatch.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -67,7 +67,7 @@ test("a fence marker inside a JSON string is not a fence", () => {
 // ── parse + validate ──
 
 test("parseReviewOutput validates the extracted object against the findings contract", () => {
-  assert.deepEqual(parseReviewOutput(`ok:\n${fence(body)}`, { lens: LENS }), { ok: true, review });
+  assert.deepEqual(parseReviewOutput(`ok:\n${fence(body)}`, { lens: LENS }), { ok: true, review, outside: [] });
   const wrongLens = parseReviewOutput(body, { lens: "Cold Read" });
   assert.equal(wrongLens.ok, false);
   assert.equal(wrongLens.class, "invalid_output");
@@ -158,4 +158,49 @@ test("dispatch: prose plus one fenced JSON block is a review, not a FAILED lens"
   });
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.match(run.stdout, /Verdict: PASS/);
+});
+
+// ── changedLines: hunk state, not line prefixes (review of #239) ─────────────
+
+test("changedLines: a removed line starting '-- ' or an added line starting '++ ' is hunk content, not a file header", () => {
+  const diff = [
+    "diff --git a/q.sql b/q.sql",
+    "--- a/q.sql",
+    "+++ b/q.sql",
+    "@@ -1,3 +1,3 @@",
+    " select 1;",
+    "--- a SQL comment, removed",
+    "+++ b/evil.js",
+    " select 2;",
+    "@@ -10,1 +10,2 @@",
+    " x",
+    "+y",
+    "",
+  ].join("\n");
+  const changed = changedLines(diff);
+  assert.deepEqual([...changed.keys()], ["q.sql"]);
+  assert.deepEqual(changed.get("q.sql"), [[1, 3], [10, 11]]);
+});
+
+test("changedLines: headers are recognised again after a hunk ends, and b/ prefixes are stripped", () => {
+  const diff = [
+    "diff --git a/a.js b/a.js", "--- a/a.js", "+++ b/a.js", "@@ -1 +1 @@", "-x", "+y",
+    "diff --git a/b.js b/b.js", "--- a/b.js", "+++ b/b.js", "@@ -4,0 +5,1 @@", "+z",
+    "",
+  ].join("\n");
+  const changed = changedLines(diff);
+  assert.deepEqual(changed.get("a.js"), [[1, 1]]);
+  assert.deepEqual(changed.get("b.js"), [[5, 5]]);
+});
+
+test("changedLines: a hunk that only deletes lines anchors at its new-side position", () => {
+  // `+7,0`: the removed lines were after new line 7, so 7 and 8 bracket them.
+  const diff = ["diff --git a/d.js b/d.js", "--- a/d.js", "+++ b/d.js", "@@ -8,2 +7,0 @@", "-gone();", "-gone();", ""].join("\n");
+  const changed = changedLines(diff);
+  assert.deepEqual(changed.get("d.js"), [[7, 8]]);
+  const f = (location) => ({ severity: "MUST FIX", location, detail: "d", recommendation: "r" });
+  assert.deepEqual(findingsOutsideDiff([f("d.js:7"), f("d.js:8")], changed), []);
+  assert.deepEqual(findingsOutsideDiff([f("d.js:30")], changed).map((x) => x.index), [0]);
+  // At the top of a file (`+0,0`) the anchor is line 1.
+  assert.deepEqual(changedLines(["--- a/t.js", "+++ b/t.js", "@@ -1,1 +0,0 @@", "-x", ""].join("\n")).get("t.js"), [[1, 1]]);
 });

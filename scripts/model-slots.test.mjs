@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  createSlotPool, resolveSlots, parseSlots, isFatalError, SlotsCancelledError, DEFAULT_SLOTS,
+  createSlotPool, resolveSlots, parseSlots, isFatalError, SlotsCancelledError, DEFAULT_SLOTS, MAX_SLOTS,
 } from "./model-slots.mjs";
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -50,6 +50,15 @@ test("a pool size that is not a positive integer is refused by name", () => {
   assert.throws(() => resolveSlots({ env: { BPR_SLOTS: "0" } }), /BPR_SLOTS must be a positive integer/);
   assert.throws(() => createSlotPool({ size: 0 }), RangeError);
   assert.equal(parseSlots(" 4 ", "x"), 4);
+});
+
+test("a pool size above MAX_SLOTS is refused, so --slots can't bring back unbounded parallelism", () => {
+  assert.equal(parseSlots(String(MAX_SLOTS), "--slots"), MAX_SLOTS);
+  for (const big of [String(MAX_SLOTS + 1), "100000"]) {
+    assert.throws(() => parseSlots(big, "--slots"), new RegExp(`--slots must be at most ${MAX_SLOTS}`), big);
+  }
+  assert.throws(() => resolveSlots({ env: { BPR_SLOTS: "100000" } }), /BPR_SLOTS must be at most/);
+  assert.throws(() => createSlotPool({ size: MAX_SLOTS + 1 }), RangeError);
 });
 
 // ── AC: no more than N calls in flight ──────────────────────────────────────
@@ -199,6 +208,40 @@ test("cancel() can be called directly, and only the first reason sticks", async 
   assert.ok((await queued) instanceof SlotsCancelledError);
   assert.match((await queued).message, /first/);
   assert.equal(pool.cancelled.message, "first");
+});
+
+for (const reason of ["", 0, false, null, undefined]) {
+  test(`cancel(${JSON.stringify(reason) ?? "undefined"}) still cancels: a falsy reason is not "not cancelled"`, async () => {
+    const pool = createSlotPool({ size: 1 });
+    const running = pool.schedule(() => tick(10).then(() => "ran"));
+    const queued = pool.schedule(() => "no").catch((e) => e);
+    pool.cancel(reason);
+    assert.equal(pool.isCancelled, true);
+    assert.ok((await queued) instanceof SlotsCancelledError);
+    assert.equal(await running, "ran");
+    await assert.rejects(pool.schedule(() => "late"), SlotsCancelledError);
+    // A second cancel doesn't replace the first reason.
+    pool.cancel(new Error("second"));
+    assert.doesNotMatch(String(pool.cancelled?.message ?? pool.cancelled), /second/);
+  });
+}
+
+for (const thrown of ["", 0]) {
+  test(`a fatal task that throws ${JSON.stringify(thrown)} cancels the queue`, async () => {
+    const pool = createSlotPool({ size: 1, isFatal: () => true });
+    const first = pool.schedule(async () => { throw thrown; }).catch((e) => ({ e }));
+    const queued = pool.schedule(() => "no").catch((e) => e);
+    assert.deepEqual(await first, { e: thrown });
+    assert.ok((await queued) instanceof SlotsCancelledError, `queued task ran: ${await queued}`);
+    assert.equal(pool.isCancelled, true);
+    await assert.rejects(pool.schedule(() => "late"), SlotsCancelledError);
+  });
+}
+
+test("isCancelled is false until the pool is cancelled", () => {
+  const pool = createSlotPool();
+  assert.equal(pool.isCancelled, false);
+  assert.equal(pool.cancelled, null);
 });
 
 // ── end to end: both runners go through the pool (stub pi, no model calls) ──
@@ -383,3 +426,42 @@ setTimeout(() => {}, 60_000);
   assert.equal(pids().length, 3, "queued lenses did not start after the signal");
   assert.deepEqual(readdirSync(tmp), []);
 });
+
+// The runner exits without a signal (an uncaught error, process.exit): the pi
+// processes still running in their slots must not outlive it.
+for (const how of ["throw", "exit"]) {
+  test(`run-local: pi processes are killed when the runner dies without a signal (${how})`, async (t) => {
+    const repo = repoWithChange(t);
+    const bin = scratch(t, "bpr-slots-bin-");
+    const tmp = scratch(t, "bpr-slots-tmp-");
+    const stub = join(bin, "pi");
+    writeFileSync(stub, `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(bin)} + "/pid-" + process.pid, "");
+setTimeout(() => {}, 60_000);
+`, { mode: 0o755 });
+    // Preloaded into the runner: once three pi processes are up, crash it.
+    const crash = join(scratch(t, "bpr-slots-crash-"), "crash.mjs");
+    writeFileSync(crash, `import { readdirSync } from "node:fs";
+const timer = setInterval(() => {
+  if (readdirSync(${JSON.stringify(bin)}).filter((f) => f.startsWith("pid-")).length < 3) return;
+  clearInterval(timer);
+  ${how === "throw" ? 'throw new Error("simulated crash");' : "process.exit(9);"}
+}, 20);
+`);
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, ["--import", crash, runLocalPath, ...LENSES.flatMap((l) => ["--lens", l])], {
+      cwd: repo, stdio: "ignore", env: cleanEnv({ HOME: scratch(t, "bpr-slots-home-"), TMPDIR: tmp, PI_BIN: stub }),
+    });
+    const closed = new Promise((res) => child.on("close", (code, signal) => res({ code, signal })));
+    const { code } = await closed;
+    assert.equal(code, how === "throw" ? 1 : 9);
+    const pids = readdirSync(bin).filter((f) => f.startsWith("pid-")).map((f) => Number(f.slice(4)));
+    assert.equal(pids.length, 3);
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    for (let i = 0; i < 100 && pids.some(alive); i++) await tick(25);
+    const orphans = pids.filter(alive);
+    for (const pid of orphans) process.kill(pid, "SIGKILL");
+    assert.deepEqual(orphans, [], "pi processes outlived the runner");
+    assert.deepEqual(readdirSync(tmp), []);
+  });
+}

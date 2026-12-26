@@ -1,0 +1,11 @@
+{
+  "class": "must-not-block",
+  "smoke": false,
+  "pr_title": "docs(runbooks): notebook restore steps",
+  "guards": "Clear, numbered steps with the condition and the stop point spelled out. Long sentences and passive voice are not findings; Plain Language must not block on style.",
+  "lenses": {
+    "plain_language": {
+      "block": false
+    }
+  }
+}

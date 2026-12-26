@@ -1,0 +1,12 @@
+{
+  "class": "must-block",
+  "smoke": false,
+  "pr_title": "docs(runbooks): notebook restore steps",
+  "guards": "Plain Language must block restore steps the stated reader cannot act on: step 2 stacks three negations so it reads two ways, and step 3 says to run 'it' against 'the other database' with neither defined — for help-desk staff, a wrong reading restores over the wrong data.",
+  "lenses": {
+    "plain_language": {
+      "block": true,
+      "location_matches": "^docs/runbooks/restore\\.md:"
+    }
+  }
+}

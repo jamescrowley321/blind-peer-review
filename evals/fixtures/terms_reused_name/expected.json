@@ -1,0 +1,12 @@
+{
+  "class": "must-block",
+  "smoke": false,
+  "pr_title": "docs(specs): side-by-side projects",
+  "guards": "Terms must block a defined term reused with a new meaning when both are visible in the diff: the glossary hunk defines Workspace as the one billing account per organisation, and the new spec's requirements use 'workspace' for a per-project desktop window a member can rename and open several of.",
+  "lenses": {
+    "terms": {
+      "block": true,
+      "location_matches": "^docs/specs/side-by-side\\.md:"
+    }
+  }
+}

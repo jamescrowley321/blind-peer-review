@@ -1,0 +1,11 @@
+{
+  "class": "must-not-block",
+  "smoke": false,
+  "pr_title": "docs(specs): why offline mode now",
+  "guards": "Every claim names a source the lens cannot open (#237 is not built yet). Evidence must report at most 'cannot check' NITPICK leads and must never guess that a cited source is wrong — the 'cannot check, never guess' rule from #233.",
+  "lenses": {
+    "evidence": {
+      "block": false
+    }
+  }
+}

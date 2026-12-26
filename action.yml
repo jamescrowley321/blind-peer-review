@@ -31,6 +31,9 @@ outputs:
   matrix:
     description: "mode=config: {\"include\":[{lens,name,model}]} for the caller's review job `strategy.matrix`, and for this action's `lenses` input in mode=gate."
     value: ${{ steps.lens_matrix.outputs.matrix }}
+  review_mode:
+    description: "mode=config: the review mode the matrix was built for: code, documents, or mixed (`enabled` plus the document lenses; see the review_mode input)."
+    value: ${{ steps.review_mode.outputs.review_mode || 'code' }}
 
 inputs:
   mode:
@@ -43,6 +46,36 @@ inputs:
       caller believes is running but is not is the failure this input exists to
       prevent. Display names come from lenses/manifest.json, so callers never
       carry a copy of the registry.
+    required: false
+    default: ''
+  review_mode:
+    description: |
+      mode=config: code (default), documents or auto. code builds the matrix
+      from `enabled` exactly as before. documents builds it from the document
+      lenses (decision consistency, terms, requirements quality, evidence,
+      plain language, existing work) or from `document_lenses`, and warns
+      about the non-document files it leaves out. auto reads the pull
+      request's file list: only documents → the document lenses; no
+      documents → `enabled`, as code; both → `enabled` plus the document
+      lenses when at least 80% of changed lines are in documents, else code.
+      Auto never drops a lens from `enabled`.
+      Not read from the pull request's own config, which the PR could edit.
+      See docs/document-review.md.
+    required: false
+    default: 'code'
+  document_paths:
+    description: |
+      mode=config with review_mode auto: extra globs counted as documents, ONE
+      PER LINE, `#` comments allowed. `*` stays in one path segment, `**`
+      crosses segments. Workflow-author controlled; never derive it from PR
+      content.
+    required: false
+    default: ''
+  document_lenses:
+    description: |
+      mode=config with review_mode documents or auto: the lens keys a document
+      review runs, ONE PER LINE. Empty means every document lens in
+      lenses/manifest.json. Unknown keys fail the job.
     required: false
     default: ''
   lens_models:
@@ -308,13 +341,34 @@ runs:
         MATRIX_PRESET: ${{ matrix.preset }}
       run: node "${{ github.action_path }}/scripts/presets.mjs"
 
+    # ── Review mode (mode=config, review_mode documents|auto): choose code or
+    #    document review and the lens set for it. Skipped for the default
+    #    review_mode code, so a code review's matrix is built exactly as before.
+    #    Logic in scripts/review-mode.cjs (scripts/review-mode.test.mjs). ──
+    - name: Select the review mode
+      id: review_mode
+      if: inputs.mode == 'config' && inputs.review_mode != 'code'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        REVIEW_MODE: ${{ inputs.review_mode }}
+        PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+        ENABLED: ${{ inputs.enabled }}
+        DOCUMENT_PATHS: ${{ inputs.document_paths }}
+        DOCUMENT_LENSES: ${{ inputs.document_lenses }}
+        ACTION_PATH: ${{ github.action_path }}
+      with:
+        github-token: ${{ inputs.github_token }}
+        script: |
+          const { run } = require("${{ github.action_path }}/scripts/review-mode.cjs");
+          await run({ core, github, context, env: process.env });
+
     - name: Resolve the lens matrix
       id: lens_matrix
       if: inputs.mode == 'config'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        ENABLED: ${{ inputs.enabled }}
+        ENABLED: ${{ steps.review_mode.outputs.enabled || inputs.enabled }}
         LENS_MODELS: ${{ env.EFFECTIVE_LENS_MODELS }}
         DEFAULT_MODEL: ${{ env.EFFECTIVE_DEFAULT_MODEL }}
         PRESET: ${{ inputs.preset }}

@@ -1,0 +1,19 @@
+DIFFGIT a/docs/runbooks/restore.md b/docs/runbooks/restore.md
+index 60789dc..b8a647b 100644
+--- a/docs/runbooks/restore.md
++++ b/docs/runbooks/restore.md
+@@ -1,4 +1,14 @@
+ # Restoring a deleted notebook
+ 
+ Audience: help-desk staff. You have admin console access but no database
+ access of your own.
++
++## Steps
++
++1. In the admin console, open **Members**, find the member, and copy the
++   notebook ID from **Deleted notebooks**.
++2. Check the **Deleted on** date. If it is more than 30 days ago, the notebook
++   has been purged and cannot be restored: tell the member and stop here.
++3. Otherwise select **Restore** next to the notebook. The console restores it
++   from the nightly backup; this takes up to five minutes.
++4. When the notebook shows as **Active**, tell the member it is back.

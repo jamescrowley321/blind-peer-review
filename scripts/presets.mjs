@@ -225,14 +225,27 @@ function recency(rel) {
  *     (the axis that replicates), and the lens clears every scorecard threshold
  *     in the most recent run and in a majority of runs (recall does not
  *     replicate at n=1 — docs/model-selection.md §6).
+ *
+ * Document lenses (`"mode": "documents"` in the manifest, #233) are held out:
+ * they have fixtures but no scored run yet, so a preset makes no evidence
+ * claim for them and routes them to its default_model unmeasured, as
+ * docs/document-review.md says. They are skipped, not given invented evidence.
  */
+export function documentLensKeys(root) {
+  try {
+    const m = JSON.parse(readFileSync(join(root, "lenses", "manifest.json"), "utf8"));
+    return new Set((m.lenses || []).filter((l) => l.mode === "documents").map((l) => l.key));
+  } catch { return new Set(); }
+}
+
 export function checkEvidence(p, { names, root }) {
   const problems = [];
   const resultsRoot = resolve(root, "evals", "results");
   const lensesFor = {};
+  const unmeasured = documentLensKeys(root);
   // Every entry of a lens's chain can end up reviewing it, so each must be
   // backed by evidence for that lens — a fallback is not exempt.
-  for (const lens of Object.keys(names)) {
+  for (const lens of Object.keys(names).filter((k) => !unmeasured.has(k))) {
     for (const m of presetChainFor(p, lens)) (lensesFor[m] ??= []).push(lens);
   }
   // Every valid result per model, for the no-cherry-picking rule.

@@ -1,0 +1,24 @@
+DIFFGIT a/docs/decisions.md b/docs/decisions.md
+index b6a790e..48cbc6f 100644
+--- a/docs/decisions.md
++++ b/docs/decisions.md
+@@ -5,12 +5,19 @@ new entry that supersedes it; the old entry is then marked "Superseded by D-xxx"
+ 
+ ## D-003 Store attachments in object storage
+ 
+ - Status: Accepted (2026-03-02)
+ - Decision: Attachments are stored in object storage, never in the database.
+ 
+ ## D-004 Resolve sync conflicts per field
+ 
+ - Status: Accepted (2026-04-11)
+ - Decision: When two devices edit the same note offline, changes merge field by
+   field and the last writer wins for each field. No edit is discarded.
+ - Why: Beta users lost work when a whole-note overwrite discarded their edits.
++
++## D-007 Simplify offline sync
++
++- Status: Accepted (2026-11-20)
++- Decision: When two devices edit the same note offline, the server copy wins
++  and the other device's local edits are discarded.
++- Why: Per-field merge is costly to maintain.

@@ -1,0 +1,23 @@
+DIFFGIT a/docs/specs/search.md b/docs/specs/search.md
+index fbeb3de..85cac81 100644
+--- a/docs/specs/search.md
++++ b/docs/specs/search.md
+@@ -1,12 +1,18 @@
+ # Fuzzy search
+ 
+ ## Problem
+ 
+ Members misspell note titles and get no results.
+ 
++## Decision
++
++The load test in the appendix measured a p95 of 120 ms for /search, so fuzzy
++matching, which adds about 50 ms, fits inside the 200 ms search budget. We will
++ship fuzzy matching without a new search index.
++
+ ## Appendix: load test results (2026-11-03)
+ 
+ | Endpoint | p50 | p95 |
+ |---|---|---|
+ | /search | 210 ms | 480 ms |
+ | /notes | 40 ms | 90 ms |

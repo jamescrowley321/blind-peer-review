@@ -167,6 +167,44 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 
 // ── run-local.mjs end to end, with a fake HOME and a stub pi ────────────────
 
+test("models: the floor is checked for every model the run uses, not just one", (t) => {
+  // A run whose lenses use two models (a preset): a floor covering only one of
+  // them must fail, naming the other, and leave nothing behind.
+  const tmpRoot = scratch(t);
+  assert.throws(
+    () => createPiSandbox({ tmpRoot, modelsConfig: floored(MODEL), models: [MODEL, "google/gemini-3.8-flash"] }),
+    /runs 'google\/gemini-3\.8-flash', which has no entry/,
+  );
+  assert.deepEqual(readdirSync(tmpRoot), []);
+  const both = JSON.stringify({ providers: { openrouter: { modelOverrides: {
+    [MODEL]: { compat: { openRouterRouting: { data_collection: "deny" } } },
+    "google/gemini-3.8-flash": { compat: { openRouterRouting: { data_collection: "deny" } } },
+  } } } });
+  const box = createPiSandbox({ tmpRoot, modelsConfig: both, models: [MODEL, "google/gemini-3.8-flash"] });
+  t.after(() => box.cleanup());
+  assert.deepEqual(box.warnings, []);
+});
+
+test("models: a model no lens uses is not checked (no false failure)", (t) => {
+  const tmpRoot = scratch(t);
+  const box = createPiSandbox({ tmpRoot, modelsConfig: floored("google/gemini-3.8-flash"), models: ["google/gemini-3.8-flash"] });
+  t.after(() => box.cleanup());
+  assert.deepEqual(box.warnings, []);
+});
+
+test("models: the escape hatch still applies, with a warning per uncovered model", (t) => {
+  const tmpRoot = scratch(t);
+  const box = createPiSandbox({ tmpRoot, modelsConfig: floored("other/model"), models: [MODEL, "google/gemini-3.8-flash"], allowUnflooredModel: true });
+  t.after(() => box.cleanup());
+  assert.equal(box.warnings.length, 2);
+});
+
+test("models: an empty list is 'no model pinned', which fails closed under a floor", (t) => {
+  const tmpRoot = scratch(t);
+  assert.throws(() => createPiSandbox({ tmpRoot, modelsConfig: floored(), models: [] }), /no model is pinned/);
+  assert.throws(() => createPiSandbox({ tmpRoot, modelsConfig: floored(), models: ["", "  "] }), /no model is pinned/);
+});
+
 test("a compliance floor with no model pinned fails closed, unless explicitly allowed", (t) => {
   // No model means pi runs its own default, which no floor entry can be known
   // to cover — so the floor would silently not apply.
@@ -260,9 +298,15 @@ test("run-local: pi gets a private agent dir with retries/compaction off; ~/.pi/
   // Project-local pi config can't turn retries back on, and the repo under
   // review can't add context files, skills, extensions or MCP servers, or widen
   // the read-only toolset: the same isolation dispatch.mjs --reviewer pi uses.
-  for (const flag of ["--no-approve", "--no-session", "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp"]) {
+  for (const flag of ["--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp"]) {
     assert.ok(r.rec.argv.includes(flag), `run-local pi argv lacks ${flag}: ${r.rec.argv.join(" ")}`);
   }
+  // The session is persisted only into the attempt's private session dir (the
+  // attempt ledger reads it, #213), never pi's default session store.
+  assert.ok(!r.rec.argv.includes("--no-session"));
+  assert.ok(r.rec.argv.includes("--session-dir"), `run-local pi argv lacks --session-dir: ${r.rec.argv.join(" ")}`);
+  const sessionDir = r.rec.argv[r.rec.argv.indexOf("--session-dir") + 1];
+  assert.ok(sessionDir.startsWith(r.tmp), `session dir ${sessionDir} is not under the temp root`);
   assert.equal(r.rec.argv[r.rec.argv.indexOf("--tools") + 1], "read,grep,find,ls");
   // Gone afterwards.
   assert.equal(existsSync(r.rec.agent), false);

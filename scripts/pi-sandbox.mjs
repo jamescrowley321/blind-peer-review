@@ -62,6 +62,8 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  * @param {object}  [opts]
  * @param {string}  [opts.modelsConfig]         raw models_config JSON ("" / undefined: none)
  * @param {string}  [opts.model]                model this run uses, for the floor check
+ * @param {string[]} [opts.models]              every model this run uses (e.g. one per lens
+ *                                              under a preset); checked with `model`, each one
  * @param {boolean} [opts.allowUnflooredModel]  the CI `allow_unfloored_model` escape hatch
  * @param {string}  [opts.tmpRoot]              parent dir (default os.tmpdir())
  * @param {boolean} [opts.cleanupOnExit]        also delete on process exit and SIGINT/SIGTERM/SIGHUP
@@ -69,10 +71,13 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  *            env: (base?: object) => object, cleanup: () => void}}
  */
 export function createPiSandbox({
-  modelsConfig = "", model = "", allowUnflooredModel = false, tmpRoot = tmpdir(), cleanupOnExit = false,
+  modelsConfig = "", model = "", models = [], allowUnflooredModel = false, tmpRoot = tmpdir(), cleanupOnExit = false,
 } = {}) {
   // Validate before touching the filesystem, so a rejected config leaves nothing.
   const warnings = [];
+  // Every distinct model the run sends a request to. A floor is checked against
+  // each: one lens on an uncovered model is enough to send the diff unfloored.
+  const used = [...new Set([model, ...(models || [])].map((m) => (m || "").trim()).filter(Boolean))];
   if ((modelsConfig || "").trim()) {
     const config = validateModelsConfig(modelsConfig);
     if (!allowUnflooredModel) {
@@ -80,7 +85,7 @@ export function createPiSandbox({
       // then pi runs its own default model, which no floor entry is known to
       // cover. Fail closed rather than send the diff with the floor unapplied.
       const floored = floorModelIds(config);
-      if (!(model || "").trim() && floored.length) {
+      if (!used.length && floored.length) {
         throw new Error(
           `MODELS_CONFIG sets a zdr/data_collection floor for ${floored.map((i) => `'${i}'`).join(", ")} ` +
           `but no model is pinned, so pi would run its default model with none of that floor ` +
@@ -88,11 +93,15 @@ export function createPiSandbox({
           `to state that running unfloored is intended.`,
         );
       }
-      const gap = complianceFloorGap(config, model);
-      if (gap) throw new Error(gap);
+      for (const m of used) {
+        const gap = complianceFloorGap(config, m);
+        if (gap) throw new Error(gap);
+      }
     }
-    const warning = modelKeyMismatch(config, model);
-    if (warning) warnings.push(warning);
+    for (const m of used) {
+      const warning = modelKeyMismatch(config, m);
+      if (warning) warnings.push(warning);
+    }
   }
 
   const root = mkdtempSync(join(tmpRoot, "bpr-pi-"));

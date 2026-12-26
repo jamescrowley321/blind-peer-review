@@ -514,6 +514,28 @@ test("dispatch --reviewer pi: the same chain, the same fallback", (t) => {
   assert.match(quota.stdout, /Tooling \(quota\)/);
 });
 
+test("dispatch --reviewer pi: a chain whose floors cover only the first model fails before pi starts, unless ALLOW_UNFLOORED_MODEL", (t) => {
+  const repo = repoWithChange(t);
+  const log = join(repo, "calls.log");
+  writeFileSync(join(repo, "diff.patch"), spawnSync("git", ["diff", "main"], { cwd: repo, encoding: "utf8" }).stdout);
+  writeFileSync(join(repo, "pi"), readFileSync(stubPi(repo)));
+  chmodSync(join(repo, "pi"), 0o755);
+  const run = (env) => spawnSync(process.execPath, [join(ROOT, "scripts/dispatch.mjs"), "--repo", repo, "--diff", "diff.patch",
+    "--lens", "security", "--reviewer", "pi", "--model", "m/a,m/b"], {
+    encoding: "utf8",
+    env: { PATH: `${repo}:${process.env.PATH}`, HOME: repo, TMPDIR: tmpdir(), XDG_CONFIG_HOME: join(repo, "xdg"), STUB_LOG: log,
+      STUB_PLAN: JSON.stringify({ "m/a": { stdout: review() } }), MODELS_CONFIG: floorFor("m/a"), ...env },
+  });
+  const gap = run({});
+  assert.notEqual(gap.status, 0, gap.stdout + gap.stderr);
+  assert.match(gap.stderr, /'m\/b'/, "the uncovered fallback is named");
+  assert.equal(calls(log).length, 0, "pi never started");
+  const allowed = run({ ALLOW_UNFLOORED_MODEL: "true" });
+  assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+  assert.match(allowed.stderr, /warning:.*m\/b/);
+  assert.deepEqual(calls(log).map((c) => c.model), ["m/a"]);
+});
+
 // ── a valid MUST FIX is never lost to a later attempt (review of #239) ────────
 //
 // The rule: a MUST FIX at a location inside the change, from any attempt, is

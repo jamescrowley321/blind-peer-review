@@ -259,6 +259,42 @@ jobs:
           fi
           echo "Bash sandbox dependencies are installed and bubblewrap runs."
 
+      # The sandbox protects a fixed set of paths at the top of the session's
+      # working directory (this checkout). Where one does not exist it creates
+      # an empty mount point and bind-mounts /dev/null over it, so inside the
+      # sandbox `git ls-files --others --exclude-standard` lists `.bash_profile`
+      # and the rest as untracked, and scope-diff.mjs up to v3.13.0 fails on the
+      # first one git cannot hash ("unsupported file type", run 52018926753).
+      # Ignoring them here keeps them out of the untracked list. It cannot hide
+      # a PR's change: every file a PR adds or edits is tracked in its checkout,
+      # and exclude rules apply to untracked files only.
+      #
+      # The list is Claude Code 2.1.337's, the version this action pin
+      # installs (src/entrypoints/run.ts: claudeCodeVersion). In its bundled
+      # sandbox runtime the Linux deny list is the dangerous files
+      # [.gitconfig, .gitmodules, .bashrc, .bash_profile, .zshrc, .zprofile,
+      # .profile, .ripgreprc, .mcp.json] and directories [.vscode, .idea,
+      # .claude/commands, .claude/agents], each resolved against the working
+      # directory, plus .git/hooks and .git/config (inside .git, never listed).
+      # A missing directory gets an empty directory, which git does not list,
+      # but it is excluded too in case it falls back to /dev/null. The CLI's
+      # scrub mode also creates empty stubs (package.json, lockfiles, .npmrc,
+      # .env*) and excludes those itself, in the same file. Re-check this list
+      # when the action pin moves.
+      - name: Keep the Bash sandbox's masked paths out of the review scope
+        run: |
+          set -euo pipefail
+          exclude="$(git rev-parse --path-format=absolute --git-path info/exclude)"
+          mkdir -p "$(dirname "$exclude")"
+          {
+            echo
+            echo "# Claude Code Bash sandbox mount points (claude.yml)"
+            for path in .gitconfig .gitmodules .bashrc .bash_profile .zshrc .zprofile .profile .ripgreprc .mcp.json \
+                        .vscode .idea .claude/commands .claude/agents; do
+              echo "/$path"
+            done
+          } >> "$exclude"
+
       # When the review started: the check after the action looks only at
       # comments from then on.
       - id: started
@@ -679,8 +715,21 @@ jobs:
           #     in "Post the review", which holds the tokens and the network.
           # These are text rules, not a sandbox: they stop the routes named
           # here, which is why "Post the review" also scans what it publishes.
+          #
+          # SANDBOX IS MANDATORY: --settings sets
+          # sandbox.allowUnsandboxedCommands to false, so the Bash tool ignores
+          # dangerouslyDisableSandbox and every command runs in bubblewrap (the
+          # schema: "When false, the dangerouslyDisableSandbox parameter is
+          # completely ignored and all commands must run sandboxed"). Claude
+          # Code 2.1.337 already keeps every command sandboxed while
+          # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is on and bubblewrap is present;
+          # this does not depend on that. An inline --settings is the flag
+          # settings source, which outranks user and project settings, and with
+          # it set to false a `true` in the PR's .claude/settings.json is
+          # ignored.
           claude_args: |
             --model claude-opus-5-5
+            --settings '{"sandbox":{"allowUnsandboxedCommands":false}}'
             --add-dir ${{ runner.temp }}/bpr-post
             --allowedTools "Skill,Task,Read,Grep,Glob,Edit(/${{ github.workspace }}/.blind-peer-review/out/**),Edit(/${{ runner.temp }}/bpr-post/review.md),Bash(echo:*),Bash(printf:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(cat:*),Bash(grep:*),Bash(jq:*),Bash(cut:*),Bash(tr:*),Bash(diff:*),Bash(basename:*),Bash(dirname:*),Bash(mkdir:*),Bash(command -v:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git fetch origin:*),Bash(git merge-base:*),Bash(git rev-parse:*),Bash(git ls-files:*),Bash(git blame:*),Bash(node ${{ github.workspace }}/.review-plugin/scripts/scope-diff.mjs:*),Bash(node ${{ github.workspace }}/.review-plugin/scripts/dispatch.mjs --print-reviewer:*)"
             --disallowedTools "WebFetch,WebSearch,Read(//proc/**),Read(//sys/**),Read(//**/.credentials*),Read(//**/.runner),Bash(*.cred*),Bash(*.runn*),Read(/${{ github.workspace }}/.git/config),Bash(*/proc/*),Bash(* /pro*),Bash(*environ*),Bash(*envir*),Bash(*TOKEN*),Bash(*.git/*),Read(/${{ github.workspace }}/.blind-peer-review/lenses/**),Read(/${{ github.workspace }}/.blind-peer-review/config.json),Bash(*.blind-peer-review/lenses*),Bash(*.blind-peer-review/config*),Bash(jq *env*),Bash(jq *ENV*),Bash(git *--ou*),Bash(git *--upl*),Bash(git *--exec*),Bash(git *--open-files-in-pager*),Edit(/${{ github.workspace }}/.git/**),Edit(/${{ github.workspace }}/.review-plugin/**),Edit(~/.claude/**),Edit(~/.config/**),Edit(/${{ runner.temp }}/bpr-trusted/**),Edit(/${{ runner.temp }}/bpr-pr-meta/**),Edit(/${{ runner.temp }}/_runner_file_commands/**),Bash(*_runner_file_commands*),Bash(*GITHUB_ENV*),Bash(*GITHUB_PATH*),Bash(*GITHUB_OUTPUT*),Bash(*BASH_ENV*)"

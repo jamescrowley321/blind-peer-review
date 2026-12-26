@@ -149,6 +149,10 @@ const live = new Set();
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 const forward = (sig) => { for (const child of live) child.kill(sig); };
 for (const sig of SIGNALS) process.once(sig, forward);
+// And on a way out with no signal (an uncaught error, process.exit): an "exit"
+// listener can only do synchronous work, which kill() is. Registered before the
+// sandbox's own exit handler, so pi is stopped before its config is deleted.
+process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); });
 
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.

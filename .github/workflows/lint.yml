@@ -67,6 +67,8 @@ jobs:
             "scripts/citations.cjs",
             "scripts/local-evidence.mjs",
             "scripts/local-evidence.test.mjs",
+            "scripts/source-context.mjs",
+            "scripts/source-context.test.mjs",
             "local-evidence/pyproject.toml",
             "local-evidence/uv.lock",
             "local-evidence/src/local_evidence/data/models.json",
@@ -406,6 +408,16 @@ jobs:
 
       - name: Unit-test the local evidence bridge (not installed, timeout, malformed output, offline env, no shell)
         run: node --test scripts/local-evidence.test.mjs
+
+      # Pinned source context for document reviews (#234): reads only git
+      # objects at the base commit (or a pinned ancestor), never the head or the
+      # working tree; budgets fail closed on a truncated index. Throwaway git
+      # fixtures only; no network, no model.
+      - name: Syntax-check the document source-context module
+        run: node --check scripts/source-context.mjs
+
+      - name: Unit-test document source context (pinned reads, link resolution, budgets, hostile grep terms)
+        run: node --test scripts/source-context.test.mjs
 
       - name: Validate the example workflow's models_config against the allowlist
         run: node scripts/check-example.mjs

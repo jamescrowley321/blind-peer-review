@@ -19,6 +19,7 @@ together.
 | `contracts/shared_review_contract.md` | Shared JSON findings contract |
 | `scripts/run-local.mjs`, `scripts/dispatch.mjs` | Local pi runner; out-of-host lens dispatch (codex, pi, any agent CLI) |
 | `.claude-plugin/`, `skills/check/`, `agents/`, `adapters/` | Plugin and local harness adapters |
+| `scripts/source-context.mjs` | Pinned source context and existing-work index for document reviews (base-commit reads only, hard budgets) |
 | `local-evidence/`, `scripts/local-evidence.mjs` | Optional offline evidence pipeline (Python, uv) and its Node bridge; see `docs/local-evidence.md` |
 | `examples/caller-workflow.yml` | Drop-in consumer workflow |
 | `.github/blind-peer-review/policy.md` | This repo's own Policy & Provenance rules |

@@ -301,8 +301,9 @@ function parseDiffFiles(diff) {
     else if (line.startsWith("deleted file mode")) f.status = "deleted";
     else if (line.startsWith("rename from ")) { f.status = "renamed"; f.oldPath = diffPath(line.slice(12)); }
     else if (line.startsWith("rename to ")) { f.status = "renamed"; f.path = diffPath(line.slice(10)); }
-    else if (line.startsWith("--- ")) { const p = diffPath(line.slice(4), f.prefix[0]); if (p) f.oldPath = p; }
-    else if (line.startsWith("+++ ")) { const p = diffPath(line.slice(4), f.prefix[1]); if (p) f.path = p; else f.path = f.oldPath; }
+    // The rename lines carry exact, unprefixed paths; they win over ---/+++.
+    else if (line.startsWith("--- ")) { const p = diffPath(line.slice(4), f.prefix[0]); if (p && f.status !== "renamed") f.oldPath = p; }
+    else if (line.startsWith("+++ ")) { const p = diffPath(line.slice(4), f.prefix[1]); if (f.status === "renamed") continue; if (p) f.path = p; else f.path = f.oldPath; }
     else if (line.startsWith("Binary files ") || line === "GIT binary patch") f.binary = true;
   }
   finish();

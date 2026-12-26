@@ -397,7 +397,7 @@ async function run({ core, github, context, env }) {
     if (havePr) {
       const { files } = await listFiles();
       const skipped = selectReviewMode({ files, documents }).nonDocumentFiles;
-      if (skipped.length) core.warning(`review_mode documents: these non-document files get document lenses only: ${list(skipped)}. Use review_mode auto or code to code-review them.`);
+      if (skipped.length) core.warning(`review_mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${list(skipped)}. Use review_mode auto or code to code-review them.`);
     }
   } else if (!havePr) {
     core.warning("review_mode auto: no pull request number, so the changed files are unknown — reviewing as code.");
@@ -458,7 +458,7 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
     const warnings = cfg.warning ? [cfg.warning] : [];
     const sel = selectReviewMode({ files: fileStats(diff), override: mode, documents: cfg.documents });
     if (sel.mode === "documents" && sel.nonDocumentFiles.length) {
-      warnings.push(`review mode documents: these non-document files get document lenses only: ${sel.nonDocumentFiles.slice(0, 20).join(", ")}${sel.nonDocumentFiles.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
+      warnings.push(`review mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${sel.nonDocumentFiles.slice(0, 20).join(", ")}${sel.nonDocumentFiles.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
     }
     stdout.write(`${JSON.stringify({
       mode: sel.mode, source: sel.source, reason: sel.reason, lenses: lensesForMode({ manifest, mode: sel.mode, documents: cfg.documents }),

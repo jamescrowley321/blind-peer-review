@@ -473,7 +473,8 @@ catch (e) { die(e.message); }
 let plan, sourceContext = null;
 try {
   const diffText = readFileSync(diffPath, "utf8");
-  const prBody = opt.prBody === null ? "" : readFileSync(isAbsolute(opt.prBody) ? opt.prBody : resolve(repo, opt.prBody), "utf8");
+  // Relative to the current directory, as in run-local.mjs.
+  const prBody = opt.prBody === null ? "" : readFileSync(resolve(opt.prBody), "utf8");
   const cfg = baseDocumentsConfig({ repo, base: opt.base, manifest, modeFlag: opt.mode });
   if (cfg.warning) console.error(`dispatch: warning: ${cfg.warning}`);
   sourceContext = sourceContextProvider({ repo, mergeBase: cfg.commit, diff: diffText, prBody, outDir });

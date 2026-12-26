@@ -325,7 +325,8 @@ test("a file with a BOM agrees with a diff that shows the BOM on new line 1", ()
 const prefixed = (src, dst, path = "docs/a b.md") => md(`diff --git ${src}${path} ${dst}${path}`, `index 1111111..2222222 100644`, `--- ${src}${path}`, `+++ ${dst}${path}`, "@@ -1 +1,2 @@", " # A", "+new", "");
 
 test("diff.mnemonicPrefix paths (c/ i/ w/ o/, and 1/ 2/ for --no-index) are stripped like a/ and b/", () => {
-  for (const [src, dst] of [["i/", "w/"], ["c/", "w/"], ["c/", "i/"], ["o/", "w/"], ["w/", "i/"], ["1/", "2/"], ["a/", "b/"]]) {
+  for (const [src, dst] of [["i/", "w/"], ["c/", "w/"], ["c/", "i/"], ["o/", "w/"], ["1/", "2/"], ["a/", "b/"],
+    ["b/", "a/"], ["w/", "i/"], ["w/", "c/"], ["i/", "c/"], ["w/", "o/"], ["2/", "1/"]]) {
     const [f] = parseDiffFiles(prefixed(src, dst));
     assert.deepEqual([f.path, f.oldPath, f.status], ["docs/a b.md", "docs/a b.md", "modified"], `${src} ${dst}`);
   }
@@ -336,6 +337,11 @@ test("diff.noprefix paths are taken as written, even a path that starts with a/"
     const [f] = parseDiffFiles(prefixed("", "", path));
     assert.deepEqual([f.path, f.oldPath], [path, path], path);
   }
+});
+
+test("a diff.noprefix rename from a/… to b/… keeps the rename lines' paths", () => {
+  const diff = md("diff --git a/x.md b/x.md", "similarity index 90%", "rename from a/x.md", "rename to b/x.md", "--- a/x.md", "+++ b/x.md", "@@ -1 +1 @@", "-x", "+y", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path, f.status]), [["a/x.md", "b/x.md", "renamed"]]);
 });
 
 test("a mnemonic-prefix new file and a rename keep their real paths", () => {

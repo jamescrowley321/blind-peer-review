@@ -312,13 +312,13 @@ test("run-local: an unknown --mode is refused", (t) => {
 
 // ── dispatch.mjs, end to end with a stub command reviewer ──
 
-function dispatch(repo, args = []) {
+function dispatch(repo, args = [], { cwd = undefined } = {}) {
   const stubDir = mkdtempSync(join(tmpdir(), "bpr-stub-"));
   const bin = stubPi(stubDir);
   // The dispatcher's prompt ends naming the lens; the persona H1 does too.
   writeFileSync(join(repo, "diff.patch"), spawnSync("git", ["diff", "main"], { cwd: repo, encoding: "utf8" }).stdout);
   const res = spawnSync(process.execPath, [join(ROOT, "scripts", "dispatch.mjs"), "--repo", repo, "--diff", "diff.patch", "--reviewer", "command", ...args], {
-    encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, XDG_CONFIG_HOME: join(repo, "xdg"), BPR_REVIEWER_CMD: JSON.stringify([bin]) }, timeout: 30_000,
+    cwd, encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, XDG_CONFIG_HOME: join(repo, "xdg"), BPR_REVIEWER_CMD: JSON.stringify([bin]) }, timeout: 30_000,
   });
   const dir = join(stubDir, "prompts");
   const prompts = existsSync(dir) ? Object.fromEntries(readdirSync(dir).map((f) => [f.replace(/\.txt$/, "").replace(/_/g, " "), readFileSync(join(dir, f), "utf8")])) : {};
@@ -359,12 +359,15 @@ test("dispatch: a Markdown-padded code diff runs every code lens with unchanged 
 });
 
 test("dispatch: the documents config comes from the merge base, never from the branch under review", (t) => {
-  // Committed on the branch, so HEAD is not the merge base.
-  const repo = gitRepo({ ...DOC_CHANGE, change: { ...DOC_CHANGE.change, ".blind-peer-review/config.json": JSON.stringify({ documents: { lenses: ["terms"] } }) } }, { commitChange: true });
+  // The hostile config is COMMITTED on the branch, so HEAD is not the merge base.
+  const hostile = { documents: { lenses: ["plain_language"], exclude: ["docs/**"] } };
+  const repo = gitRepo({ ...DOC_CHANGE, change: { ...DOC_CHANGE.change, ".blind-peer-review/config.json": JSON.stringify(hostile) } },
+    { config: { documents: { lenses: ["terms"] } }, commitChange: true });
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const { res, out, prompts } = dispatch(repo, ["--base", "main", "--mode", "documents"]);
   assert.equal(res.status, 0, out);
-  assert.deepEqual(Object.keys(prompts).sort(), DOC_SET.map((k) => NAME[k].replace(/[^A-Za-z]/g, " ")).sort(), "the branch narrowed its own review");
+  assert.deepEqual(Object.keys(prompts).sort(), ["Terms", ...SECURITY_LENSES.map((k) => NAME[k].replace(/[^A-Za-z]/g, " "))].sort(), "the base config's lens set applies");
+  assert.match(prompts.Terms, /docs\/spec\.md:3-11/, "the branch's own exclude must not apply");
 });
 
 test("run-local: a code file renamed to .md keeps the code lenses", (t) => {
@@ -499,7 +502,7 @@ test("run-local: evidence and existing_work get the pinned source context; no ot
     if (SOURCE_CONTEXT_LENSES.some((k) => NAME[k] === name)) continue;
     assert.doesNotMatch(p, /Source context \(bpr\.source-context/, name);
   }
-  assert.match(out, /Source context: .*complete/);
+  assert.match(out, /Source context: ok, base [0-9a-f]{12}; \d+ document\(s\), index \d+ entries complete, \d+ of 300000 chars; sent to evidence and existing_work only/);
   assert.match(readFileSync(join(repo, ".blind-peer-review/out/source-context.md"), "utf8"), /bpr\.source-context\/v1/);
 });
 
@@ -557,4 +560,28 @@ test("dispatch: evidence and existing_work get the pinned source context", (t) =
   assert.match(prompts["Existing Work"], /\[decisions\] docs\/decisions\/001-sync\.md: 001 Sync/);
   assert.match(prompts.Evidence, /Last writer wins\./);
   assert.doesNotMatch(prompts.Terms, /Source context \(bpr\.source-context/);
+});
+
+test("planReview: a forced documents review of a mixed diff tells the security lenses about the code files", () => {
+  const out = mkdtempSync(join(tmpdir(), "bpr-plan-"));
+  try {
+    const plan = planReview({ diff: DOC_DIFF + CODE_DIFF, manifest, modeFlag: "documents", chooseLenses, readFile: () => null, outDir: out });
+    for (const key of SECURITY_LENSES) {
+      const prefix = plan.prefixFor(key);
+      assert.doesNotMatch(prefix, /changes documents only/, key);
+      assert.match(prefix, /1 non-document file\(s\)[\s\S]*src\/a\.js[\s\S]*review them as code/, key);
+    }
+    assert.match(plan.warnings.join("\n"), /no code lens/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test("dispatch: a relative --pr-body is read from the current directory, as in run-local", (t) => {
+  const repo = gitRepo({ base: GLOSSARY_CHANGE.base, change: DOC_CHANGE.change }, { config: INDEX_CONFIG });
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const cwd = mkdtempSync(join(tmpdir(), "bpr-cwd-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "body.md"), "Implements [the sync decision](docs/decisions/001-sync.md).\n");
+  const { res, out, prompts } = dispatch(repo, ["--lens", "evidence", "--pr-body", "body.md"], { cwd });
+  assert.equal(res.status, 0, out);
+  assert.match(prompts.Evidence, /Last writer wins\./);
 });

@@ -171,10 +171,16 @@ lens. The inputs are:
   names, never from the branch or the working tree;
 - the diff under review: links on added Markdown lines, and the headings, bold
   and `<dfn>` terms it adds, which are searched for earlier uses;
-- the PR body, with `--pr-body <file>` (both runners): its links are followed
-  the same way;
+- the PR body, with `--pr-body <file>` (both runners; a relative path is read
+  from the current directory): its links are followed the same way;
 - `documents.index` and `documents.budgets` from `.blind-peer-review/config.json`
   **at the base commit**.
+
+Git runs with `GIT_DIR` set, an empty private work tree and an empty index,
+so no `.gitattributes` from the branch under review (in the work tree or the
+index) applies: a branch cannot mark the base's Markdown `binary` and hide it
+from the prior-use search. This works on any git; `GIT_ATTR_SOURCE` would
+need 2.40 or later.
 
 The bundle is built once per run, only when one of the two lenses runs, and is
 also written to `.blind-peer-review/out/source-context.md`. Code mode never
@@ -206,14 +212,15 @@ In-host, the `check` skill builds the same bundle with the
 and the two host agents read it.
 
 **Not in CI yet.** The action's lens jobs check out the PR head, and a document
-lens there fetches its diff through `get_pr_diff` at run time. No step composes
-a document-mode preamble. Building the bundle in that job would mean running
-git in a PR-head working tree, where the PR's own `.gitattributes` applies to
-`git grep`, and reading the PR's diff before the lens starts. Neither meets the
-"base commit only" rule this module keeps. So CI's Evidence and Existing Work
-still see only the diff and report "cannot check" leads. Wiring CI needs a
-separate base-only checkout (or `GIT_ATTR_SOURCE` pinned to the base) and a
-composed document preamble, tracked as follow-up work.
+lens there fetches its diff through `get_pr_diff` at run time. No step fetches
+the diff before the lens starts, and no step composes a document-mode
+preamble for a lens job, so there is nowhere to put the bundle yet. The
+attribute isolation above would carry over to a PR-head checkout, but the
+wiring (a pre-lens step that fetches the diff and the PR body, builds the
+bundle from the base SHA, and composes the preamble) has not been built or
+reviewed for that job's token and checkout. Until it is, CI's Evidence and
+Existing Work see only the diff and report "cannot check" leads. That is
+follow-up work.
 
 ## Per-repo configuration
 

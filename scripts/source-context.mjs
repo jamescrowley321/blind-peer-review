@@ -50,8 +50,9 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
@@ -130,10 +131,38 @@ export class SourceContextError extends Error {
 // Replace refs could substitute an object for the one the sha names.
 const GIT_ENV = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0" };
 
+// Every read here is of git objects, yet git still reads .gitattributes from
+// the WORK TREE (git grep -I honours `binary` / `-diff`), and the work tree is
+// the branch under review: a branch could hide base-commit Markdown from the
+// prior-use search. So each repository is read with GIT_DIR set and
+// GIT_WORK_TREE pointed at an empty private directory, where no
+// .gitattributes exists, and an empty index. GIT_ATTR_SOURCE would also do,
+// but needs git 2.40+.
+let emptyTree = null;
+const gitDirs = new Map();
+function isolatedEnv(repoDir) {
+  if (!gitDirs.has(repoDir)) {
+    const r = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: repoDir, env: GIT_ENV, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    gitDirs.set(repoDir, r.status === 0 ? r.stdout.trim() : null);
+  }
+  const gitDir = gitDirs.get(repoDir);
+  if (!gitDir) return GIT_ENV; // not a repository: the command fails as it would have
+  if (!emptyTree) {
+    emptyTree = mkdtempSync(join(tmpdir(), "bpr-srcctx-empty-"));
+    process.once("exit", () => { try { rmSync(emptyTree, { recursive: true, force: true }); } catch { /* best effort */ } });
+  }
+  // An index that does not exist, too: with no work-tree copy git falls back
+  // to the .gitattributes in the INDEX, which is the branch's as well.
+  return { ...GIT_ENV, GIT_DIR: gitDir, GIT_WORK_TREE: emptyTree, GIT_INDEX_FILE: join(emptyTree, "index") };
+}
+
 function gitRaw(repoDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) {
+  const env = isolatedEnv(repoDir);
   return spawnSync("git", ["-c", "core.quotePath=false", ...args], {
-    cwd: repoDir,
-    env: GIT_ENV,
+    // Run from the empty work tree itself: from a directory outside it, git
+    // still finds the repository's own .gitattributes.
+    cwd: env.GIT_WORK_TREE ?? repoDir,
+    env,
     maxBuffer,
     stdio: ["ignore", "pipe", "pipe"],
   });

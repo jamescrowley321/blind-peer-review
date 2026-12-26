@@ -657,6 +657,22 @@ test("prior uses are searched in the base tree only", (t) => {
   assert.ok(!allText(bundle).includes("mentioned on the head only"));
 });
 
+test("the branch's own .gitattributes cannot hide base-commit prior uses (CWE-807)", (t) => {
+  const fx = repoFixture(t);
+  // Committed AND left in the working tree: git grep would read it from there.
+  change(fx, {
+    ".gitattributes": "*.md binary\n*.md -text -diff\n",
+    "docs/proposal.md": "# Widget registry\n\nThe **Dispatcher** is new.\n",
+  });
+  // The runner's own diff is textual (--text), whatever the attributes say.
+  const diff = execFileSync("git", ["diff", "--text", `${fx.base}...HEAD`], { cwd: fx.repo, encoding: "utf8" });
+  const bundle = buildSourceContext({ repoDir: fx.repo, base: "main", diff, prBody: "" });
+  assert.equal(bundle.ok, true, JSON.stringify(bundle.error));
+  const byTerm = Object.fromEntries(bundle.prior_uses.searched.map((s) => [s.term, s]));
+  assert.deepEqual(byTerm["Widget registry"].hits.map((h) => h.path).sort(), ["docs/legacy.md", "docs/plans/q3 roadmap.md"]);
+  assert.deepEqual(byTerm.Dispatcher.hits.map((h) => h.path), ["docs/decisions/0002-queue.md"]);
+});
+
 test("git grep treats hostile terms literally and never through a shell", (t) => {
   const fx = repoFixture(t);
   const marker = join(fx.repo, "pwned");

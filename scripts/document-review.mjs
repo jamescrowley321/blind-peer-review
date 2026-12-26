@@ -160,7 +160,7 @@ export function planReview({ diff, manifest, modeFlag, lensArg = null, chooseLen
   const warnings = [];
   if (mode === "documents" && selection.nonDocumentFiles.length) {
     const nd = selection.nonDocumentFiles;
-    warnings.push(`review mode documents: these non-document files get document lenses only: ${nd.slice(0, 20).join(", ")}${nd.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
+    warnings.push(`review mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${nd.slice(0, 20).join(", ")}${nd.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
   }
   const files = changedSections({ diff, readFile, isDocument: (p) => isDocumentPath(p, documents) });
   for (const f of files) {
@@ -195,14 +195,27 @@ export function planReview({ diff, manifest, modeFlag, lensArg = null, chooseLen
     // A security lens in a documents-only review reviews the whole diff with
     // its own persona; it is told why it is here, and nothing more.
     if (mode === "documents" && securityKeys.has(key)) {
-      return [
-        "───── DOCUMENTS-ONLY CHANGE ─────",
-        "This diff changes documents only, and you review it as you would any change. Markdown is not inert:",
-        "it can be imported as instructions by an agent (an @-import from CLAUDE.md or AGENTS.md, a rules",
-        "directory) or executed by site and test tooling (MDX or Liquid in .md, VitePress <script setup>,",
-        "doctest globs, include_str!). If nothing in the diff reaches such a surface, say so.",
-        "───── END DOCUMENTS-ONLY CHANGE ─────",
-      ].join("\n");
+      const nd = selection.nonDocumentFiles;
+      const lines = ["───── DOCUMENT REVIEW: SECURITY LENS ─────"];
+      if (nd.length) {
+        // A forced --mode documents on a mixed diff: no code lens runs, so the
+        // security lenses are the only reviewers of these files.
+        lines.push(
+          `This review was run as documents, but the diff also has ${nd.length} non-document file(s), and no code lens reviews them:`,
+          ...nd.slice(0, 50).map((p) => `  - ${JSON.stringify(p)}`),
+          ...(nd.length > 50 ? [`  - … and ${nd.length - 50} more`] : []),
+          "review them as code, with your persona, as well as the documents.",
+        );
+      } else {
+        lines.push("This diff changes documents only, and you review it as you would any change.");
+      }
+      lines.push(
+        "Markdown is not inert: it can be imported as instructions by an agent (an @-import from CLAUDE.md",
+        "or AGENTS.md, a rules directory) or executed by site and test tooling (MDX or Liquid in .md,",
+        "VitePress <script setup>, doctest globs, include_str!). If nothing in the diff reaches such a surface, say so.",
+        "───── END DOCUMENT REVIEW: SECURITY LENS ─────",
+      );
+      return lines.join("\n");
     }
     const mine = files.filter((f) => !f.lenses || f.lenses.includes(key));
     const lines = [

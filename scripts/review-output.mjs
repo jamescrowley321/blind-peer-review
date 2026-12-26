@@ -1,0 +1,203 @@
+// review-output.mjs — the one parser for a lens's final output (#230).
+//
+// Without a provider-side schema, models wrap the review object in different
+// ways. Both local runners (run-local.mjs and dispatch.mjs) read it here, so
+// they agree on what counts as a review:
+//
+//   accepted  bare JSON (surrounding whitespace is fine)
+//             exactly one fenced block (```json, ```JSON or ```), with or
+//             without prose before and after it
+//   rejected  two or more fenced blocks — the output is ambiguous about which
+//             one is the answer, so none is guessed at
+//             prose with no fence, an unclosed fence, or empty output
+//
+// A fence is a line that starts with ``` (CommonMark allows up to three spaces
+// of indent). Inside a JSON string a newline is escaped, so a ``` that appears
+// in a finding's text never starts a line and is never taken for a fence.
+//
+// The extracted value is then validated against the findings contract
+// (reviewError, the local mirror of contracts/review.schema.json) and, when the
+// caller passes the diff's changed lines, every finding's `file:line` must
+// point into the change (#212: "a `file:line` that appears in the change you
+// reviewed"). Anything that fails a step is classified `invalid_output` (#216). The reason
+// (`why`) is this module's own text and may name a JSON parse error, which
+// can quote model output: callers keep it for --private-diagnostics only.
+
+const OPEN = /^ {0,3}```[ \t]*([A-Za-z0-9_+-]*)[ \t]*$/;
+const CLOSE = /^ {0,3}```[ \t]*$/;
+
+/** Validate a parsed review against the findings contract; null when valid. */
+export function reviewError(result, expectedLens) {
+  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!object(result)) return "review must be an object";
+  if (Object.keys(result).some((k) => !["lens", "summary", "findings"].includes(k))) return "unexpected review field";
+  if (typeof result.lens !== "string" || !result.lens.length) return "lens must be a nonempty string";
+  if (expectedLens && result.lens !== expectedLens) return `expected lens ${JSON.stringify(expectedLens)}, got ${JSON.stringify(result.lens)}`;
+  if (typeof result.summary !== "string") return "summary must be a string";
+  if (!Array.isArray(result.findings)) return "no `findings` array";
+  for (const [i, f] of result.findings.entries()) {
+    if (!object(f)) return `finding ${i} must be an object`;
+    if (Object.keys(f).some((k) => !["severity", "location", "detail", "recommendation"].includes(k))) return `unexpected field in finding ${i}`;
+    if (!["MUST FIX", "SHOULD FIX", "NITPICK"].includes(f.severity)) return `invalid severity in finding ${i}`;
+    for (const k of ["location", "detail", "recommendation"]) {
+      if (typeof f[k] !== "string" || !f[k].length) return `finding ${i} needs a nonempty ${k}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The lines a unified diff shows, per path: every new-side line of each hunk
+ * (added and context), and for a deleted file its old-side lines. A hunk that
+ * only deletes lines (`+N,0`) shows no new-side line, so it is anchored at the
+ * lines that bracket the removal, N and N+1 (line 1 at the top of the file): a
+ * finding on the removed code points there. Returns null for a diff with no
+ * hunks, which gives nothing to judge a location against.
+ *
+ * Parsed with hunk state: inside a hunk, its counts say how many old and new
+ * lines follow, so a removed line that reads `--- x` or an added line that
+ * reads `+++ y` is content, never a file header.
+ * @returns {Map<string, Array<[number, number]>> | null}  path -> [start, end] ranges
+ */
+export function changedLines(diffText) {
+  const byPath = new Map();
+  let oldPath = null, newPath = null;
+  let oldLeft = 0, newLeft = 0;
+  const strip = (p) => (p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p);
+  // A header path may be followed by a tab and a timestamp (diff -u).
+  const headerPath = (line) => line.slice(4).split("\t")[0].trim();
+  for (const line of String(diffText ?? "").split("\n")) {
+    if (oldLeft > 0 || newLeft > 0) {
+      const c = line[0];
+      if (c === " ") { oldLeft--; newLeft--; continue; }
+      if (c === "-") { oldLeft--; continue; }
+      if (c === "+") { newLeft--; continue; }
+      if (c === "\\") continue; // "\ No newline at end of file"
+      // Anything else ends a malformed or truncated hunk; read it as a header.
+      oldLeft = newLeft = 0;
+    }
+    if (line.startsWith("diff --git ")) { oldPath = newPath = null; continue; }
+    if (line.startsWith("--- ")) { oldPath = headerPath(line); continue; }
+    if (line.startsWith("+++ ")) { newPath = headerPath(line); continue; }
+    const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (!m) continue;
+    oldLeft = Number(m[2] ?? 1);
+    newLeft = Number(m[4] ?? 1);
+    if (!newPath && !oldPath) continue;
+    const deleted = newPath === "/dev/null";
+    const path = strip(deleted ? oldPath : newPath);
+    const start = Number(deleted ? m[1] : m[3]);
+    const count = Number((deleted ? m[2] : m[4]) ?? 1);
+    if (!byPath.has(path)) byPath.set(path, []);
+    if (count > 0) byPath.get(path).push([start, start + count - 1]);
+    else if (!deleted) byPath.get(path).push(start > 0 ? [start, start + 1] : [1, 1]);
+  }
+  return byPath.size ? byPath : null;
+}
+
+/**
+ * Findings whose `path:line` (or `path:start-end`) is not in the change. A
+ * location that is not of that form (the PR body, a bare path) is not judged.
+ * @returns {Array<{index: number, location: string}>}
+ */
+export function findingsOutsideDiff(findings, changed) {
+  if (!changed) return [];
+  const out = [];
+  for (const [index, f] of (findings || []).entries()) {
+    const m = String(f?.location ?? "").trim().match(/^(.+?):(\d+)(?:-(\d+))?$/);
+    if (!m) continue;
+    const [lo, hi] = [Number(m[2]), Number(m[3] ?? m[2])];
+    const ranges = changed.get(m[1].replace(/^\.\//, ""));
+    const inside = ranges && ranges.some(([a, b]) => lo <= b && hi >= a);
+    if (!inside) out.push({ index, location: f.location });
+  }
+  return out;
+}
+
+/**
+ * The well-formed MUST FIX findings of a review that failed validation, whose
+ * location is inside the change (or is not a `path:line` to judge). A failed
+ * attempt carries these forward so that no later attempt can drop them: see
+ * lens-chain.mjs, "carried MUST FIX". Only the four contract fields are kept.
+ * @returns {Array<{severity: "MUST FIX", location: string, detail: string, recommendation: string}>}
+ */
+export function carriedMustFix(parsed, changed) {
+  const findings = parsed && typeof parsed === "object" && Array.isArray(parsed.findings) ? parsed.findings : [];
+  const wellFormed = findings.filter((f) => f && typeof f === "object" && f.severity === "MUST FIX" &&
+    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()));
+  const outside = new Set(findingsOutsideDiff(wellFormed, changed).map((x) => x.index));
+  return wellFormed.filter((_, i) => !outside.has(i))
+    .map((f) => ({ severity: f.severity, location: f.location, detail: f.detail, recommendation: f.recommendation }));
+}
+
+/** Every fenced block in `text`: { tag, body }, or { unclosed: true } for a fence that never closes. */
+function fencedBlocks(text) {
+  const lines = text.split(/\r?\n/);
+  const blocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = lines[i].match(OPEN);
+    if (!open) continue;
+    let j = i + 1;
+    while (j < lines.length && !CLOSE.test(lines[j])) j++;
+    if (j >= lines.length) { blocks.push({ unclosed: true }); break; }
+    blocks.push({ tag: open[1], body: lines.slice(i + 1, j).join("\n") });
+    i = j;
+  }
+  return blocks;
+}
+
+/**
+ * Find the JSON value in a lens's output.
+ * @returns {{ok: true, json: unknown} | {ok: false, why: string}}
+ */
+export function extractReviewJson(text) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return { ok: false, why: "output is empty" };
+  try { return { ok: true, json: JSON.parse(trimmed) }; } catch { /* not bare JSON */ }
+  const blocks = fencedBlocks(trimmed);
+  if (blocks.some((b) => b.unclosed)) return { ok: false, why: "output has an unclosed fenced block" };
+  if (blocks.length === 0) return { ok: false, why: "output is not JSON and has no fenced JSON block" };
+  if (blocks.length > 1) return { ok: false, why: `output has ${blocks.length} fenced blocks; exactly one JSON block is required` };
+  const [block] = blocks;
+  if (block.tag && block.tag.toLowerCase() !== "json") return { ok: false, why: `the fenced block is tagged ${JSON.stringify(block.tag)}, not json` };
+  try { return { ok: true, json: JSON.parse(block.body) }; }
+  catch (e) { return { ok: false, why: `the fenced block is not JSON (${e.message})` }; }
+}
+
+/**
+ * Extract and validate one lens's review.
+ * @param {string} text  the reviewer's final output
+ * @param {{lens?: string, changed?: Map|null}} [opts]  the lens name the review
+ *   must declare; the diff's changedLines(), to require findings inside it
+ * @returns {{ok: true, review: object, outside: object[]}
+ *         | {ok: false, class: "invalid_output", why: string, parsed: unknown, carried: object[]}}
+ *   `parsed` is the JSON value when it parsed but failed validation (for
+ *   salvageLeads), else null. `outside` holds the findings dropped from a
+ *   valid review for pointing outside the change (leads, never adjudicated).
+ *   `carried` holds a failed review's well-formed in-diff MUST FIX findings.
+ *
+ * Out-of-diff findings: if the review is otherwise valid and still has a MUST
+ * FIX inside the change, it is a valid review of its in-diff findings (a
+ * BLOCK). Otherwise it is invalid_output and the chain moves on.
+ */
+export function parseReviewOutput(text, { lens, changed = null } = {}) {
+  const got = extractReviewJson(text);
+  if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null, carried: [] };
+  const why = reviewError(got.json, lens);
+  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed) };
+  const outside = findingsOutsideDiff(got.json.findings, changed);
+  if (outside.length) {
+    const out = new Set(outside.map((x) => x.index));
+    const inside = got.json.findings.filter((_, i) => !out.has(i));
+    // A schema-valid review with a MUST FIX inside the change is a valid BLOCK:
+    // the out-of-diff findings are dropped from it (and flagged as leads by the
+    // caller), never allowed to void the MUST FIX and move the chain on.
+    if (inside.some((f) => f.severity === "MUST FIX")) {
+      return { ok: true, review: { ...got.json, findings: inside }, outside: got.json.findings.filter((_, i) => out.has(i)) };
+    }
+    return { ok: false, class: "invalid_output", parsed: got.json, carried: [],
+      why: `finding ${outside[0].index} location ${JSON.stringify(outside[0].location)} is outside the changed lines` +
+        (outside.length > 1 ? ` (and ${outside.length - 1} more)` : "") };
+  }
+  return { ok: true, review: got.json, outside: [] };
+}

@@ -61,7 +61,7 @@ inputs:
   preset:
     description: |
       mode=config and mode=lens: a named model preset from the action's presets/
-      directory (for example zdr-strict or budget). It sets lens_models,
+      directory (for example budget). It sets lens_models,
       default_model and models_config together, from one file tested to keep the
       three in step and backed by eval results (docs/model-selection.md, Presets).
       Any of those three inputs set explicitly overrides the preset's value for

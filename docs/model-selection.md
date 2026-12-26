@@ -566,8 +566,12 @@ deployment — and less than the current single-model default.
 models_config: |
   { "providers": { "openrouter": { "modelOverrides": {
       "google/gemini-2.5-pro": {
-        "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } } } } } } }
+        "compat": { "openRouterRouting": { "data_collection": "deny" } } } } } } }
 ```
+
+`"zdr": true` is opt-in, and only works for a model that has a ZDR endpoint.
+`google/gemini-3.8-flash`, the default, had none as of 2026-12-26 (§9). With
+`zdr: true` every request to it returns a 404.
 
 `scripts/models-config.mjs` validates the structure and the key allowlist. It
 does **not** check that the `modelOverrides` key matches the `model:` input. Change
@@ -609,7 +613,7 @@ routing entry. Choose a preset with `preset:` on the action, or `--preset` /
 - uses: jamescrowley321/blind-peer-review@v3
   with:
     mode: config
-    preset: zdr-strict
+    preset: budget
     enabled: |
       cold_read
       security
@@ -618,15 +622,15 @@ routing entry. Choose a preset with `preset:` on the action, or `--preset` /
     preset: ${{ matrix.preset }}
 ```
 
-| Preset | Lenses → model | Floors | Use it when |
+| Preset | Lenses → model | Floor | Use it when |
 |---|---|---|---|
-| `zdr-strict` | every lens → `google/gemini-3.8-flash` | `zdr: true`, `data_collection: deny` | You need Zero-Data-Retention on every request, with the strongest evidence this repo has. It is the only model with a full clean scorecard (3 of 4 valid runs, including the latest), and it served a ZDR endpoint. |
-| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | same | You want a lower cost per push. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`. |
+| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | `data_collection: deny` (no ZDR) | You want a lower cost per push. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`, the only model with a full clean scorecard. |
 
 **Precedence.** An explicit `lens_models`, `default_model` or `models_config`
 replaces the preset's value for that input only. If you replace the models but
 keep the preset's floors, a model without an entry fails the lens step
-(`complianceFloorGap`). It does not run unfloored.
+(`complianceFloorGap`). It does not run unfloored. To require ZDR, pass your
+own `models_config` with `"zdr": true`, using only models you have checked.
 
 **What every shipped preset is tested for** (`scripts/presets.test.mjs`, offline):
 
@@ -639,30 +643,30 @@ keep the preset's floors, a model without an entry fails the lens step
   positive in any run (the axis that replicates, §6), and it must clear the
   scorecard in its most recent run and in a majority of runs.
 
-**ZDR evidence is indirect.** No endpoint in this repo reports retention (§2).
-Both models completed runs with zero upstream failures on 2026-09-14
-(`gemini-3.8-flash` run `34804028580`, `glm-5.2` run `34802996543`). That was
-the same round and the same account that rejected other models with
-`ZDR violation (account settings)`. Each preset records this per model under
-`evidence.<model>.zdr`. The floor on the request is what keeps it true: if no
-ZDR endpoint remains, OpenRouter returns a 404 and the lens fails rather than
-routing to a retaining one.
+### Routing probe, 2026-12-26
 
-**Live probe, 2026-12-26.** One request per model with
-`provider: { zdr: true, data_collection: "deny" }` and `max_tokens: 16`:
+One request per model, with `max_tokens: 16`:
 
-| Model | HTTP | Served by | Outcome |
-|---|---|---|---|
-| `google/gemini-3.8-flash` | **404** | — | `No endpoints found matching your data policy (Zero data retention)` |
-| `z-ai/glm-5.2` | 200 | DeepInfra | served |
+| Model | Routing sent | HTTP | Served by | Outcome |
+|---|---|---|---|---|
+| `google/gemini-3.8-flash` | `zdr: true, data_collection: deny` | **404** | — | `No endpoints found matching your data policy (Zero data retention)` |
+| `z-ai/glm-5.2` | `zdr: true, data_collection: deny` | 200 | DeepInfra | served |
+| `google/gemini-3.8-flash` | `data_collection: deny` | **404** | — | `ZDR violation (guardrail): 2 endpoints excluded; set by your organization` |
+| `z-ai/glm-5.2` | `data_collection: deny` | 200 | CoreWeave | served |
 
-So **`gemini-3.8-flash` has no ZDR endpoint as of 2026-12-26**, whatever served
-it in September. With these floors, every lens assigned to it fails with a 404.
-That covers all of `zdr-strict` and three lenses of `budget`. Neither preset
-is usable as shipped until this is resolved.
+`gemini-3.8-flash` has **no ZDR endpoint** as of this date. That is why no
+preset requires ZDR, and why the earlier `zdr-strict` preset was dropped before
+release. The second gemini 404 comes from an **organization-level ZDR
+guardrail on the probing account**, not from the request's floor. On that
+account, `budget`'s gemini lenses fail until the guardrail is relaxed. On an
+account without such a guardrail, the deny floor alone is what applies.
+Each preset records this per model under `evidence.<model>.zdr`.
 
 **Not shipped, and why:**
 
+- `zdr-strict`: its only evidenced model, `gemini-3.8-flash`, has no ZDR
+  endpoint (above). `glm-5.2` does have one, but it does not meet the evidence
+  rule on `acceptance`, `security` or `edge_case`.
 - `multi-family` (lenses spread over 3 or more provider families). Only two
   families have replicated per-lens results: Google (`gemini-3.8-flash`) and
   Z.ai (`glm-5.2`). Every third-family candidate has a single valid run, or false
@@ -671,11 +675,10 @@ is usable as shipped until this is resolved.
   `anthropic/claude-haiku-5.5`. One run can disqualify a model but not promote it (§6).
 - `frontier` (strongest measured model per lens). `google/gemini-4-argon` ties
   `gemini-3.8-flash` on every column but is not in pi's catalogue, and it has
-  one run. Without it, "strongest per lens" is `gemini-3.8-flash` everywhere,
-  which is `zdr-strict`.
+  one run. Without it, "strongest per lens" is `gemini-3.8-flash` everywhere.
 
-Either can ship once evidence exists. To get it, run each candidate at least twice at the same
-ceiling, for example
+Any of these can ship once evidence exists. To get it, run each candidate at least twice at the
+same ceiling, for example
 `gh workflow run evals.yml --ref main -f set=full -f model=openai/gpt-6.1-sol -f reps=3 -f max_tokens=32000 -f concurrency=8`.
 Before you dispatch, price each run with §6's formula,
 `(123 × 20k / 1e6) × $in + (123 × 1.5k / 1e6) × $out`, using the candidate's
@@ -689,4 +692,5 @@ what applies the floors locally.
 
 **Format** (for #212 and new presets): `{ name, summary, default_model,
 lens_models: { <lens>: <slug> }, models_config, evidence: { <slug>: { results:
-[paths], zdr } } }`. A file with an unknown key fails validation.
+[paths], zdr } } }`. `evidence.<slug>.zdr` records what is known about that
+model's ZDR and data-policy routing. A file with an unknown key fails validation.

@@ -49,8 +49,7 @@ const validate = (p) => validatePreset(p, { names: NAMES, catalogue: CATALOGUE }
 
 // ── The shipped set ───────────────────────────────────────────────────────────
 
-test("the issue's two required presets ship", () => {
-  assert.ok(SHIPPED.includes("zdr-strict"), `shipped: ${SHIPPED.join(", ")}`);
+test("the budget preset ships", () => {
   assert.ok(SHIPPED.includes("budget"), `shipped: ${SHIPPED.join(", ")}`);
 });
 
@@ -97,19 +96,21 @@ for (const name of SHIPPED) {
   });
 }
 
-test("zdr-strict sets zdr:true AND data_collection:deny on every entry", () => {
-  const p = loadPreset("zdr-strict", ROOT);
+test("budget floors every entry with data_collection:deny and requests no ZDR", () => {
+  // ZDR was dropped on 2026-12-26: gemini-3.8-flash had no ZDR endpoint
+  // (docs/model-selection.md section 9). Deny stays as the privacy floor.
+  const p = loadPreset("budget", ROOT);
   for (const [id, ov] of Object.entries(p.models_config.providers.openrouter.modelOverrides)) {
-    assert.equal(ov.compat.openRouterRouting.zdr, true, id);
     assert.equal(ov.compat.openRouterRouting.data_collection, "deny", id);
+    assert.equal(ov.compat.openRouterRouting.zdr, undefined, id);
   }
   assert.deepEqual(floorModelIds(p.models_config).sort(), presetModelIds(p).sort());
 });
 
-test("zdr-strict carries ZDR evidence for every model it names", () => {
-  const p = readPreset("zdr-strict", ROOT);
-  for (const m of presetModelIds(p)) {
-    assert.ok(p.evidence[m]?.zdr, `${m} has no recorded ZDR evidence`);
+test("every preset records what is known about each model's routing", () => {
+  for (const name of SHIPPED) {
+    const p = readPreset(name, ROOT);
+    for (const m of presetModelIds(p)) assert.ok(p.evidence[m]?.zdr, `${name}: ${m} has no routing note`);
   }
 });
 
@@ -265,20 +266,20 @@ test("explicit lens_models replaces the preset's, whole", () => {
 
 test("explicit models_config replaces the preset's", () => {
   const mine = '{"providers":{"openrouter":{"modelOverrides":{}}}}';
-  const r = resolveModelInputs({ preset: "zdr-strict", lensModels: "", defaultModel: "", modelsConfig: mine, actionPath: ROOT });
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "", modelsConfig: mine, actionPath: ROOT });
   assert.equal(r.modelsConfig, mine);
   assert.ok(!r.fromPreset.includes("models_config"));
 });
 
 test("explicit default_model replaces the preset's", () => {
-  const r = resolveModelInputs({ preset: "zdr-strict", lensModels: "", defaultModel: "z-ai/glm-5.2", modelsConfig: "", actionPath: ROOT });
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "z-ai/glm-5.2", modelsConfig: "", actionPath: ROOT });
   assert.equal(r.defaultModel, "z-ai/glm-5.2");
 });
 
 test("overriding the models away from the preset's floor fails at the lens step, not silently", () => {
   // The preset's models_config still applies; a model it does not cover has a
   // floor gap, which models-config.mjs fails on.
-  const r = resolveModelInputs({ preset: "zdr-strict", lensModels: "", defaultModel: "anthropic/claude-sonnet-5", modelsConfig: "", actionPath: ROOT });
+  const r = resolveModelInputs({ preset: "budget", lensModels: "", defaultModel: "anthropic/claude-sonnet-5", modelsConfig: "", actionPath: ROOT });
   assert.notEqual(complianceFloorGap(validateModelsConfig(r.modelsConfig), r.defaultModel), null);
 });
 
@@ -374,13 +375,13 @@ test("CLI: writes EFFECTIVE_* for the action and fails loudly on a bad preset", 
     env: { PATH: process.env.PATH, ACTION_PATH: ROOT, GITHUB_ENV: envFile, LENS_MODELS: "", DEFAULT_MODEL: "", MODELS_CONFIG: "", ...extra },
     encoding: "utf8",
   });
-  const ok = run({ PRESET: "zdr-strict" });
+  const ok = run({ PRESET: "budget" });
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   const written = readFileSync(envFile, "utf8");
   for (const k of ["EFFECTIVE_LENS_MODELS", "EFFECTIVE_DEFAULT_MODEL", "EFFECTIVE_MODELS_CONFIG"]) {
     assert.match(written, new RegExp(`^${k}<<`, "m"));
   }
-  assert.match(written, /"zdr":true/);
+  assert.match(written, /"data_collection":"deny"/);
   const bad = run({ PRESET: "../../etc/passwd" });
   assert.notEqual(bad.status, 0);
   assert.match(bad.stdout, /::error::/);

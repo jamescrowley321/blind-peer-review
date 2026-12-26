@@ -1,6 +1,6 @@
 {
   "name": "budget",
-  "summary": "z-ai/glm-5.2 ($0.20/push) on the lenses it clears in every valid run, google/gemini-3.8-flash ($0.27/push) on the rest. zdr:true and data_collection:deny on both, which is how both were measured.",
+  "summary": "z-ai/glm-5.2 ($0.20/push) on the lenses it clears in every valid run, google/gemini-3.8-flash ($0.27/push) on the rest. data_collection:deny on both; no ZDR requirement (gemini-3.8-flash had no ZDR endpoint on 2026-12-26).",
   "default_model": "google/gemini-3.8-flash",
   "lens_models": {
     "cold_read": "z-ai/glm-5.2",
@@ -14,10 +14,18 @@
       "openrouter": {
         "modelOverrides": {
           "google/gemini-3.8-flash": {
-            "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } }
+            "compat": {
+              "openRouterRouting": {
+                "data_collection": "deny"
+              }
+            }
           },
           "z-ai/glm-5.2": {
-            "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } }
+            "compat": {
+              "openRouterRouting": {
+                "data_collection": "deny"
+              }
+            }
           }
         }
       }
@@ -31,7 +39,7 @@
         "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34805971589.json",
         "evals/results/2026-10-14-ceiling-32000/google__gemini-3.8-flash.38512405769.json"
       ],
-      "zdr": "Same evidence as the zdr-strict preset: run 34804028580 ran clean on the ZDR-enforcing eval account in the round that rejected three other models for ZDR."
+      "zdr": "No ZDR endpoint as of 2026-12-26. A probe with zdr:true + data_collection:deny returned 404 'No endpoints found matching your data policy (Zero data retention)'. A probe with data_collection:deny alone also returned 404, citing 'ZDR violation (guardrail): 2 endpoints excluded; set by your organization'. That is an org-level ZDR guardrail on the probing account, not this preset's floor. On an account without a ZDR guardrail this preset does not require ZDR. Its 2026-09-14 eval runs completed on an account that enforced ZDR, so it had a ZDR endpoint then."
     },
     "z-ai/glm-5.2": {
       "results": [
@@ -39,7 +47,7 @@
         "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34805120232.json",
         "evals/results/2026-10-14-ceiling-32000/z-ai__glm-5.2.38512407750.json"
       ],
-      "zdr": "Run 34802996543 (round three, ref 760dae8, 2026-09-14) completed with 0 upstream failures on the same ZDR-enforcing eval account, the day it rejected other models for ZDR. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
+      "zdr": "Served on 2026-12-26 with zdr:true + data_collection:deny (HTTP 200, DeepInfra) and with data_collection:deny alone (HTTP 200, CoreWeave). Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
     }
   }
 }

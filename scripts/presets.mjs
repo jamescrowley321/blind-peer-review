@@ -25,7 +25,7 @@
 //     "default_model": "<slug>",
 //     "lens_models": { "<lens>": "<slug>" },   // a string per lens; #212 widens this to a list
 //     "models_config": { "providers": { "openrouter": { "modelOverrides": { ... } } } },
-//     "evidence": { "<slug>": { "results": ["evals/results/.../<run>.json"], "zdr": "<why>" } }
+//     "evidence": { "<slug>": { "results": ["evals/results/.../<run>.json"], "zdr": "<what is known about its ZDR / data-policy routing>" } }
 //   }
 //
 // CLI (action step): reads PRESET, LENS_MODELS, DEFAULT_MODEL, MODELS_CONFIG,

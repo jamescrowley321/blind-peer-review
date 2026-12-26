@@ -36,7 +36,6 @@ jobs:
             "scripts/lens-matrix.test.mjs",
             "scripts/presets.mjs",
             "scripts/presets.test.mjs",
-            "presets/zdr-strict.json",
             "presets/budget.json",
             "scripts/yaml-block.mjs",
             "scripts/gate.cjs",

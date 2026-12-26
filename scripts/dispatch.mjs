@@ -59,8 +59,8 @@
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, isAbsolute } from "node:path";
 import { promisify } from "node:util";
 
@@ -421,9 +421,16 @@ async function dispatch(key, model, meta = {}) {
   try {
     prepareOutput(join(outDir, `${key}.json`));
     rmSync(join(outDir, `${key}.json`), { force: true });
-    privateOut = mkdtempSync(join(outDir, ".reviewer-output-"));
+    // codex's final message goes to a private 0700 temp dir outside the repo,
+    // like the pi session dirs (#235): lenses run in parallel with read tools
+    // rooted at the repo, so a file under outDir could be read by another lens.
+    privateOut = mkdtempSync(join(tmpdir(), "bpr-reviewer-output-"));
+    chmodSync(privateOut, 0o700);
     lastMsg = join(privateOut, "last.json");
-  } catch (e) { return { key, ok: false, why: e.message, local: true }; }
+  } catch (e) {
+    if (privateOut) rmSync(privateOut, { recursive: true, force: true });
+    return { key, ok: false, why: e.message, local: true };
+  }
   // pi's session goes to a private 0700 temp dir outside the repo: lenses run
   // in parallel with read tools rooted at the repo, so a transcript under
   // outDir could be read by another lens. Null means no session is kept.

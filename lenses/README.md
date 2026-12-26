@@ -49,8 +49,9 @@ skill is unaffected, since it resolves personas by path and never by agent name.
 
 ### Document lenses
 
-Run only in [document review mode](../docs/document-review.md), chosen when a
-diff is mostly Markdown or with `--mode documents`. Each has `"mode":
+Run only in [document review mode](../docs/document-review.md): on a
+documents-only diff, alongside every code lens on a mostly-Markdown diff that
+also changes code, or with `--mode documents`. Each has `"mode":
 "documents"` and `default_enabled: false` in the manifest, so a code review
 never runs them.
 

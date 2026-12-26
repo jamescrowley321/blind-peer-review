@@ -66,12 +66,49 @@ test(`the documented threshold is ${DEFAULT_THRESHOLD * 100}% of changed lines`,
   assert.equal(DEFAULT_THRESHOLD, 0.8);
 });
 
-test("a diff that is mostly Markdown selects document review", () => {
+test("a mostly-Markdown diff with code in it is MIXED: code lenses keep the code, document lenses are added", () => {
   const r = selectReviewMode({ files: fileStats(diffFor([["docs/spec.md", 80], ["src/a.js", 20]])) });
-  assert.equal(r.mode, "documents");
+  assert.equal(r.mode, "mixed");
   assert.equal(r.source, "auto");
   assert.equal(r.share, 0.8);
   assert.deepEqual(r.nonDocumentFiles, ["src/a.js"]);
+});
+
+test("padding a code PR with Markdown never drops code review of the code (CWE-807)", () => {
+  // The attack the review found: 95% Markdown padding around a malicious .js.
+  // The PR controls the ratio, so the ratio may only ADD reviewers.
+  const files = fileStats(diffFor([["docs/padding.md", 950], ["scripts/backdoor.js", 50]]));
+  const r = selectReviewMode({ files });
+  assert.equal(r.mode, "mixed");
+  const lenses = lensesForMode({ manifest, mode: r.mode });
+  for (const key of manifest.lenses.filter((l) => l.default_enabled).map((l) => l.key)) assert.ok(lenses.includes(key), `${key} dropped`);
+  for (const key of DOC_LENSES) assert.ok(lenses.includes(key));
+});
+
+test("a pure-documents diff is reviewed by the document lenses only", () => {
+  const r = selectReviewMode({ files: fileStats(diffFor([["docs/a.md", 10], ["kb/b.markdown", 3, 2]])) });
+  assert.equal(r.mode, "documents");
+  assert.deepEqual(lensesForMode({ manifest, mode: r.mode }), DOC_LENSES);
+});
+
+test("a binary non-document file keeps the code lenses (fail closed)", () => {
+  const diff = diffFor([["docs/a.md", 10]]) + "diff --git a/bin/tool b/bin/tool\nBinary files a/bin/tool and b/bin/tool differ\n";
+  assert.equal(selectReviewMode({ files: fileStats(diff) }).mode, "mixed");
+});
+
+test("instruction Markdown (agent prompts, skills, workflows) is code, not a document", () => {
+  for (const p of ["CLAUDE.md", "AGENTS.md", "sub/CLAUDE.md", "skills/check/SKILL.md", ".github/pull_request_template.md", ".claude/agents/x.md",
+    "agents/policy.md", "lenses/terms.md", "prompts/system.md", ".blind-peer-review/lenses/security.md", ".cursor/rules/a.md"]) {
+    assert.ok(!isDocumentPath(p), p);
+  }
+  assert.equal(selectReviewMode({ files: fileStats(diffFor([["CLAUDE.md", 40]])) }).mode, "code");
+  assert.equal(selectReviewMode({ files: fileStats(diffFor([["CLAUDE.md", 5], ["docs/a.md", 95]])) }).mode, "mixed");
+});
+
+test("configured document paths cannot turn code files into documents", () => {
+  const cfg = { paths: ["**"] };
+  for (const p of ["src/a.js", "scripts/x.mjs", "tool.py", "run.sh", "ci.yml", "data.json", "Makefile", "bin/tool"]) assert.ok(!isDocumentPath(p, cfg), p);
+  for (const p of ["kb/a.txt", "specs/b.rst", "notes/c.adoc"]) assert.ok(isDocumentPath(p, cfg), p);
 });
 
 test("just under the threshold stays code review", () => {
@@ -81,7 +118,7 @@ test("just under the threshold stays code review", () => {
 
 test("removed lines count as changed lines", () => {
   const r = selectReviewMode({ files: fileStats(diffFor([["docs/spec.md", 0, 90], ["src/a.js", 10]])) });
-  assert.equal(r.mode, "documents");
+  assert.equal(r.mode, "mixed");
 });
 
 test("a code PR that touches the README stays code review", () => {
@@ -106,13 +143,13 @@ test("binary files carry no lines and never make a diff a document diff", () => 
 test("configured document paths count toward the threshold", () => {
   const files = fileStats(diffFor([["specs/a.txt", 90], ["src/a.js", 10]]));
   assert.equal(selectReviewMode({ files }).mode, "code");
-  assert.equal(selectReviewMode({ files, documents: { paths: ["specs/**"] } }).mode, "documents");
+  assert.equal(selectReviewMode({ files, documents: { paths: ["specs/**"] } }).mode, "mixed");
 });
 
 test("a configured threshold replaces the default", () => {
   const files = fileStats(diffFor([["docs/a.md", 60], ["src/a.js", 40]]));
   assert.equal(selectReviewMode({ files }).mode, "code");
-  assert.equal(selectReviewMode({ files, documents: { threshold: 0.6 } }).mode, "documents");
+  assert.equal(selectReviewMode({ files, documents: { threshold: 0.6 } }).mode, "mixed");
 });
 
 test("an explicit mode wins over the diff, both ways", () => {
@@ -152,6 +189,19 @@ test("documents mode runs the document lenses, or the configured set", () => {
   assert.deepEqual(lensesForMode({ manifest, mode: "documents", documents: { lenses: ["terms", "policy"] } }), ["terms", "policy"]);
 });
 
+test("mixed mode runs the code default set plus the document lenses, code first", () => {
+  const code = lensesForMode({ manifest, mode: "code" });
+  assert.deepEqual(lensesForMode({ manifest, mode: "mixed" }), [...code, ...DOC_LENSES]);
+  assert.deepEqual(lensesForMode({ manifest, mode: "mixed", documents: { lenses: ["terms", "policy"] } }), [...code, "terms"]);
+});
+
+test("a lens library with no document lenses falls back to the code set rather than nothing", () => {
+  const old = { lenses: manifest.lenses.filter((l) => l.mode !== "documents") };
+  const code = lensesForMode({ manifest: old, mode: "code" });
+  assert.deepEqual(lensesForMode({ manifest: old, mode: "documents" }), code);
+  assert.deepEqual(lensesForMode({ manifest: old, mode: "mixed" }), code);
+});
+
 test("the configured document lens set does not leak into code mode", () => {
   assert.deepEqual(lensesForMode({ manifest, mode: "code", documents: { lenses: ["terms"] } }), lensesForMode({ manifest, mode: "code" }));
 });
@@ -159,7 +209,7 @@ test("the configured document lens set does not leak into code mode", () => {
 // ── the documents config ──
 
 const known = manifest.lenses.map((l) => l.key);
-const valid = (raw) => validateDocumentsConfig(raw, { knownLenses: known, source: "config.json" });
+const valid = (raw) => validateDocumentsConfig(raw, { knownLenses: known, documentLenses: DOC_LENSES, source: "config.json" });
 
 test("a full documents config validates and is normalised", () => {
   const cfg = valid({
@@ -233,6 +283,13 @@ test("errors name the file they came from", () => {
   assert.throws(() => valid({ nope: 1 }), /^Error: config\.json: documents: /);
 });
 
+test("a template's lenses must be document lenses even when documents.lenses is unset", () => {
+  // Otherwise the template's files silently get no section index.
+  assert.throws(() => valid({ templates: [{ name: "adr", paths: ["a/**"], lenses: ["security"] }] }),
+    /templates\[0\]\.lenses names security, which documents\.lenses does not run/);
+  assert.doesNotThrow(() => valid({ templates: [{ name: "adr", paths: ["a/**"], lenses: ["evidence"] }] }));
+});
+
 test("a template's lenses must be among the lenses that run in documents mode", () => {
   assert.throws(() => valid({ lenses: ["terms"], templates: [{ name: "adr", paths: ["a/**"], lenses: ["evidence"] }] }),
     /templates\[0\]\.lenses names evidence, which documents\.lenses does not run/);
@@ -240,12 +297,12 @@ test("a template's lenses must be among the lenses that run in documents mode", 
 
 // ── the CI step (github-script), mode=config ──
 
-function ciRun(t, { reviewMode, files = [], pr = "7", enabled = "cold_read\nsecurity", documentPaths = "", documentLenses = "" }) {
+function ciRun(t, { reviewMode, files = [], pr = "7", enabled = "cold_read\nsecurity", documentPaths = "", documentLenses = "", listed = null }) {
   const dir = mkdtempSync(join(tmpdir(), "bpr-review-mode-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const outputs = {}, logs = [];
   const core = { setOutput: (k, v) => { outputs[k] = v; }, info: (m) => logs.push(m), warning: (m) => logs.push(`warning: ${m}`) };
-  const github = { rest: { pulls: { listFiles: "listFiles" } }, paginate: async (fn, args) => { assert.equal(fn, "listFiles"); assert.equal(args.pull_number, Number(pr)); return files; } };
+  const github = { rest: { pulls: { listFiles: "listFiles" } }, paginate: async (fn, args) => { assert.equal(fn, "listFiles"); assert.equal(args.pull_number, Number(pr)); return listed ?? files; } };
   const context = { repo: { owner: "o", repo: "r" } };
   const env = { REVIEW_MODE: reviewMode, PR_NUMBER: pr, ENABLED: enabled, DOCUMENT_PATHS: documentPaths, DOCUMENT_LENSES: documentLenses, ACTION_PATH: new URL("..", import.meta.url).pathname };
   return run({ core, github, context, env }).then(() => ({ outputs, logs }));
@@ -267,9 +324,46 @@ test("CI: document_lenses narrows the document set", async (t) => {
   assert.deepEqual(outputs.enabled.split("\n"), ["terms", "evidence"]);
 });
 
+test("CI: auto on a pure-documents PR runs the document lenses only", async (t) => {
+  const { outputs } = await ciRun(t, { reviewMode: "auto", files: [{ filename: "docs/a.md", additions: 90, deletions: 0 }, { filename: "docs/b.md", additions: 10, deletions: 0 }] });
+  assert.deepEqual(outputs, { review_mode: "documents", enabled: DOC_LENSES.join("\n") });
+});
+
+test("CI: auto on a Markdown-padded code PR keeps every enabled code lens and adds the document lenses", async (t) => {
+  // The CWE-807 / LLM01 finding: 95% padding must not remove a single code lens.
+  const files = [{ filename: "docs/padding.md", additions: 950, deletions: 0 }, { filename: "scripts/backdoor.js", additions: 50, deletions: 0 }];
+  const { outputs, logs } = await ciRun(t, { reviewMode: "auto", files });
+  assert.equal(outputs.review_mode, "mixed");
+  assert.deepEqual(outputs.enabled.split("\n"), ["cold_read", "security", ...DOC_LENSES]);
+  assert.ok(!logs.some((l) => /warning/.test(l)), "nothing is skipped, so nothing to warn about");
+});
+
+test("CI: auto never lets the PR's own line counts remove a code lens, at any ratio", async (t) => {
+  for (const pad of [1, 100, 10_000, 1_000_000]) {
+    const files = [{ filename: "docs/a.md", additions: pad, deletions: 0 }, { filename: "src/x.js", additions: 1, deletions: 0 }];
+    const { outputs } = await ciRun(t, { reviewMode: "auto", files });
+    assert.ok(outputs.enabled.split("\n").includes("security") && outputs.enabled.split("\n").includes("cold_read"), `pad ${pad}`);
+  }
+});
+
+test("CI: a file list at the API's 3000-file cap fails closed to keep the code lenses", async (t) => {
+  const listed = Array.from({ length: 3000 }, (_, i) => ({ filename: `docs/${i}.md`, additions: 1, deletions: 0 }));
+  const { outputs, logs } = await ciRun(t, { reviewMode: "auto", listed });
+  assert.equal(outputs.review_mode, "mixed");
+  assert.ok(outputs.enabled.split("\n").includes("security"));
+  assert.ok(logs.some((l) => /warning: .*3000/.test(l)), logs.join("\n"));
+});
+
+test("CI: explicit review_mode documents names the code files it will not code-review", async (t) => {
+  const files = [{ filename: "docs/a.md", additions: 10, deletions: 0 }, { filename: "src/a.js", additions: 1, deletions: 0 }];
+  const { outputs, logs } = await ciRun(t, { reviewMode: "documents", files });
+  assert.deepEqual(outputs.enabled.split("\n"), DOC_LENSES);
+  assert.ok(logs.some((l) => /warning: .*src\/a\.js/.test(l)), logs.join("\n"));
+});
+
 test("CI: auto reads the PR's file list and applies the threshold", async (t) => {
   const docs = await ciRun(t, { reviewMode: "auto", files: [{ filename: "docs/a.md", additions: 90, deletions: 0 }, { filename: "src/a.js", additions: 10, deletions: 0 }] });
-  assert.equal(docs.outputs.review_mode, "documents");
+  assert.equal(docs.outputs.review_mode, "mixed");
   const code = await ciRun(t, { reviewMode: "auto", files: [{ filename: "docs/a.md", additions: 10, deletions: 0 }, { filename: "src/a.js", additions: 90, deletions: 0 }] });
   assert.deepEqual(code.outputs, { review_mode: "code", enabled: "cold_read\nsecurity" });
 });
@@ -277,12 +371,14 @@ test("CI: auto reads the PR's file list and applies the threshold", async (t) =>
 test("CI: auto counts document_paths from the workflow, never from the PR's own config", async (t) => {
   const files = [{ filename: "specs/a.txt", additions: 90, deletions: 0 }, { filename: "src/a.js", additions: 10, deletions: 0 }];
   assert.equal((await ciRun(t, { reviewMode: "auto", files })).outputs.review_mode, "code");
-  assert.equal((await ciRun(t, { reviewMode: "auto", files, documentPaths: "specs/**" })).outputs.review_mode, "documents");
+  assert.equal((await ciRun(t, { reviewMode: "auto", files, documentPaths: "specs/**" })).outputs.review_mode, "mixed");
+  assert.equal((await ciRun(t, { reviewMode: "auto", files: [files[0]], documentPaths: "specs/**" })).outputs.review_mode, "documents");
 });
 
-test("CI: auto warns when non-document files will get only document lenses", async (t) => {
-  const { logs } = await ciRun(t, { reviewMode: "auto", files: [{ filename: "docs/a.md", additions: 90, deletions: 0 }, { filename: "src/a.js", additions: 10, deletions: 0 }] });
-  assert.ok(logs.some((l) => /warning: .*src\/a\.js/.test(l)), logs.join("\n"));
+test("CI: document_paths cannot make a code file a document", async (t) => {
+  const files = [{ filename: "kb/run.js", additions: 100, deletions: 0 }];
+  const { outputs } = await ciRun(t, { reviewMode: "auto", files, documentPaths: "kb/**" });
+  assert.deepEqual(outputs, { review_mode: "code", enabled: "cold_read\nsecurity" });
 });
 
 test("CI: auto with no PR number falls back to code review, loudly", async (t) => {

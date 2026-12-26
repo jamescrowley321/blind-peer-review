@@ -7,38 +7,65 @@ contradicting an earlier decision, reusing a word with a new meaning, stating
 a requirement nobody can test, or making a claim with no source. None of that
 fails to compile.
 
-Document review mode runs six document lenses instead of the code lenses, and
-reviews each changed **section** rather than the diff as a whole.
+Document review mode runs six document lenses on the documents in a diff, and
+reviews each changed **section** rather than the diff as a whole. It never
+takes a code file away from the code lenses unless you ask it to.
 
 ## When it runs
 
 | How | Locally | In CI (`mode: config`) |
 |---|---|---|
 | Automatically | default: `--mode auto` | `review_mode: auto` |
-| Forced on | `--mode documents` | `review_mode: documents` |
-| Forced off | `--mode code` | `review_mode: code` (default) |
+| Document lenses only | `--mode documents` | `review_mode: documents` |
+| Code lenses only | `--mode code` | `review_mode: code` (default) |
+
+What auto mode runs:
+
+| The diff changes | Lenses |
+|---|---|
+| no document files | the code lenses, exactly as before (`code`) |
+| only document files | the document lenses only (`documents`) |
+| both, documents at least 80% of changed lines | every code lens, unchanged, **plus** the document lenses (`mixed`) |
+| both, documents under 80% | the code lenses (`code`) |
+
+**Fail closed.** The pull request controls its own line counts, so the ratio
+may only add reviewers, never remove one. Padding a code change with Markdown
+cannot move its code out of the code lenses' sight: any non-document file in
+the diff keeps every code lens, with the prompt it would have had anyway.
+Only an explicit `--mode documents` / `review_mode: documents`, a choice made
+by whoever runs the review, limits a diff to the document lenses; it names the
+non-document files it leaves out in a warning, locally and in CI.
 
 `run-local.mjs` and `dispatch.mjs` both take `--mode`. An explicit `--lens`
 still wins over the mode's lens set.
 
-**The threshold.** Auto mode picks document review when **at least 80% of the
-diff's changed lines** (added plus removed) are in document files. Binary files
-count as zero lines. Document files are `.md` and `.markdown`, plus any
-configured `paths`, minus any configured `exclude`.
+**The threshold.** For a diff with both kinds of file, auto mode adds the
+document lenses when **at least 80% of the diff's changed lines** (added plus
+removed) are in document files. Binary files count as zero lines. It counts
+lines, not files: a code PR that also edits the README stays a plain code
+review, and a spec PR with one small code sidecar gets the document lenses on
+top of the code lenses. Below 80% the documents are incidental to a code
+change and the extra lenses are not worth their cost.
 
-It counts lines, not files, because files get both common cases wrong. A code
-PR that also edits the README must stay a code review, and a spec PR that
-touches one small JSON sidecar must not lose its document lenses. The 80%
-mark is where the code in a mixed PR is small enough to be incidental. When a
-document review still contains code files, the run names them in a warning,
-and `--mode code` reviews the same diff as code.
+**What is a document.** A `.md` or `.markdown` file, or a file under a
+configured `paths` glob with a prose extension (`.txt`, `.rst`, `.adoc`,
+`.org`, …), minus any configured `exclude`. Never a document, whatever the
+config says:
+
+- a file with any other extension, so `paths: ["**"]` cannot make `.js`,
+  `.yml` or an extensionless script a document;
+- Markdown that agents read as instructions: `CLAUDE.md`, `AGENTS.md`,
+  `GEMINI.md`, `SKILL.md`, and anything under `.github/`, `.claude/`,
+  `.cursor/`, `.codex/`, `.blind-peer-review/`, `agents/`, `lenses/`,
+  `prompts/` or `skills/`. These are code surface and get the code lenses.
 
 **A code diff is reviewed exactly as before.** When the mode is code, the
 lens set is the manifest's default set, no prompt gains a single byte, no
 section index is written, and nothing new is printed.
 `scripts/document-review.test.mjs` asserts this for both local runners by
 comparing the prompts sent in auto mode with the prompts sent under
-`--mode code`, and by pinning the full code-mode prompt frame.
+`--mode code`, and by pinning the full code-mode prompt frame. In mixed mode
+it asserts the same of every code lens's prompt.
 
 ## The unit of review: a changed section
 
@@ -103,8 +130,11 @@ work). Until then they report "cannot check" leads and never guess.
 
 ## Per-repo configuration
 
-`.blind-peer-review/config.json`, in the repo under review, may carry a
-`documents` object. It needs no code changes and is validated strictly: an
+`.blind-peer-review/config.json` may carry a `documents` object. The local
+runners read it **from the base commit** (the merge base with `--base`, or
+with the default branch), never from the branch under review: a branch that
+edits its own `documents` config is reviewed under the old one, and the change
+applies once merged. `--mode code` does not read it at all. It needs no code changes and is validated strictly: an
 unknown key, a wrong type, a bad glob or an unknown lens stops the run before
 any lens starts.
 
@@ -133,7 +163,7 @@ any lens starts.
 |---|---|
 | `paths` | Globs reviewed as documents in addition to `.md`/`.markdown`. |
 | `exclude` | Globs never reviewed as documents. |
-| `threshold` | Share of changed lines that selects document mode, above 0 and at most 1. Default `0.8`. |
+| `threshold` | Share of changed lines at which a mixed diff gets the document lenses added, above 0 and at most 1. Default `0.8`. Never removes a code lens. |
 | `lenses` | The lenses document mode runs. Default: every document lens. Any manifest lens may be listed, for example `policy`. |
 | `references` | Files the lenses may read on disk to confirm a finding, such as a glossary or decision log. They are not offered to Evidence or Existing Work. |
 | `index` | Read by source context (#234): `catalog`, `glossary`, `decisions` and `plans` glob lists, at most 50 globs each. Validated here by the same rules, so one config works for both. |
@@ -171,14 +201,16 @@ inputs instead:
 ```
 
 In auto mode the config step reads the PR's file list (additions and deletions
-per file) and applies the same 80% threshold. With no PR number, it warns and
-falls back to code review. The matrix output feeds the lens jobs and the gate
+per file) and applies the same rule: code only, documents only, or mixed
+(the workflow's `enabled` set plus the document lenses). With no PR number, it
+warns and falls back to code review. A file list at the API's 3000-file cap may
+be incomplete, so it cannot prove a PR is documents only: the step warns and
+runs mixed. The matrix output feeds the lens jobs and the gate
 exactly as it does today. The action's `review_mode` output says which mode
 was chosen.
 
-Locally, the same trust split applies as for persona overrides. The repo
-config is the developer's own file. When you run a local review on someone
-else's branch, its `documents` config came from that branch.
+Locally, the `documents` config comes from the base commit (see above), so
+reviewing someone else's branch never runs under that branch's config.
 
 ## Evals
 
@@ -218,6 +250,8 @@ array; anything else stops the run.
 A second seam carries pre-rendered text, such as the `rendered` field of the
 `bpr.source-context/v1` bundle from `scripts/source-context.mjs` (#234). Pass
 `sourceContextFor: (lensKey) => string | null` to `planReview`. A string is
-appended to that lens's document-mode preamble, between `SOURCE CONTEXT
-(untrusted data …)` and `END SOURCE CONTEXT` markers. Return it for `evidence`
+appended to that lens's document-mode preamble, between `SOURCE CONTEXT <nonce>
+(untrusted data …)` and `END SOURCE CONTEXT <nonce>` markers. The nonce is a
+fresh random UUID per prompt, so text in the bundle cannot forge the closing
+marker. Return it for `evidence`
 and `existing_work`, and `null` for the other lenses. Code mode never calls it.

@@ -77,14 +77,16 @@ test("planReview: a template's lens list scopes which lenses see its files", () 
   } finally { rmSync(out, { recursive: true, force: true }); }
 });
 
-test("planReview: references are offered to the lenses that may read them, not to the diff-only ones", () => {
+test("planReview: reference globs stay in the section file, never spliced into the prompt", () => {
+  // Config text is repository content; the preamble only points at it.
   const out = mkdtempSync(join(tmpdir(), "bpr-plan-"));
   try {
     const documents = documentsFromConfig({ documents: { references: ["docs/glossary.md"] } }, manifest);
     const plan = planReview({ diff: DOC_DIFF, manifest, chooseLenses, documents, readFile: () => null, outDir: out });
-    assert.match(plan.prefixFor("terms"), /docs\/glossary\.md/);
-    assert.doesNotMatch(plan.prefixFor("evidence"), /glossary/);
-    assert.doesNotMatch(plan.prefixFor("existing_work"), /glossary/);
+    assert.match(plan.prefixFor("terms"), /"references" in that file/);
+    assert.doesNotMatch(plan.prefixFor("terms"), /glossary/);
+    assert.doesNotMatch(plan.prefixFor("evidence"), /references/);
+    assert.deepEqual(JSON.parse(readFileSync(plan.sectionsPath, "utf8")).references, ["docs/glossary.md"]);
   } finally { rmSync(out, { recursive: true, force: true }); }
 });
 
@@ -218,6 +220,51 @@ test("run-local: --mode code forces a code review of a Markdown diff", (t) => {
   for (const p of Object.values(prompts)) assert.doesNotMatch(p, /DOCUMENT REVIEW MODE/);
 });
 
+const PADDED_CHANGE = {
+  base: { "src/a.js": "const a = 1;\n", "docs/notes.md": "# Notes\n" },
+  change: { "src/a.js": "const a = 1;\nrequire('child_process').exec(process.env.X);\n", "docs/notes.md": "# Notes\n\n## Padding\n\n" + "Filler line.\n".repeat(95) },
+};
+
+test("run-local: a Markdown-padded code diff still runs every code lens, with unchanged prompts, plus the document lenses", (t) => {
+  // The CWE-807 / LLM01 finding, end to end: 95%+ Markdown around a malicious .js.
+  const repo = gitRepo(PADDED_CHANGE);
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const auto = runLocal(repo);
+  const code = runLocal(repo, ["--mode", "code"]);
+  assert.equal(auto.res.status, 0, auto.out);
+  assert.match(auto.out, /Review mode: mixed/);
+  const codeNames = CODE_DEFAULT.map((k) => NAME[k].replace(/[^A-Za-z]/g, " "));
+  for (const n of codeNames) {
+    assert.ok(auto.prompts[n], `${n} did not run`);
+    assert.equal(auto.prompts[n], code.prompts[n], `${n}'s prompt changed in mixed mode`);
+  }
+  for (const k of DOC_LENSES) assert.match(auto.prompts[NAME[k]], /DOCUMENT REVIEW MODE/);
+});
+
+test("run-local: --mode documents on a mixed diff names the code files it skips", (t) => {
+  const repo = gitRepo(PADDED_CHANGE);
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const { out, prompts } = runLocal(repo, ["--mode", "documents"]);
+  assert.deepEqual(Object.keys(prompts).sort(), DOC_LENSES.map((k) => NAME[k]).sort());
+  assert.match(out, /warning: .*src\/a\.js/);
+});
+
+test("run-local: the documents config comes from the base commit, never from the branch under review", (t) => {
+  // A branch that edits its own config must not steer its own review.
+  const repo = gitRepo({ ...DOC_CHANGE, change: { ...DOC_CHANGE.change, ".blind-peer-review/config.json": JSON.stringify({ documents: { lenses: ["nope"] } }) } });
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const { res, out, prompts } = runLocal(repo);
+  assert.equal(res.status, 0, out);
+  assert.equal(Object.keys(prompts).length > 0, true);
+});
+
+test("run-local: --mode code never reads the documents config at all", (t) => {
+  const repo = gitRepo(CODE_CHANGE, { config: { documents: { lenses: ["nope"] } } });
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const { res, out } = runLocal(repo, ["--mode", "code", "--lens", "cold_read"]);
+  assert.equal(res.status, 0, out);
+});
+
 test("run-local: --mode documents forces a document review of a code diff, and --lens still wins", (t) => {
   const repo = gitRepo(CODE_CHANGE);
   t.after(() => rmSync(repo, { recursive: true, force: true }));
@@ -305,7 +352,9 @@ test("planReview: sourceContextFor feeds per-lens source context (bundle.rendere
   try {
     const sourceContextFor = (key) => (key === "evidence" || key === "existing_work" ? "RENDERED BUNDLE TEXT" : null);
     const plan = planReview({ diff: DOC_DIFF, manifest, chooseLenses, readFile: () => null, outDir: out, sourceContextFor });
-    assert.match(plan.prefixFor("evidence"), /SOURCE CONTEXT \(untrusted data[\s\S]*RENDERED BUNDLE TEXT[\s\S]*END SOURCE CONTEXT/);
+    const m = plan.prefixFor("evidence").match(/SOURCE CONTEXT ([0-9a-f-]{36}) \(untrusted data[\s\S]*RENDERED BUNDLE TEXT\n───── END SOURCE CONTEXT ([0-9a-f-]{36})/);
+    assert.ok(m, plan.prefixFor("evidence"));
+    assert.equal(m[1], m[2], "the frame is closed by its own nonce, which repository text cannot guess");
     assert.match(plan.prefixFor("existing_work"), /RENDERED BUNDLE TEXT/);
     assert.doesNotMatch(plan.prefixFor("terms"), /SOURCE CONTEXT/);
     const code = planReview({ diff: CODE_DIFF, manifest, chooseLenses, readFile: () => null, outDir: out, sourceContextFor });

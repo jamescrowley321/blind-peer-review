@@ -287,7 +287,8 @@ function agrees(lines, newLines) {
 
 /** Rebuild what the hunks show of the new file; unseen lines are blank. */
 function fromHunks(newLines) {
-  const max = Math.max(0, ...newLines.keys());
+  let max = 0; // a loop, not Math.max(...keys): a spread of 100k+ keys overflows the stack
+  for (const n of newLines.keys()) if (n > max) max = n;
   const out = [];
   for (let n = 1; n <= max; n++) out.push(newLines.get(n) ?? "");
   return out.join("\n");
@@ -330,6 +331,11 @@ function changedSections({ diff, readFile, isDocument }) {
       const s = owner(near) ?? sections[0];
       if (s) (removed.get(s) ?? removed.set(s, []).get(s)).push(near);
     }
+    if (!sections.length && file.removedAt.length) {
+      // Every line removed but the file kept: no section survives to own the
+      // removal, so record the file as emptied rather than drop it.
+      record.sections.push({ kind: "emptied", level: 0, heading: null, headingLine: null, start: 1, end: 1, container: null, parents: [], addedLines: [], removedNear: [1] });
+    }
     for (const s of sections) {
       if (!added.has(s) && !removed.has(s)) continue;
       record.sections.push({ ...s, addedLines: added.get(s) ?? [], removedNear: [...new Set(removed.get(s) ?? [])] });
@@ -364,7 +370,7 @@ function renderSectionIndex(files) {
     if (f.status === "deleted") { rows.push(`- ${safePath(f.path)} (deleted)`); continue; }
     if (!f.sections.length) { rows.push(`- ${safePath(f.path)} (${f.status}; no changed sections)`); continue; }
     for (const s of f.sections) {
-      const what = s.kind === "front_matter" ? "front matter" : s.kind === "preamble" ? "preamble" : `h${s.level}${s.container ? ` in ${s.container}` : ""}`;
+      const what = s.kind === "front_matter" ? "front matter" : s.kind === "preamble" ? "preamble" : s.kind === "emptied" ? "emptied" : `h${s.level}${s.container ? ` in ${s.container}` : ""}`;
       const bits = [what];
       if (s.addedLines.length) bits.push(`added ${ranges(s.addedLines)}`);
       if (s.removedNear.length) bits.push(`removal after ${ranges(s.removedNear)}`);

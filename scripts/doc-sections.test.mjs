@@ -414,3 +414,17 @@ test("attachContext refuses a provider that returns something other than an arra
   const out = changedSections({ diff: DIFF, readFile: () => SPEC, isDocument: (p) => p.endsWith(".md") });
   assert.throws(() => attachContext(out, [{ name: "evidence", forSection: () => "nope" }]), /array/);
 });
+
+test("a Markdown file emptied but kept still lists its removal", () => {
+  const diff = md("diff --git a/a.md b/a.md", "--- a/a.md", "+++ b/a.md", "@@ -1,2 +0,0 @@", "-# A", "-body", "");
+  const out = changedSections({ diff, readFile: () => "", isDocument: () => true });
+  assert.deepEqual(out[0].sections.map((s) => [s.kind, s.removedNear]), [["emptied", [1]]]);
+  assert.match(renderSectionIndex(out), /a\.md:1-1 \(emptied, removal after 1\)/);
+});
+
+test("a partial split of a very large hunk does not overflow the stack", () => {
+  const n = 200_000;
+  const diff = ["diff --git a/a.md b/a.md", "--- a/a.md", "+++ b/a.md", `@@ -0,0 +1,${n} @@`, "+# Big", ...Array(n - 1).fill("+x"), ""].join("\n");
+  const out = changedSections({ diff, readFile: () => null, isDocument: () => true });
+  assert.equal(out[0].sections[0].addedLines.length, n);
+});

@@ -48,11 +48,16 @@ local twin of the CI merge gate; the personas are the same markdown files.
   the flag; do not hard-code a list here, or a lens added upstream silently
   stops running. Lenses with `"mode": "documents"` are document lenses and are
   off by default: they run only in document review mode
-  (`${CLAUDE_PLUGIN_ROOT}/docs/document-review.md`). When the user asks for a
-  document review, or at least 80% of the diff's changed lines are Markdown,
-  select the document lenses instead of the default set. With a dispatched
-  reviewer, pass `--mode documents` to `dispatch.mjs` in step 4 instead: it
-  picks the lenses and writes the section index they read.
+  (`${CLAUDE_PLUGIN_ROOT}/docs/document-review.md`). When the diff changes
+  only Markdown documents, select the document lenses instead of the default
+  set. When it changes documents and code, and at least 80% of its changed
+  lines are documents, ADD the document lenses to the default set: never drop
+  a code lens because a diff is mostly Markdown. Instruction Markdown
+  (CLAUDE.md, AGENTS.md, SKILL.md, agents/, lenses/, .github/ …) is code, not
+  a document. With a dispatched reviewer, let `dispatch.mjs` pick in step 4
+  (auto by default; `--mode documents` only when the user asks for a
+  document-only review): it picks the lenses and writes the section index they
+  read.
 - Four of them carry an `activation` other than `always` and self-skip when the
   diff has no matching surface (`red_team` → auth/crypto/infra, `owasp_web` →
   web/HTTP, `owasp_llm` → LLM/AI). A self-skip is a PASS with an explaining

@@ -1,19 +1,26 @@
 // Code or document review? Mode selection and the `documents` config (#233).
 //
-// A diff is reviewed as DOCUMENTS when at least DEFAULT_THRESHOLD (80%) of its
-// changed lines — added plus removed, binary files carrying none — are in
-// document paths. Document paths are `.md` / `.markdown` files, plus any globs
-// the repo config (locally) or the workflow (in CI) adds, minus `exclude`.
+// The rule is fail-closed: the pull request under review controls its own
+// line counts, so the ratio may only ever ADD reviewers, never remove one.
 //
-// Why changed lines and not changed files: a code PR that also edits the README
-// must stay a code review, and a spec PR that touches one small JSON sidecar
-// must not lose its document lenses. A file count gets both wrong; a line share
-// gets both right. Why 80%: below it the code in a mixed PR is big enough to
-// deserve the code lenses; the remaining code in a document review is named in
-// a warning, and `--mode code` (or `review_mode: code`) reviews it as code.
+//   auto, no document files            → code       (exactly today's review)
+//   auto, only document files          → documents  (document lenses only)
+//   auto, both, documents ≥ threshold  → mixed      (every code lens, unchanged,
+//                                                     plus the document lenses)
+//   auto, both, documents < threshold  → code
+//   --mode code / documents            → as asked: the caller chose, not the PR
 //
-// Code review is the default whenever the diff is not mostly documents, and
-// selecting it changes nothing: the lens set, prompts and gate are today's.
+// Padding a code PR with Markdown therefore cannot move its code out of the
+// code lenses' sight (CWE-807 / LLM01, found in review of #256). The threshold
+// (DEFAULT_THRESHOLD, 80% of changed lines, added plus removed, binary files
+// carrying none) only decides whether a mixed diff is worth the extra document
+// lenses: a code PR that also edits the README stays a plain code review.
+//
+// A document is a `.md` / `.markdown` file, or a file under a configured
+// `paths` glob whose extension is a prose format (.txt, .rst, .adoc, …). Never
+// a document, whatever the config says: instruction Markdown that agents
+// execute (CLAUDE.md, AGENTS.md, SKILL.md, .github/, .claude/, agents/,
+// lenses/, prompts/ …) and any file with a code or config extension.
 //
 // CommonJS so the CI config step (github-script) and the local runners share it.
 
@@ -26,6 +33,14 @@ const { parseDiffFiles } = require("./doc-sections.cjs");
 const MODES = ["auto", "code", "documents"];
 const DEFAULT_THRESHOLD = 0.8;
 const DOCUMENT_EXTENSIONS = /\.(md|markdown)$/i;
+// The only extensions a configured `paths` glob can add: prose formats.
+const PROSE_EXTENSIONS = /\.(txt|text|rst|adoc|asciidoc|asc|org|textile|wiki|mdx)$/i;
+// Markdown that agents read as instructions is code surface, not a document.
+const INSTRUCTION_PATHS = [
+  "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", "**/SKILL.md", "**/.cursorrules",
+  "**/.github/**", "**/.claude/**", "**/.cursor/**", "**/.codex/**", "**/.blind-peer-review/**",
+  "**/agents/**", "**/lenses/**", "**/prompts/**", "**/skills/**",
+];
 
 /** "documents" | "code" | "auto"; undefined means auto. Anything else is an error. */
 function parseModeFlag(raw) {
@@ -65,10 +80,13 @@ function globToRegExp(glob) {
 
 const matchesAny = (p, globs = []) => globs.some((g) => globToRegExp(g).test(p));
 
-/** Is `p` reviewed as a document? .md/.markdown, plus configured paths, minus exclude. */
+/**
+ * Is `p` reviewed as a document? .md/.markdown, plus prose files under the
+ * configured paths, minus exclude — and never instruction Markdown.
+ */
 function isDocumentPath(p, documents = {}) {
-  if (matchesAny(p, documents.exclude)) return false;
-  return DOCUMENT_EXTENSIONS.test(p) || matchesAny(p, documents.paths);
+  if (matchesAny(p, INSTRUCTION_PATHS) || matchesAny(p, documents.exclude)) return false;
+  return DOCUMENT_EXTENSIONS.test(p) || (PROSE_EXTENSIONS.test(p) && matchesAny(p, documents.paths));
 }
 
 // ───────────────────────────── selection ─────────────────────────────
@@ -83,7 +101,7 @@ function fileStats(diff) {
  *   files      [{ path, added, removed, binary? }] — from fileStats or the PR's file list
  *   override   "auto" (default) | "code" | "documents"
  *   documents  the validated `documents` config (paths, exclude, threshold)
- * Returns { mode, source: "override"|"auto", share, documentLines, totalLines,
+ * Returns { mode: "code"|"documents"|"mixed", source: "override"|"auto", share, documentLines, totalLines,
  * threshold, documentFiles, nonDocumentFiles, reason }.
  */
 function selectReviewMode({ files, override = "auto", documents = {} }) {
@@ -101,8 +119,12 @@ function selectReviewMode({ files, override = "auto", documents = {} }) {
   const base = { share, documentLines, totalLines, threshold, documentFiles, nonDocumentFiles };
   if (wanted !== "auto") return { ...base, mode: wanted, source: "override", reason: `mode ${wanted} was requested` };
   const pct = `${Math.round(share * 100)}% of ${totalLines} changed line(s) are in documents (threshold ${Math.round(threshold * 100)}%)`;
-  return documentLines > 0 && share >= threshold
-    ? { ...base, mode: "documents", source: "auto", reason: pct }
+  if (!documentFiles.length) return { ...base, mode: "code", source: "auto", reason: pct };
+  if (!nonDocumentFiles.length) return { ...base, mode: "documents", source: "auto", reason: `${pct}; only document files changed` };
+  // Both kinds changed: the code lenses always stay. The share only decides
+  // whether the document lenses are added on top.
+  return share >= threshold
+    ? { ...base, mode: "mixed", source: "auto", reason: `${pct}; every code lens still reviews the ${nonDocumentFiles.length} non-document file(s)` }
     : { ...base, mode: "code", source: "auto", reason: pct };
 }
 
@@ -117,10 +139,18 @@ function documentLensKeys(manifest) {
  * The default lens set for a mode. Code mode is the manifest's default set,
  * exactly as before document mode existed; the documents config cannot reach
  * it. Documents mode is the configured `lenses`, else every document lens.
+ * Mixed is the code set (or `codeLenses`, e.g. CI's `enabled`) followed by the
+ * document set, deduplicated. A lens library with no document lenses (an
+ * older vendored copy) falls back to the code set: fewer lenses is never the
+ * answer to "the PR has documents in it".
  */
-function lensesForMode({ manifest, mode, documents = {} }) {
-  if (mode === "documents") return documents.lenses ? [...documents.lenses] : documentLensKeys(manifest);
-  return manifest.lenses.filter((l) => l.default_enabled).map((l) => l.key);
+function lensesForMode({ manifest, mode, documents = {}, codeLenses = null }) {
+  const code = codeLenses ?? manifest.lenses.filter((l) => l.default_enabled).map((l) => l.key);
+  if (mode === "code") return [...code];
+  const docs = documents.lenses ? [...documents.lenses] : documentLensKeys(manifest);
+  if (!docs.length) return [...code];
+  if (mode === "documents") return docs;
+  return [...new Set([...code, ...docs])];
 }
 
 // ───────────────────────────── config ─────────────────────────────
@@ -152,7 +182,7 @@ const TEMPLATE_KEYS = ["name", "paths", "lenses", "required_headings"];
  *   index       #234: { catalog|glossary|decisions|plans: [globs] } for source context
  *   budgets     #234: positive integer limits on the source-context bundle
  */
-function validateDocumentsConfig(raw, { knownLenses, source = "config" }) {
+function validateDocumentsConfig(raw, { knownLenses, documentLenses = [], source = "config" }) {
   const fail = (m) => { throw new Error(`${source}: documents: ${m}`); };
   const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
   if (!object(raw)) fail("must be a JSON object");
@@ -214,8 +244,12 @@ function validateDocumentsConfig(raw, { knownLenses, source = "config" }) {
       const tpl = { name: t.name, paths: globs(t.paths, `${at}.paths`) };
       if (t.lenses !== undefined) {
         tpl.lenses = lensList(t.lenses, `${at}.lenses`);
-        if (out.lenses) {
-          const off = tpl.lenses.filter((k) => !out.lenses.includes(k));
+        {
+          // Against what documents mode will actually run: the configured set,
+          // else the document lenses. Otherwise the template's files would get
+          // no section index from anyone.
+          const runs = out.lenses ?? documentLenses;
+          const off = tpl.lenses.filter((k) => !runs.includes(k));
           if (off.length) fail(`${at}.lenses names ${off.join(", ")}, which documents.lenses does not run`);
         }
       }
@@ -248,6 +282,8 @@ const parseList = (raw) => String(raw || "").split("\n").map((l) => l.replace(/#
  * from the pull request's own `.blind-peer-review/config.json`, which the PR
  * under review could edit to move its code out of the code lenses' sight.
  */
+const LIST_FILES_CAP = 3000; // pulls.listFiles returns at most this many files
+
 async function run({ core, github, context, env }) {
   const requested = parseModeFlag(env.REVIEW_MODE || "code");
   if (requested === "code") {
@@ -260,27 +296,43 @@ async function run({ core, github, context, env }) {
   const documents = validateDocumentsConfig({
     paths: parseList(env.DOCUMENT_PATHS),
     ...(documentLenses.length ? { lenses: documentLenses } : {}),
-  }, { knownLenses: manifest.lenses.map((l) => l.key), source: "action inputs" });
+  }, { knownLenses: manifest.lenses.map((l) => l.key), documentLenses: documentLensKeys(manifest), source: "action inputs" });
+
+  const pr = String(env.PR_NUMBER || "").trim();
+  const havePr = /^[1-9][0-9]*$/.test(pr);
+  const listFiles = async () => {
+    const listed = await github.paginate(github.rest.pulls.listFiles, { owner: context.repo.owner, repo: context.repo.repo, pull_number: Number(pr), per_page: 100 });
+    return { files: listed.map((f) => ({ path: f.filename, added: f.additions || 0, removed: f.deletions || 0 })), capped: listed.length >= LIST_FILES_CAP };
+  };
+  const list = (paths) => `${paths.slice(0, 20).join(", ")}${paths.length > 20 ? ", …" : ""}`;
 
   let mode = requested;
-  if (requested === "auto") {
-    const pr = String(env.PR_NUMBER || "").trim();
-    if (!/^[1-9][0-9]*$/.test(pr)) {
-      core.warning("review_mode auto: no pull request number, so the changed files are unknown — reviewing as code.");
-      mode = "code";
+  if (requested === "documents") {
+    // The workflow chose this, not the PR; but say what it leaves un-reviewed as code.
+    if (havePr) {
+      const { files } = await listFiles();
+      const skipped = selectReviewMode({ files, documents }).nonDocumentFiles;
+      if (skipped.length) core.warning(`review_mode documents: these non-document files get document lenses only: ${list(skipped)}. Use review_mode auto or code to code-review them.`);
+    }
+  } else if (!havePr) {
+    core.warning("review_mode auto: no pull request number, so the changed files are unknown — reviewing as code.");
+    mode = "code";
+  } else {
+    const { files, capped } = await listFiles();
+    if (capped) {
+      // A truncated list cannot prove the PR is documents only: keep the code lenses.
+      core.warning(`review_mode auto: the PR lists ${LIST_FILES_CAP} or more files, the API's cap, so the file list may be incomplete — keeping every code lens and adding the document lenses.`);
+      mode = "mixed";
     } else {
-      const listed = await github.paginate(github.rest.pulls.listFiles, { owner: context.repo.owner, repo: context.repo.repo, pull_number: Number(pr), per_page: 100 });
-      const files = listed.map((f) => ({ path: f.filename, added: f.additions || 0, removed: f.deletions || 0 }));
       const sel = selectReviewMode({ files, documents });
       core.info(`review_mode auto: ${sel.reason} → ${sel.mode}.`);
-      if (sel.mode === "documents" && sel.nonDocumentFiles.length) {
-        core.warning(`Reviewing as documents; these non-document files get document lenses only: ${sel.nonDocumentFiles.slice(0, 20).join(", ")}${sel.nonDocumentFiles.length > 20 ? ", …" : ""}. Set review_mode: code to review them as code.`);
-      }
       mode = sel.mode;
     }
   }
   core.setOutput("review_mode", mode);
-  core.setOutput("enabled", mode === "documents" ? lensesForMode({ manifest, mode, documents }).join("\n") : env.ENABLED ?? "");
+  if (mode === "code") { core.setOutput("enabled", env.ENABLED ?? ""); return; }
+  const codeLenses = parseList(env.ENABLED);
+  core.setOutput("enabled", lensesForMode({ manifest, mode, documents, codeLenses }).join("\n"));
 }
 
 module.exports = {

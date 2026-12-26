@@ -51,9 +51,12 @@ inputs:
       mode=config: code (default), documents or auto. code builds the matrix
       from `enabled` exactly as before. documents builds it from the document
       lenses (decision consistency, terms, requirements quality, evidence,
-      plain language, existing work) or from `document_lenses`. auto reads the
-      pull request's file list and picks documents when at least 80% of its
-      changed lines are in .md/.markdown files or `document_paths`, else code.
+      plain language, existing work) or from `document_lenses`, and warns
+      about the non-document files it leaves out. auto reads the pull
+      request's file list: only documents → the document lenses; no
+      documents → `enabled`, as code; both → `enabled` plus the document
+      lenses when at least 80% of changed lines are in documents, else code.
+      Auto never drops a lens from `enabled`.
       Not read from the pull request's own config, which the PR could edit.
       See docs/document-review.md.
     required: false

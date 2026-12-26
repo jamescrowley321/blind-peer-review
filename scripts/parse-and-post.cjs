@@ -491,7 +491,9 @@ async function runChainPost({ core, github, context, env }) {
   const lensName = env.LENS_NAME;
   const records = chain.readChainAttempts(env.CHAIN_DIR);
   if (!records.length) {
-    core.setFailed(`Lens "${lensName}" — no attempt was recorded (an earlier step of this job failed before the agent ran). Re-run this job to retry.`);
+    core.setFailed(env.JOB_STATUS === "cancelled"
+      ? `Lens "${lensName}" — no attempt was recorded: the job was cancelled or timed out during the first attempt. A fallback chain needs about 10 minutes per attempt; raise the lens job's timeout-minutes.`
+      : `Lens "${lensName}" — no attempt was recorded: an earlier step of this job failed before the agent ran (for example the fallback chain or the models.json floor check). See that step's error; a configuration error fails the same way on a re-run.`);
     return null;
   }
   const models = String(env.CHAIN || "").split(",").map((m) => m.trim()).filter(Boolean);
@@ -512,7 +514,9 @@ async function runChainPost({ core, github, context, env }) {
       core.warning(`could not read the PR's files to place carried MUST FIX findings (${e.message}); keeping them all, and posting without inline comments.`);
     }
   }
-  const o = chain.ciOutcome(result, files ? chain.changedFromPrFiles(files) : null);
+  // pulls.listFiles stops at 3000 files: past that, a carried MUST FIX on an
+  // unlisted file cannot be placed, so every one is kept.
+  const o = chain.ciOutcome(result, files && files.length < 3000 ? chain.changedFromPrFiles(files) : null);
   if (result.attempts.length > 1) core.info(`Fallback chain: ${tried}.`);
 
   if (o.state === "FAILED") {
@@ -524,7 +528,7 @@ async function runChainPost({ core, github, context, env }) {
     const reason = chain.stoppedFatally(result)
       ? `the chain stopped on ${cls}: ${describeFailure(cls)} No other model can fix it, so re-running will not help until that is fixed.`
       : `no model in the chain produced a valid review (${tried || "no attempt ran"}). ${describeFailure(cls)}` +
-        (last.why ? ` Last attempt: ${last.why}.` : "") +
+        (last.why ? ` Last attempt: ${String(last.why).replace(/\s*Re-run this job to retry\.?\s*$/, "").replace(/\.$/, "")}.` : "") +
         (permanent ? " Re-running will not help: change the model, or the account's provider settings." : " Re-run this job to retry.");
     core.setFailed(`Lens "${lensName}" — ${reason}`);
     return null;
@@ -539,9 +543,11 @@ async function runChainPost({ core, github, context, env }) {
   else if (result.attempts.length > 1) notes.push(`Reviewed by ${result.model}, attempt ${result.attempts.length} of the fallback chain (${tried}).`);
   const own = o.incomplete ? "" : String(result.value?.summary || "");
   const summary = [own, ...notes].filter(Boolean).join("\n\n");
-  // files ?? []: a listFiles failure must not throw again inside postReview,
-  // or a carried BLOCK would never be posted.
-  const posted = await postReview({ core, github, context, env, summary, findings: o.findings, files: files ?? [] });
+  // With carried findings, a listFiles failure must not throw again inside
+  // postReview, or the carried BLOCK would never be posted. Without, postReview
+  // fetches the files itself and fails loudly, as before.
+  const posted = await postReview({ core, github, context, env, summary, findings: o.findings,
+    files: files ?? (o.carried.length ? [] : null) });
   if (o.incomplete) {
     core.setFailed(`Lens "${lensName}" — the fallback chain did not complete (${tried}); it BLOCKs on ${o.must} carried MUST FIX.`);
   }

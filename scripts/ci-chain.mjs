@@ -25,7 +25,7 @@
 // passed parseModelChain's slug allowlist (no spaces, quotes or shell syntax)
 // first. Nothing here is interpolated into a `run:` line.
 
-import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { ADVANCE_CLASSES, FATAL_CLASSES, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain, LensChainError } from "./lens-chain.mjs";
@@ -203,9 +203,20 @@ function setOutput(name, value) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
 }
 
+/**
+ * Text for this step's stdout that cannot be read as a workflow command. The
+ * parse reasons can quote model output (an emitted lens name, a severity), and
+ * the runner treats a stdout line starting with `::` as a command (add-mask,
+ * stop-commands, error annotations). Escaped as @actions/core escapes command
+ * data, then every `::` broken, so it stays one inert line.
+ */
+export function inert(m) {
+  return String(m ?? "").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/::/g, ": :");
+}
+
 const actionsCore = {
-  info: (m) => console.log(m),
-  warning: (m) => console.log(`::warning::${String(m).replace(/\r?\n/g, " ")}`),
+  info: (m) => console.log(inert(m)),
+  warning: (m) => console.log(`::warning::${inert(m)}`),
 };
 
 // CLI: `node ci-chain.mjs resolve` and `node ci-chain.mjs validate`, from action.yml.
@@ -214,6 +225,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const env = process.env;
   try {
     if (cmd === "resolve") {
+      // A fresh chain for this lens job: no record or findings file left by an
+      // earlier mode=lens step in the same job can be read as this one's.
+      if (env.CHAIN_DIR) rmSync(env.CHAIN_DIR, { recursive: true, force: true });
+      for (let n = 1; n <= CI_MAX_ATTEMPTS; n++) if (env.RUNNER_TEMP) rmSync(join(env.RUNNER_TEMP, `adversarial-findings-${n}.json`), { force: true });
       const r = resolveCiChain({ model: env.MODEL, models: env.MODELS, maxAttempts: env.MAX_ATTEMPTS });
       for (const w of r.warnings) console.log(`::warning::${w}`);
       for (let n = 1; n <= CI_MAX_ATTEMPTS; n++) setOutput(`model_${n}`, r.attempted[n - 1] || "");
@@ -240,12 +255,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         rec.advance ? "the chain moves to the next model" :
         FATAL_CLASSES.has(rec.class) ? "no other model can fix this; the chain stops" : "no attempts left";
       console.log(`Attempt ${attempt} (${model}): ${rec.class} — ${verdict}.`);
-      if (rec.why && rec.class !== "ok") console.log(`  ${rec.why}`);
+      if (rec.why && rec.class !== "ok") console.log(`  ${inert(rec.why)}`);
     } else {
       throw new Error(`unknown command ${JSON.stringify(cmd)} (expected resolve or validate)`);
     }
   } catch (e) {
-    console.log(`::error::${String(e.message).replace(/\r?\n/g, " ")}`);
+    console.log(`::error::${inert(e.message)}`);
     process.exit(1);
   }
 }

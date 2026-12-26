@@ -14,7 +14,7 @@ import { createRequire } from "node:module";
 
 import {
   CI_MAX_ATTEMPTS, attemptsLine, changedFromPrFiles, ciOutcome, judgeAttempt, parseModelsInput, replayChain,
-  resolveCiChain, readChainAttempts,
+  resolveCiChain, readChainAttempts, inert,
 } from "./ci-chain.mjs";
 import { probeClass } from "./provider-check.mjs";
 
@@ -373,6 +373,18 @@ test("the ledger artifact has one row per attempt, in order, with its outcome", 
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test("a final attempt that validated but was not posted is not ok in the ledger", async () => {
+  const d = tmp();
+  try {
+    const chainDir = join(d, "chain"), ledgerDir = join(d, "ledger");
+    writeChainAttempt(chainDir, rec(1, "m/one", { env: envFor(review([])) }));
+    const core = { warning: (m) => assert.fail(m), summary: { addRaw() { return this; }, async write() {} } };
+    await runLedger({ core, env: { LENS_KEY: "cold_read", LENS_NAME: LENS, CHAIN_DIR: chainDir, LEDGER_DIR: ledgerDir, HEAD_SHA: SHA, POST_OUTCOME: "failure" } });
+    const doc = JSON.parse(readFileSync(join(ledgerDir, "cold_read.json"), "utf8"));
+    assert.deepEqual(doc.attempts.map((a) => a.outcome), ["unknown"]);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test("the validate CLI writes its record and the outputs the next attempt is gated on", () => {
   const d = tmp();
   try {
@@ -401,6 +413,40 @@ test("the models.json step checks the floor of every model the chain may run", (
     assert.equal(r.status, 1, "an unfloored fallback fails the step before any attempt");
     assert.match(r.stdout, /::error::.*c\/d/);
     assert.equal(run({ CHAIN: "a/b,c/d", ALLOW_UNFLOORED_MODEL: "true" }).status, 0);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("model text in a parse reason cannot become a workflow command on the validate step's stdout", () => {
+  const d = tmp();
+  try {
+    const out = join(d, "out");
+    writeFileSync(out, "");
+    const evil = JSON.stringify({ lens: "x\n::add-mask::MUST FIX\n::stop-commands::zz\r\n::error::pwned %0A", summary: "s", findings: [] });
+    const r = spawnSync(process.execPath, [SCRIPT, "validate"], { encoding: "utf8",
+      env: { PATH: process.env.PATH, GITHUB_OUTPUT: out, CHAIN_DIR: join(d, "chain"), LENS_NAME: LENS, LENS_HEADING: HEADING, LIMIT: "2",
+        ATTEMPT: "1", MODEL: "m/one", PROBE_CLASS: "ok", AGENT_RESPONSE: evil } });
+    assert.equal(r.status, 0, r.stderr);
+    const commands = r.stdout.split(/\r?\n/).filter((l) => /^\s*::/.test(l));
+    assert.deepEqual(commands, [], "no stdout line may start a workflow command");
+    assert.match(r.stdout, /%0A/, "the newline is escaped, not dropped");
+    assert.equal(readFileSync(out, "utf8"), "class=invalid_output\nadvance=true\n");
+    assert.equal(inert("a::b%\n"), "a: :b%25%0A");
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test("resolve starts the chain clean: no record or findings file from an earlier lens step survives", () => {
+  const d = tmp();
+  try {
+    const chainDir = join(d, "bpr-chain");
+    writeChainAttempt(chainDir, rec(2, "m/old", { env: envFor(review([])) }));
+    writeFileSync(join(d, "adversarial-findings-2.json"), review([must()]));
+    const out = join(d, "out");
+    writeFileSync(out, "");
+    const r = spawnSync(process.execPath, [SCRIPT, "resolve"], { encoding: "utf8",
+      env: { PATH: process.env.PATH, GITHUB_OUTPUT: out, MODEL: "a/b", CHAIN_DIR: chainDir, RUNNER_TEMP: d } });
+    assert.equal(r.status, 0, r.stdout);
+    assert.deepEqual(readChainAttempts(chainDir), []);
+    assert.equal(existsSync(join(d, "adversarial-findings-2.json")), false);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -586,6 +632,7 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
       assert.doesNotMatch(text, /inputs\.models?\b|matrix\./, s.id);
     }
     assert.equal(byId.chain.env.MODELS, "${{ inputs.models }}", "the chain is read from env, validated, then exported");
+    assert.equal(byId.chain.env.CHAIN_DIR, byId.validate_1.env.CHAIN_DIR, "resolve clears the same chain dir the attempts write");
     assert.match(byId.chain.run, /ci-chain\.mjs" resolve$/);
   });
 

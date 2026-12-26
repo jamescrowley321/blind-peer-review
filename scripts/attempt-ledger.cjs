@@ -377,11 +377,15 @@ async function run({ core, env }) {
     // One row per attempt the chain made (#240), in order; a job with no
     // chain records (an older caller, or a step that failed before the first
     // attempt) records the single attempt as before.
-    for (const r of records) {
+    records.forEach((r, i) => {
       const l = r.ledger || {};
+      let outcome = l.outcome ?? r.class;
+      // The final attempt validated but its review was not posted (or did not
+      // land): the lens has no result, so its row must not read ok.
+      if (i === records.length - 1 && outcome === "ok" && env.POST_OUTCOME !== "success") outcome = "unknown";
       ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: l.requestedModel ?? r.model,
-        usage: l.usage, elapsedMs: l.elapsedMs, outcome: l.outcome ?? r.class });
-    }
+        usage: l.usage, elapsedMs: l.elapsedMs, outcome });
+    });
     let text = "";
     if (!records.length && env.SESSION_JSONL_PATH) {
       try {

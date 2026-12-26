@@ -370,6 +370,7 @@ runs:
         MODEL: ${{ inputs.model }}
         MODELS: ${{ inputs.models }}
         MAX_ATTEMPTS: ${{ inputs.max_attempts }}
+        CHAIN_DIR: ${{ runner.temp }}/bpr-chain
       run: node "${{ github.action_path }}/scripts/ci-chain.mjs" resolve
 
     # ── Write pi's models.json so per-model OpenRouter routing guardrails (ZDR,
@@ -615,6 +616,7 @@ runs:
         CHAIN: ${{ steps.chain.outputs.chain }}
         LIMIT: ${{ steps.chain.outputs.limit }}
         CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+        JOB_STATUS: ${{ job.status }}
         DISMISS_SUPERSEDED: ${{ inputs.dismiss_superseded }}
         CLEANUP_AGENT_COMMENTS: ${{ inputs.cleanup_agent_comments }}
       with:

@@ -424,13 +424,15 @@ runs:
     # Ledgers the lens jobs of THIS workflow run uploaded. Optional: a caller
     # whose gate runs in another workflow gets none, and the gate then says
     # "unknown" for a failed lens, as before. Display only either way.
+    # Not merged: each artifact keeps its own directory, so the gate reads only
+    # bpr-attempt-ledger-<lens>/<lens>.json for each expected lens and keeps
+    # only that lens's attempts (see readLedgerDir).
     - name: Download attempt ledgers
       if: inputs.mode == 'gate'
       continue-on-error: true
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: bpr-attempt-ledger-*
-        merge-multiple: true
         path: ${{ runner.temp }}/bpr-attempt-ledger
 
     - name: Aggregate lens results

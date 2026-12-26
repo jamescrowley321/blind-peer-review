@@ -17,7 +17,7 @@
 // Adjust the pi argv below for your pi version if needed.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -32,7 +32,7 @@ import { scopeDiff } from "./scope-diff.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession } = ledgerTools;
+const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -159,15 +159,24 @@ for (const key of lenses) {
   ].join("\n");
 
   console.log(`── ${name} ──`);
-  // A private session dir, read for the attempt ledger and then removed: pi's
-  // session holds the served model and the cost (#213).
-  const sessionDir = mkdtempSync(join(OUT, ".pi-session-"));
-  const started = performance.now();
-  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, "--session-dir", sessionDir], {
-    cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
-  });
-  attempts.set(key, { elapsedMs: performance.now() - started, usage: usageFromPiSession(readPiSessionDir(sessionDir)?.text) });
-  rmSync(sessionDir, { recursive: true, force: true });
+  // A private 0700 session dir outside the repo, read for the attempt ledger
+  // and then removed: pi's session holds the served model and the cost (#213).
+  // Outside the repo, because the reviewer's read tools are rooted there. Null
+  // means no session is kept and the ledger reads "unknown".
+  const sessionDir = privateSessionDir(repo);
+  let res;
+  try {
+    const started = performance.now();
+    res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, ...(sessionDir ? ["--session-dir", sessionDir] : ["--no-session"])], {
+      cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+    });
+    const elapsedMs = performance.now() - started;
+    let usage;
+    try { usage = usageFromPiSession(sessionDir ? readPiSessionDir(sessionDir)?.text : ""); } catch { usage = usageFromPiSession(""); }
+    attempts.set(key, { elapsedMs, usage });
+  } finally {
+    removeSessionDir(sessionDir, (m) => console.error(`warning: ${m}`));
+  }
   if (res.error) {
     console.log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
     diagnose(name, res.error.message);

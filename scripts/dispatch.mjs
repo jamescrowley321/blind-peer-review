@@ -48,7 +48,7 @@
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve, isAbsolute } from "node:path";
 import { promisify } from "node:util";
@@ -63,7 +63,7 @@ import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession } = ledgerTools;
+const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
@@ -168,7 +168,8 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   if (reviewer === "pi") {
     // Read-only tools and nothing from the repo's own agent setup: no context
     // files, skills, extensions or MCP servers — the diff is the only input.
-    // With a sessionDir (a private temp dir the caller removes) pi persists the
+    // With a sessionDir (a private temp dir outside the repo, which the caller
+    // removes) pi persists the
     // session there, which is where the attempt ledger reads the served model
     // and cost (#213); without one, nothing is persisted.
     return ["pi", [
@@ -382,9 +383,11 @@ async function dispatch(key) {
     rmSync(join(outDir, `${key}.json`), { force: true });
     privateOut = mkdtempSync(join(outDir, ".reviewer-output-"));
     lastMsg = join(privateOut, "last.json");
-    sessionDir = join(privateOut, "session");
-    mkdirSync(sessionDir);
   } catch (e) { return { key, ok: false, why: e.message, local: true }; }
+  // pi's session goes to a private 0700 temp dir outside the repo: lenses run
+  // in parallel with read tools rooted at the repo, so a transcript under
+  // outDir could be read by another lens. Null means no session is kept.
+  if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
   try {
     const [bin, args] = reviewerArgv(reviewer, { schemaPath, lastMsg, sessionDir });
     let stdout;
@@ -419,10 +422,18 @@ async function dispatch(key) {
     if (why) return { key, ok: false, why, failure: { class: "invalid_output" }, leads: salvageLeads(parsed) };
     return { key, ok: true, result: parsed };
   } finally {
-    if (started !== undefined) {
-      attempts.set(key, { elapsedMs: performance.now() - started, usage: usageFromPiSession(readPiSessionDir(sessionDir)?.text) });
+    try {
+      if (started !== undefined) {
+        const elapsedMs = performance.now() - started;
+        let usage;
+        // Display only: a session that cannot be read is unknown fields, never a lens failure.
+        try { usage = usageFromPiSession(sessionDir ? readPiSessionDir(sessionDir)?.text : ""); } catch { usage = usageFromPiSession(""); }
+        attempts.set(key, { elapsedMs, usage });
+      }
+    } finally {
+      removeSessionDir(sessionDir, (m) => console.error(`dispatch: warning: ${m}`));
+      rmSync(privateOut, { recursive: true, force: true });
     }
-    rmSync(privateOut, { recursive: true, force: true });
   }
 }
 

@@ -970,14 +970,24 @@ known**. The author's status comes from the trusted declaration alone:
 
 The PR text is read with bounded, linear work: each commit message and the
 body are cut to 64 KiB (the head and the tail are kept, because trailers sit at
-the end), each line to 4 KiB, each provenance section to 16 KiB, and all of it
-to 4 MiB. Model ids are found by splitting the text on every character that
-cannot appear in an id, so ids in comma lists, `key=value`, `key: value`,
-tables, Markdown links and URL paths all count. Two cases leave PR text
-unread. GitHub lists at most 250 commits, so a PR with more commits than were
-listed has unread trailers. A text over the 4 MiB cap loses its end. In either
-case `require` fails closed in the author step (and in `run-local.mjs`), and
-`warn` gives a warning. A PR with exactly 250 commits, all listed, is fine.
+the end), each scanned line to 4 KiB, each provenance section to 16 KiB, and
+all of it to 4 MiB. Model ids are found by splitting the text on every
+character that cannot appear in an id (punctuation around an id, such as
+`~x-ai/…` or `anthropic/….`, is trimmed by a character loop), so ids in comma
+lists, `key=value`, `key: value`, tables, Markdown links and URL paths all
+count.
+
+Text the scan does not read could only have added families, so every case
+that leaves PR text unread gets the same rule. The cases are: more commits
+than GitHub listed (it lists at most 250, so a PR with exactly 250 commits,
+all listed, is fine), a commit message or the body over 64 KiB (its middle is
+dropped), a scanned line over 4 KiB (a `Co-Authored-By` trailer, an
+`Author-Model` field, a `Provenance:` label, or a line in a provenance
+section), a provenance section over 16 KiB, and the whole text over 4 MiB.
+In each case `require` fails closed in the author step (and in
+`run-local.mjs`), and `warn` gives a warning that names the cut. A long line
+that no rule scans, such as prose outside a provenance section, loses nothing
+and is not reported.
 
 `Author-Model: human` in a PR body changes nothing. Only the trusted
 declaration can say `human`. Tools that can run any family (Copilot, Cursor

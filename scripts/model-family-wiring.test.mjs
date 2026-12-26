@@ -277,13 +277,29 @@ describe("resolving the author in CI", () => {
     assert.ok(warn.warnings.some((w) => /4 MiB/.test(w)));
   });
 
-  test("a commit message over 64 KiB keeps the trailer at its end", async () => {
-    const core = fakeCore();
+  test("a commit message over 64 KiB: the trailer at its end is kept, and the cut is reported (require fails closed)", async () => {
     const huge = "feat: big\n\n" + "filler line\n".repeat(20_000) + "\n" + CLAUDE_TRAILER;
     assert.ok(huge.length > 64 * 1024);
-    await fam.run({ core, github: fakeGitHub({ commits: [huge] }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
-    assert.equal(core.failed, null);
-    assert.deepEqual(JSON.parse(core.outputs.author), { status: "declared", families: ["anthropic"] });
+    const warn = fakeCore();
+    await fam.run({ core: warn, github: fakeGitHub({ commits: [huge] }).github, context, env: { FAMILY_POLICY: "warn", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.equal(warn.failed, null);
+    assert.deepEqual(JSON.parse(warn.outputs.author), { status: "declared", families: ["anthropic"] });
+    assert.ok(warn.warnings.some((w) => /64 KiB/.test(w)));
+    const req = fakeCore();
+    await fam.run({ core: req, github: fakeGitHub({ commits: [huge] }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.match(req.failed || "", /require.*64 KiB/);
+  });
+
+  test("a scanned line over 4 KiB and a provenance section over 16 KiB: require fails closed, warn warns", async () => {
+    for (const [body, re] of [["Co-Authored-By: " + "x".repeat(5000), /4 KiB/], ["## AI provenance\n" + "some words\n".repeat(2000), /16 KiB/]]) {
+      const req = fakeCore();
+      await fam.run({ core: req, github: fakeGitHub({ body }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+      assert.match(req.failed || "", re);
+      const warn = fakeCore();
+      await fam.run({ core: warn, github: fakeGitHub({ body }).github, context, env: { FAMILY_POLICY: "warn", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+      assert.equal(warn.failed, null);
+      assert.ok(warn.warnings.some((w) => re.test(w)), String(re));
+    }
   });
 
   test("an invalid trusted input fails the step", async () => {
@@ -406,8 +422,15 @@ process.stdout.write(JSON.stringify(${JSON.stringify(review())}));
   return bin;
 }
 
-function runLocal(t, { args, env = {}, message }) {
+function runLocal(t, { args, env = {}, message, messages = [] }) {
   const repo = repoWithChange(t, message);
+  // Extra commits on the branch, one per message (for the commit-text caps).
+  for (const [i, m] of messages.entries()) {
+    writeFileSync(join(repo, `extra-${i}.txt`), String(i));
+    writeFileSync(join(repo, ".msg"), m);
+    spawnSync("git", ["add", `extra-${i}.txt`], { cwd: repo });
+    spawnSync("git", ["commit", "-q", "-F", ".msg"], { cwd: repo });
+  }
   const log = join(repo, "calls.log");
   const r = spawnSync(process.execPath, [join(ROOT, "scripts/run-local.mjs"), "--base", "main", ...args], {
     cwd: repo, encoding: "utf8",
@@ -458,6 +481,32 @@ describe("run-local.mjs", () => {
     assert.deepEqual(blocked.calls, []);
     assert.doesNotMatch(blocked.stderr, /^error:/m, "no floor error hides the class");
     assert.equal(blocked.report.tooling.find((x) => x.name === SECURITY).class, "same_family");
+  });
+
+  test("commit text over the 4 MiB cap: require fails closed before pi starts, warn warns", (t) => {
+    // 70 messages of 62 KiB: each under the per-message cap, together over 4 MiB.
+    const messages = Array.from({ length: 70 }, (_, i) => `c${i}\n\n${"x ".repeat(31 * 1024)}`);
+    const args = ["--lens", "security", "--author-model", "human", "--model", "google/gemini-3.8-flash"];
+    const req = runLocal(t, { messages, args: [...args, "--family-policy", "require"] });
+    assert.equal(req.status, 1, req.stdout + req.stderr);
+    assert.match(req.stderr, /error: family_policy require:.*4 MiB/);
+    assert.deepEqual(req.calls, []);
+    const warn = runLocal(t, { messages, args });
+    assert.equal(warn.status, 0, warn.stdout + warn.stderr);
+    assert.match(warn.stderr, /warning:.*4 MiB/);
+  });
+
+  test("a commit message over 64 KiB: its trailer is kept, and the cut fails require / warns", (t) => {
+    const huge = "feat: big\n\n" + "filler line\n".repeat(20_000) + "\n" + CLAUDE_TRAILER;
+    const args = ["--lens", "security", "--author-model", "human", "--model", "anthropic/claude-sonnet-5"];
+    const warn = runLocal(t, { messages: [huge], args });
+    assert.equal(warn.status, 0, warn.stdout + warn.stderr);
+    assert.match(warn.stderr, /warning:.*64 KiB/);
+    assert.match(warn.md, /same family as the author/, "the trailer at the end of the huge message was read");
+    const req = runLocal(t, { messages: [huge], args: [...args, "--family-policy", "require"] });
+    assert.equal(req.status, 1);
+    assert.match(req.stderr, /error: family_policy require:.*64 KiB/);
+    assert.deepEqual(req.calls, []);
   });
 
   test("an invalid policy or author is refused before pi starts", (t) => {

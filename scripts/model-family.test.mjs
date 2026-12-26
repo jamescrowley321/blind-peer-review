@@ -8,7 +8,7 @@ const {
   FAMILIES, UNKNOWN, POLICIES, DEFAULT_POLICY, INDEPENDENCE_CLASSES,
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker,
-  renderIndependence, describeAuthor, addFamilies,
+  renderIndependence, describeAuthor, addFamilies, scanProvenance, capMessages,
 } = fam;
 
 test("the vocabulary is closed and frozen", () => {
@@ -341,6 +341,8 @@ test("hostile provenance text is scanned in linear time (ReDoS, CWE-1333)", () =
     (n) => "## Provenance\n" + "x/".repeat(n / 2),
     (n) => "## Provenance\n" + "a=b,".repeat(n / 4),
     (n) => ("## Provenance\n" + "a-".repeat(2000) + "\n").repeat(Math.ceil(n / 4016)),
+    (n) => "## Provenance\n" + ("a/b" + "-".repeat(1000) + " ").repeat(Math.ceil(n / 1004)),   // the name's trailing-punctuation trim
+    (n) => "## Provenance\n" + ("~".repeat(500) + "/x ").repeat(Math.ceil(n / 503)),          // the prefix's leading-punctuation strip
   ];
   const time = (text) => {
     let best = Infinity;
@@ -370,6 +372,10 @@ test("model ids are found in comma lists, key=value, key: value, Markdown links 
     ["## AI provenance\n`google/opaque-2`;", ["google"]],
     ["## AI provenance\nopenrouter/mistralai/opaque-5.", ["mistral"]],
     ["## AI provenance\n(anthropic/opaque-1)/(google/opaque-2)", ["anthropic", "google"]],
+    ["## AI provenance\n~x-ai/opaque-4", ["xai"]],
+    ["## AI provenance\n-mistralai/opaque-5", ["mistral"]],
+    ["## AI provenance\n...anthropic/opaque-1", ["anthropic"]],
+    ["## AI provenance\nanthropic/opaque-1_.", ["anthropic"]],
     ["## AI provenance\ndocs/notes.md, src/app.js", []],
   ];
   for (const [text, want] of cases) assert.deepEqual(detectAuthorFamilies(text), want, text);
@@ -380,4 +386,36 @@ test("the caps keep what matters: trailers at the end of a huge message, a famil
   assert.deepEqual(detectAuthorFamilies(huge), ["anthropic"]);
   assert.deepEqual(detectAuthorFamilies("## AI provenance\nModel: z-ai/glm-5.3\n" + "y ".repeat(500_000)), ["zhipu"]);
   assert.deepEqual(detectAuthorFamilies("## AI provenance\n(google/gemini-3.8-flash)."), ["google"], "a slug in punctuation still counts");
+});
+
+// ── review of #262: every cut is reported, none is silent ────────────────────
+
+test("scanProvenance reports each cut that drops scanned text: line, section and total", () => {
+  const none = scanProvenance("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>");
+  assert.deepEqual(none, { families: ["anthropic"], cuts: [] });
+  // A scanned line over 4 KiB: a trailer, an Author-Model field, a Provenance label, a line in a section.
+  for (const text of ["Co-Authored-By: " + "x".repeat(5000), "Author-Model: " + "x".repeat(5000), "Provenance: " + "x".repeat(5000),
+    "## AI provenance\n" + "y".repeat(5000)]) {
+    assert.match(scanProvenance(text).cuts.join("\n"), /4 KiB/, text.slice(0, 20));
+  }
+  // A long line nothing scans loses nothing: no cut. "Generated with Claude Code" is read on the whole line.
+  const prose = scanProvenance("A long paragraph " + "z".repeat(5000) + " Generated with Claude Code");
+  assert.deepEqual(prose, { families: ["anthropic"], cuts: [] });
+  // A provenance section over 16 KiB.
+  assert.match(scanProvenance("## AI provenance\n" + "some words\n".repeat(2000)).cuts.join("\n"), /16 KiB/);
+  // The whole text over 4 MiB.
+  assert.match(scanProvenance("x\n".repeat(2.5 * 1024 * 1024)).cuts.join("\n"), /4 MiB/);
+  // detectAuthorFamilies and resolveAuthor carry the same scan.
+  assert.match(resolveAuthor({ declared: "human", untrustedText: "Provenance: " + "x".repeat(5000) }).cuts.join(""), /4 KiB/);
+});
+
+test("capMessages keeps head and tail of a message over 64 KiB and reports the cut", () => {
+  const small = capMessages(["a", "b"]);
+  assert.deepEqual(small.cuts, []);
+  const huge = "feat: big\n\n" + "filler line\n".repeat(20_000) + "\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+  const r = capMessages(["body", huge]);
+  assert.equal(r.cuts.length, 1);
+  assert.match(r.cuts[0], /64 KiB/);
+  assert.ok(r.text.length < 70 * 1024);
+  assert.deepEqual(detectAuthorFamilies(r.text), ["anthropic"], "the trailer at the end survives");
 });

@@ -198,7 +198,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     assert.match(staging, /review_file=\$post\/review\.md/);
     assert.ok(!/gh pr comment/.test(systemPrompt), "the system prompt still tells the session to run gh pr comment");
     // The prompt step itself: it must receive the path and put it in the prompt.
-    const promptStep = wf.split(/\n      - /).find((st) => /^id: prompt\n/.test(st));
+    const promptStep = wf.split(/\n      - /).find((st) => /^(name: [^\n]*\n\s+)?id: prompt\n/.test(st));
     assert.ok(promptStep, "no prompt step");
     assert.match(promptStep, /REVIEW_FILE: \$\{\{ steps\.trusted\.outputs\.review_file \}\}/);
     assert.match(promptStep, /to exactly \\`\$REVIEW_FILE\\`/);
@@ -359,6 +359,11 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
       assert.equal(readFileSync(join(staged, "config.json"), "utf8"), '{"reviewer":"host"}\n');
       assert.equal(statSync(join(staged, "lenses")).mode & 0o222, 0, "the staged lenses are writable");
       assert.match(output, new RegExp(`base_sha=${base}`));
+      // A mention event has no pull_request object: the prompt and post steps
+      // take the PR's number, head and base from these.
+      assert.match(output, /^pr_number=14$/m);
+      assert.match(output, /^head_sha=[0-9a-f]{40}$/m);
+      assert.match(output, /^base_ref=main$/m);
       assert.equal(JSON.parse(readFileSync(join(tmp, "bpr-pr-meta/pr.json"), "utf8")).base_sha, base);
       assert.ok(!existsSync(join(tmp, "bpr-trusted/pr.json")), "the PR's own title and body sit in the trusted directory");
     } finally {
@@ -442,3 +447,104 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     assert.ok(denied.split(",").includes("Edit(/${{ runner.temp }}/bpr-trusted/**)"), "the staged inputs can be edited");
   });
 });
+
+// ---------------------------------------------------------------------------
+// #248 left `@claude review this PR` mentions with no way to deliver a review:
+// the session cannot post, and the review file and "Post the review" were
+// pull_request-only. A review-request mention now takes the same route.
+describe("claude.yml: a review-request mention is written to the fixed file and posted like a PR event", () => {
+  const SHAPES = [
+    /github\.event_name == 'issue_comment' && github\.event\.issue\.pull_request && contains\(github\.event\.comment\.body, '@claude review this PR'\)/,
+    /github\.event_name == 'pull_request_review_comment' && contains\(github\.event\.comment\.body, '@claude review this PR'\)/,
+    /github\.event_name == 'pull_request_review' && contains\(github\.event\.review\.body, '@claude review this PR'\)/,
+  ];
+  const stepBlock = (re) => wf.split(/\n      - /).find((st) => re.test(st)) || "";
+  const header = (block) => block.split(/\n        run: /)[0];
+  const ifOf = (block) => (header(block).match(/\n        if: (?:>-\n)?([\s\S]*?)\n        [a-z-]+:/) || [])[1] || "";
+
+  for (const [name, re] of [["the prompt step", /^name: Build the review prompt\n/], ["Post the review", /^name: Post the review\n/]]) {
+    test(`${name} runs on pull_request and on all three review-request mention shapes`, () => {
+      const cond = ifOf(stepBlock(re));
+      assert.ok(cond, `${name} has no if:`);
+      assert.match(cond, /github\.event_name == 'pull_request'(?!_)/);
+      for (const shape of SHAPES) assert.match(cond, shape, `${name}'s if: misses ${shape}`);
+    });
+  }
+
+  test("PR number and head SHA come from the staging step's API lookup when the event has no pull_request", () => {
+    for (const re of [/^name: Build the review prompt\n/, /^name: Post the review\n/]) {
+      const h = header(stepBlock(re));
+      assert.match(h, /PR_NUMBER: \$\{\{ github\.event\.pull_request\.number \|\| steps\.trusted\.outputs\.pr_number \}\}/);
+      assert.match(h, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| steps\.trusted\.outputs\.head_sha \}\}/);
+    }
+  });
+
+  function runPrompt(env) {
+    const dir = scratch();
+    const out = join(dir, "github-output");
+    writeFileSync(out, "");
+    const r = runStep("Build the review prompt", { cwd: dir, env: { RUNNER_TEMP: dir, GITHUB_OUTPUT: out, REPO: "acme/widget", BASE: "main",
+      PR_NUMBER: "14", HEAD_SHA: HEAD, REVIEW_FILE: "/runner/_temp/bpr-post/review.md", ...env } });
+    const output = readFileSync(out, "utf8");
+    rmSync(dir, { recursive: true, force: true });
+    return { ...r, output };
+  }
+
+  test("a mention gets the review-file instruction in the system prompt, not as `prompt` (which would switch the action to agent mode)", () => {
+    const r = runPrompt({ EVENT: "issue_comment" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(!/^text<</m.test(r.output), "a mention run set the prompt input");
+    const line = (r.output.match(/^mention=(.*)$/m) || [])[1];
+    assert.ok(line, "no mention instruction");
+    assert.ok(line.includes("`/runner/_temp/bpr-post/review.md`") && line.includes("## Blind peer review — PR #14") && line.includes(HEAD));
+    assert.ok(!/["\\$]/.test(line), "the instruction would break out of --append-system-prompt \"...\"");
+    assert.ok(systemPrompt.endsWith("${{ steps.prompt.outputs.mention }}"), "the system prompt does not carry the mention instruction");
+    assert.match(wf, /\n          prompt: \$\{\{ steps\.prompt\.outputs\.text \}\}\n/);
+  });
+
+  test("a pull_request event still gets the review as its prompt", () => {
+    const r = runPrompt({ EVENT: "pull_request" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.output, /^text<<PROMPT_EOF\nRun a blind peer review on pull request #14 in acme\/widget[\s\S]*\nPROMPT_EOF$/m);
+    assert.ok(!/^mention=/m.test(r.output));
+  });
+
+  test("no PR number or head SHA refuses, rather than writing an instruction the post step cannot match", () => {
+    assert.notEqual(runPrompt({ EVENT: "issue_comment", HEAD_SHA: "" }).status, 0);
+    assert.notEqual(runPrompt({ EVENT: "issue_comment", PR_NUMBER: "" }).status, 0);
+  });
+
+  test("\"Check a review verdict was posted\" accepts the comment \"Post the review\" makes, as github-actions[bot]", () => {
+    const check = extractStepScript(wf, "Check a review verdict was posted", "run");
+    assert.match(check, /\.user\.login == "github-actions\[bot\]"/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #248 set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, which sandboxes the session's Bash
+// with bubblewrap. Hosted runners lack bubblewrap and socat, so no Bash command
+// ran and every lens failed.
+describe("claude.yml: the Bash sandbox's dependencies are installed before the session", () => {
+  const steps = wf.split(/\n      - /);
+  const sandboxed = /\n\s+CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "?1"?\n/.test(wf);
+
+  test("the workflow still sets the sandboxing scrub (so the test below is not vacuous)", () => {
+    assert.ok(sandboxed, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is no longer 1; revisit these tests");
+  });
+
+  test("an install step for bubblewrap and socat runs before the action, unconditionally and fail-closed", () => {
+    if (!sandboxed) return;
+    const install = steps.findIndex((st) => /^name: Install the Bash sandbox's dependencies\n/.test(st));
+    const claude = steps.findIndex((st) => /uses: anthropics\/claude-code-action@/.test(st));
+    assert.ok(install > 0, "no step installs the sandbox's dependencies");
+    assert.ok(claude > install, "the sandbox's dependencies are installed after the session starts");
+    const block = steps[install];
+    const header = block.split(/\n        run: /)[0];
+    assert.ok(!/\n        if:/.test(header) && !/continue-on-error/.test(header), "the install step can be skipped or soft-fail");
+    const script = extractStepScript(wf, "Install the Bash sandbox's dependencies", "run");
+    assert.match(script, /apt-get install [^\n]*bubblewrap[^\n]*socat/);
+    assert.match(script, /set -euo pipefail/);
+    assert.match(script, /bwrap [^\n]*true/, "no smoke test that bubblewrap can start a sandbox");
+  });
+});
+

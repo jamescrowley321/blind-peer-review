@@ -41,11 +41,19 @@ export function metrics({ rows, labels, localRuns, githubRuns, prs }) {
     const gh = fs.filter((f) => f.source === "github");
     const labelled = fs.filter((f) => f.quality);
     const runs = localRuns.filter((r) => r.lens === lens);
+    // restates_pass share of ALL the lens's findings, stratified: AC passes are
+    // restates_pass by definition (isAcPass; classify skips them), and the
+    // classifier's restates_pass rate on the labelled sample stands in for the
+    // rest. With no labelled non-pass findings, only the AC passes count.
+    const acPass = fs.filter((f) => f.acPass).length;
+    const sampled = labelled.filter((f) => !f.acPass);
+    const sampledRate = sampled.length ? sampled.filter((f) => f.quality === "restates_pass").length / sampled.length : 0;
     return {
       lens,
       findings: fs.length,
       bySeverity: Object.fromEntries(SEVS.map((s) => [s, fs.filter((f) => f.severity === s).length])),
-      acPassShare: pct(fs.filter((f) => f.acPass).length, fs.length),
+      acPassShare: pct(acPass, fs.length),
+      restatesPassPct: pct(acPass + sampledRate * (fs.length - acPass), fs.length),
       github: {
         findings: gh.length,
         addressedPct: pct(gh.filter((f) => ADDRESSED.has(f.outcome)).length, gh.length),
@@ -128,16 +136,16 @@ export function metrics({ rows, labels, localRuns, githubRuns, prs }) {
 export function report(m) {
   const L = [];
   const t = m.totals;
-  L.push(`# Code review insights`, "", `Generated ${m.generatedAt}. Window ${t.window.from?.slice(0, 10)} → ${t.window.to?.slice(0, 10)}.`, "");
+  L.push(`# Code review insights`, "", `Generated ${m.generatedAt}. Window ${t.window.from?.slice(0, 10) ?? "?"} → ${t.window.to?.slice(0, 10) ?? "?"}.`, "");
   L.push(`- **${t.findings}** findings (${Object.entries(t.bySource).map(([k, v]) => `${v} ${k}`).join(", ")}), ${t.prs} PRs, ${t.localRuns} local lens runs`);
   L.push(`- Severity: ${SEVS.map((s) => `${t.bySeverity[s] ?? 0} ${s}`).join(" · ")}`);
   L.push(`- **${t.acPass}** (${pct(t.acPass, t.findings)}%) are acceptance-criterion *passes* reported as findings`);
   L.push(`- Visible CI spend: $${t.ciCostUsd} over ${t.ciCostedRuns} costed lens runs`);
   L.push(`- ${t.labelled} findings labelled with the taxonomy`, "");
-  L.push(`## Per lens`, "", "| Lens | Findings | MUST/SHOULD/NIT | AC-pass % | GH addressed % | GH ignored % | MUST addressed % | Re-raised % | Actionable % (labelled) | Severity too high % | Empty local runs % | Avg s | CI $ |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+  L.push(`## Per lens`, "", "| Lens | Findings | MUST/SHOULD/NIT | AC-pass % | Restates-pass % | GH addressed % | GH ignored % | MUST addressed % | Re-raised % | Actionable % (labelled) | Severity too high % | Empty local runs % | Avg s | CI $ |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const l of m.lenses) {
     const s = l.bySeverity;
-    L.push(`| ${l.lens} | ${l.findings} | ${s["MUST FIX"]}/${s["SHOULD FIX"]}/${s.NITPICK} | ${l.acPassShare ?? "–"} | ${l.github.addressedPct ?? "–"} | ${l.github.ignoredPct ?? "–"} | ${l.github.mustFixAddressedPct ?? "–"} | ${l.github.reraisedPct ?? "–"} | ${l.actionablePct ?? "–"} (${l.labelled}) | ${l.severityTooHighPct ?? "–"} | ${l.local.emptyRunPct ?? "–"} | ${l.local.avgSeconds ?? "–"} | ${l.ci.costUsd || "–"} |`);
+    L.push(`| ${l.lens} | ${l.findings} | ${s["MUST FIX"]}/${s["SHOULD FIX"]}/${s.NITPICK} | ${l.acPassShare ?? "–"} | ${l.restatesPassPct ?? "–"} | ${l.github.addressedPct ?? "–"} | ${l.github.ignoredPct ?? "–"} | ${l.github.mustFixAddressedPct ?? "–"} | ${l.github.reraisedPct ?? "–"} | ${l.actionablePct ?? "–"} (${l.labelled}) | ${l.severityTooHighPct ?? "–"} | ${l.local.emptyRunPct ?? "–"} | ${l.local.avgSeconds ?? "–"} | ${l.ci.costUsd || "–"} |`);
   }
   L.push("", `## When more commits followed (GitHub)`, "", "| Lens | MUST n · changed % · untouched % | SHOULD n · changed % · untouched % | NIT n · changed % · untouched % |", "|---|---|---|---|");
   for (const l of m.lenses) {

@@ -4,7 +4,7 @@
 //
 //   node evals/insights/classify.mjs --local <dir> --github <dir> --out <labels.jsonl> \
 //        (--sample N | --all) [--seed S] [--batch 40] [--model claude-sonnet-5-5]
-//        [--max-cost-usd X] [--dry-run]
+//        [--max-cost-usd X (default 10)] [--include-ac-pass] [--dry-run]
 //
 // Resumable: ids already in --out are skipped, so an interrupted run continues.
 // Each call runs with no tools, no MCP, no settings and no session persistence:
@@ -88,6 +88,28 @@ export function positiveInt(value, flag) {
 }
 
 /**
+ * Which rows to label: drop AC passes (labelled deterministically by isAcPass)
+ * and ids already labelled, THEN sample. Sampling first would spend most of
+ * each later cycle's sample on findings that already have labels.
+ */
+export function selectRows(rows, { done = new Set(), sample: n = null, seed = "1", all = false, includeAcPass = false } = {}) {
+  const todo = rows.filter((r) => (includeAcPass || !r.acPass) && !done.has(r.id));
+  if (n != null) return sample(todo, n, seed);
+  // An explicit scope: labelling the whole ledger by accident is thousands of calls.
+  if (!all) throw new Error("Use --sample <N> or --all");
+  return todo;
+}
+
+/** Reported spend ceiling for one run; a finite default so no run is unbounded. */
+export const DEFAULT_MAX_COST_USD = 10;
+export function maxCostUsd(value) {
+  if (value == null) return DEFAULT_MAX_COST_USD;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`--max-cost-usd must be a positive number, got ${JSON.stringify(value)}`);
+  return n;
+}
+
+/**
  * Label `todo` in batches. A failed batch is counted and skipped (the run is
  * resumable); spend is summed and the loop stops once it reaches maxCostUsd.
  */
@@ -100,6 +122,9 @@ export function runBatches(todo, size, { call, append, log = console.error, maxC
     try {
       const { labels, costUsd } = call(batch);
       r.costUsd += Number(costUsd) || 0;
+      if (costUsd == null) log(`batch ${r.batches}: no cost reported; the ceiling cannot count it`);
+      // Zero valid labels is a failed call (bad output, schema drift), not a success.
+      if (!labels.length) throw new Error("returned no valid labels");
       append(labels);
       r.labelled += labels.length;
       log(`batch ${r.batches}: ${labels.length}/${batch.length} labelled`);
@@ -111,6 +136,19 @@ export function runBatches(todo, size, { call, append, log = console.error, maxC
   return r;
 }
 
+/**
+ * The headless call: no tools, no MCP servers, no settings sources (so no
+ * CLAUDE.md, hooks or plugins) and no session persistence (a saved session
+ * would be harvested back in as a review). The prompt goes on stdin.
+ */
+export function claudeArgs(model) {
+  return [
+    "-p",
+    "--model", model, "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA),
+    "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
+  ];
+}
+
 function callClaude(batch, model) {
   const payload = batch.map((f) => ({ id: f.id, lens: f.lens, severity: f.severity, location: f.location, detail: f.detail.slice(0, 1200), recommendation: (f.recommendation ?? "").slice(0, 400) }));
   // The prompt goes on stdin, not argv: finding text can be private, and argv is
@@ -119,11 +157,7 @@ function callClaude(batch, model) {
   const cwd = mkdtempSync(join(tmpdir(), "insights-classify-"));
   let raw;
   try {
-    raw = execFileSync("claude", [
-    "-p",
-    "--model", model, "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA),
-    "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-    ], { cwd, input: `${PROMPT}\n\nFindings:\n${JSON.stringify(payload, null, 1)}`, encoding: "utf8", maxBuffer: 32 << 20, stdio: ["pipe", "pipe", "pipe"], timeout: 600_000 });
+    raw = execFileSync("claude", claudeArgs(model), { cwd, input: `${PROMPT}\n\nFindings:\n${JSON.stringify(payload, null, 1)}`, encoding: "utf8", maxBuffer: 32 << 20, stdio: ["pipe", "pipe", "pipe"], timeout: 600_000 });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -151,26 +185,27 @@ function main(argv) {
   const arg = (k, d = null) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
   const out = arg("--out");
   if (!out) throw new Error("Use --out <labels.jsonl>");
-  // AC passes are already labelled deterministically (isAcPass); don't pay to relabel them.
-  let rows = loadLedger({ local: arg("--local"), github: arg("--github") }).filter((r) => argv.includes("--include-ac-pass") || !r.acPass);
-  // An explicit scope: labelling the whole ledger by accident is thousands of calls.
-  if (arg("--sample")) rows = sample(rows, positiveInt(arg("--sample"), "--sample"), arg("--seed", "1"));
-  else if (!argv.includes("--all")) throw new Error("Use --sample <N> or --all");
+  const rows = loadLedger({ local: arg("--local"), github: arg("--github") });
   const done = new Set(readJsonl(out).map((l) => l.id));
-  const todo = rows.filter((r) => !done.has(r.id));
+  const todo = selectRows(rows, {
+    done,
+    sample: arg("--sample") ? positiveInt(arg("--sample"), "--sample") : null,
+    seed: arg("--seed", "1"),
+    all: argv.includes("--all"),
+    includeAcPass: argv.includes("--include-ac-pass"),
+  });
   const size = positiveInt(arg("--batch", "40"), "--batch");
-  const maxCostUsd = arg("--max-cost-usd") === null ? Infinity : Number(arg("--max-cost-usd"));
-  if (Number.isNaN(maxCostUsd) || maxCostUsd <= 0) throw new Error("--max-cost-usd must be a positive number");
+  const ceiling = maxCostUsd(arg("--max-cost-usd"));
   // A full model id, not an alias: an alias silently moves to a new model and
   // breaks comparability between cycles. Recorded on every label.
   const model = arg("--model", "claude-sonnet-5-5");
-  console.error(`${rows.length} selected, ${done.size} already labelled, ${todo.length} to go, ${Math.ceil(todo.length / size)} calls (prompt ${promptSha256().slice(0, 12)})`);
+  console.error(`${rows.length} in the ledger, ${done.size} already labelled, ${todo.length} to go, ${Math.ceil(todo.length / size)} calls, ceiling $${ceiling} (prompt ${promptSha256().slice(0, 12)})`);
   if (argv.includes("--dry-run")) return;
   const meta = { model, promptSha256: promptSha256() };
   const r = runBatches(todo, size, {
     call: (batch) => callClaude(batch, model),
     append: (labels) => appendFileSync(out, labels.map((l) => JSON.stringify({ ...l, ...meta, labelledAt: new Date().toISOString() })).join("\n") + (labels.length ? "\n" : "")),
-    maxCostUsd,
+    maxCostUsd: ceiling,
   });
   console.error(`${r.labelled} labelled in ${r.batches} calls, ${r.failed} failed, $${r.costUsd.toFixed(2)} reported cost${r.stoppedAtCap ? " (stopped at the cost ceiling)" : ""}`);
   // Non-zero so run.mjs stops instead of analysing stale labels; rerun to resume.

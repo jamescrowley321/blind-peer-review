@@ -72,6 +72,10 @@ inputs:
       Any of those three inputs set explicitly overrides the preset's value for
       that input only. In mode=config the name is carried on every matrix entry,
       so pass the matrix entry's preset to mode=lens and name it only once.
+      In mode=lens the preset supplies models_config only; the model is still
+      the `model` input (pass the matrix entry's model), because `model` has
+      a non-empty default and the lens job cannot see a config-job override.
+      The job warns when `model` differs from the preset's model for the lens.
       An unknown name fails the job.
     required: false
     default: ''
@@ -230,6 +234,11 @@ runs:
         LENS_MODELS: ${{ inputs.lens_models }}
         DEFAULT_MODEL: ${{ inputs.default_model }}
         MODELS_CONFIG: ${{ inputs.models_config }}
+        # mode=lens only: to warn when `model` is not the preset's model for
+        # this lens (the lens runs `model` either way; see the preset input).
+        MODE: ${{ inputs.mode }}
+        LENS: ${{ inputs.lens }}
+        MODEL: ${{ inputs.model }}
       run: node "${{ github.action_path }}/scripts/presets.mjs"
 
     - name: Resolve the lens matrix

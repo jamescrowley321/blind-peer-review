@@ -23,6 +23,7 @@ import {
   resolveModelInputs,
   envFileEntries,
   localModelChooser,
+  lensModeNote,
 } from "./presets.mjs";
 import { readRegistry, buildMatrix } from "./lens-matrix.mjs";
 import { validateModelsConfig, complianceFloorGap, floorModelIds } from "./models-config.mjs";
@@ -39,8 +40,8 @@ const preset = (over = {}) => ({
   default_model: "google/gemini-3.8-flash",
   lens_models: { cold_read: "z-ai/glm-5.2" },
   models_config: { providers: { openrouter: { modelOverrides: {
-    "google/gemini-3.8-flash": floor,
-    "z-ai/glm-5.2": floor,
+    "google/gemini-3.8-flash": structuredClone(floor),
+    "z-ai/glm-5.2": structuredClone(floor),
   } } } },
   evidence: {},
   ...over,
@@ -95,6 +96,36 @@ for (const name of SHIPPED) {
     assert.deepEqual(checkEvidence(p, { names: NAMES, root: ROOT }), []);
   });
 }
+
+test("no shipped preset sorts by price (that turns off OpenRouter's Auto Exacto tool-call routing)", () => {
+  for (const name of SHIPPED) {
+    const p = loadPreset(name, ROOT);
+    for (const [id, ov] of Object.entries(p.models_config.providers.openrouter.modelOverrides)) {
+      const sort = ov.compat.openRouterRouting.sort;
+      assert.ok(sort !== "price" && sort?.by !== "price", `${name}: ${id} sorts by price`);
+    }
+  }
+});
+
+test("validatePreset rejects a price sort, in either form", () => {
+  for (const sort of ["price", { by: "price" }]) {
+    const p = preset();
+    p.models_config.providers.openrouter.modelOverrides["z-ai/glm-5.2"].compat.openRouterRouting.sort = sort;
+    assert.throws(() => validate(p), /sort.*price.*Auto Exacto/);
+  }
+});
+
+test("budget: open-weight glm-5.2 gets quantization and require_parameters floors, no sort", () => {
+  const r = loadPreset("budget", ROOT).models_config.providers.openrouter.modelOverrides["z-ai/glm-5.2"].compat.openRouterRouting;
+  assert.deepEqual(r, { data_collection: "deny", quantizations: ["fp8", "fp16", "bf16", "fp32"], require_parameters: true });
+});
+
+test("budget: closed first-party gemini-3.8-flash gets deny only", () => {
+  // Its quantization reports "unknown", so a quantization filter finds no
+  // endpoint; require_parameters has broken tool_choice on a closed model.
+  const r = loadPreset("budget", ROOT).models_config.providers.openrouter.modelOverrides["google/gemini-3.8-flash"].compat.openRouterRouting;
+  assert.deepEqual(r, { data_collection: "deny" });
+});
 
 test("budget floors every entry with data_collection:deny and requests no ZDR", () => {
   // ZDR was dropped on 2026-12-26: gemini-3.8-flash had no ZDR endpoint
@@ -167,6 +198,18 @@ test("a reserved key in lens_models fails", () => {
   assert.throws(() => validate(p), /lens/);
 });
 
+test("a non-object models_config fails", () => {
+  for (const bad of ["x", [], null, 1]) {
+    assert.throws(() => validate(preset({ models_config: bad })), /models_config must be an object/, JSON.stringify(bad));
+  }
+});
+
+test("a name that is not a preset slug fails", () => {
+  for (const bad of ["Bad Name", "../x", "", 7]) {
+    assert.throws(() => validate(preset({ name: bad })), /'name' must be a preset slug/, String(bad));
+  }
+});
+
 // ── Names: the input is a file name, so it is a path guard ────────────────────
 
 test("preset names are a strict slug — no traversal, no separators", () => {
@@ -187,7 +230,128 @@ test("a file whose name disagrees with its 'name' fails", () => {
   assert.throws(() => readPreset("one", dir), /declares name 'two'/);
 });
 
+test("a preset file that is not valid JSON fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "presets-"));
+  mkdirSync(join(dir, "presets"));
+  writeFileSync(join(dir, "presets", "one.json"), "{ not json");
+  assert.throws(() => readPreset("one", dir), /presets\/one\.json is not valid JSON/);
+});
+
+test("a preset file that is not a JSON object fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "presets-"));
+  mkdirSync(join(dir, "presets"));
+  for (const body of ["[]", "null", '"budget"', "3"]) {
+    writeFileSync(join(dir, "presets", "one.json"), body);
+    assert.throws(() => readPreset("one", dir), /presets\/one\.json must be a JSON object/, body);
+  }
+});
+
 // ── Evidence: the check itself must be able to fail ───────────────────────────
+
+// A throwaway results tree, so each evidence rule can be isolated with runs
+// built to pass or fail exactly one check. Real results cannot do that: the
+// only failing lens there fails every rule at once.
+const T = { mustBlockRecall: 0.8, jsonValidity: 0.95, falsePositiveRate: 0 };
+const PASS = { recall: 1, falsePositiveRate: 0, jsonValidityRate: 1 };
+const MISS = { recall: 0.5, falsePositiveRate: 0, jsonValidityRate: 1 };
+const ONE = { cold_read: "Cold Read" };
+function evidenceRoot(runs) {
+  // runs: [{ dir, id, lenses, model? }] -> { root, rels }
+  const root = mkdtempSync(join(tmpdir(), "bpr-evidence-"));
+  const rels = runs.map(({ dir, id, lenses, model = "m/x" }) => {
+    mkdirSync(join(root, "evals", "results", dir), { recursive: true });
+    const rel = `evals/results/${dir}/m__x.${id}.json`;
+    writeFileSync(join(root, rel), JSON.stringify({ meta: { model, thresholds: T }, lenses, fixtures: [] }));
+    return rel;
+  });
+  return { root, rels };
+}
+const onePreset = (results) => ({ default_model: "m/x", lens_models: {}, evidence: { "m/x": { results } } });
+const evidence = (results, root) => checkEvidence(onePreset(results), { names: ONE, root });
+
+test("evidence: the most-recent-run rule alone catches a lens that has stopped clearing", () => {
+  // 2 of 3 runs clear (majority holds) but the newest does not.
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 10, lenses: { cold_read: PASS } },
+    { dir: "2026-11-02-ceiling-32000", id: 20, lenses: { cold_read: PASS } },
+    { dir: "2026-11-03-ceiling-32000", id: 30, lenses: { cold_read: MISS } },
+  ]);
+  const problems = evidence(rels, root);
+  assert.ok(problems.some((x) => /cold_read does not clear the scorecard in its most recent run .*\.30\.json/.test(x)), problems.join("\n"));
+  assert.ok(!problems.some((x) => /clears the scorecard in only/.test(x)), problems.join("\n"));
+});
+
+test("evidence: the majority rule alone catches a lens whose newest run is its only clear one", () => {
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 10, lenses: { cold_read: MISS } },
+    { dir: "2026-11-02-ceiling-32000", id: 20, lenses: { cold_read: MISS } },
+    { dir: "2026-11-03-ceiling-32000", id: 30, lenses: { cold_read: PASS } },
+  ]);
+  const problems = evidence(rels, root);
+  assert.ok(problems.some((x) => /cold_read clears the scorecard in only 1 of 3 runs/.test(x)), problems.join("\n"));
+  assert.ok(!problems.some((x) => /most recent run/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a tie is not a majority", () => {
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 10, lenses: { cold_read: MISS } },
+    { dir: "2026-11-02-ceiling-32000", id: 20, lenses: { cold_read: PASS } },
+  ]);
+  assert.ok(evidence(rels, root).some((x) => /only 1 of 2 runs/.test(x)));
+});
+
+test("evidence: the most recent run is chosen by date and run id, not by the rest of the directory name", () => {
+  // Same date, two ceilings: as whole strings 'ceiling-8000' sorts after
+  // 'ceiling-32000', which would make run 100 look newer than run 200.
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 50, lenses: { cold_read: PASS } },
+    { dir: "2026-12-01-ceiling-8000", id: 100, lenses: { cold_read: PASS } },
+    { dir: "2026-12-01-ceiling-32000", id: 200, lenses: { cold_read: MISS } },
+  ]);
+  const problems = evidence(rels, root);
+  assert.ok(problems.some((x) => /most recent run .*ceiling-32000\/m__x\.200\.json/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a later date beats a larger run id from an earlier date", () => {
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 900, lenses: { cold_read: PASS } },
+    { dir: "2026-11-02-ceiling-32000", id: 950, lenses: { cold_read: PASS } },
+    { dir: "2026-12-01-ceiling-32000", id: 5, lenses: { cold_read: MISS } },
+  ]);
+  assert.ok(evidence(rels, root).some((x) => /most recent run .*m__x\.5\.json/.test(x)));
+});
+
+test("evidence: a clean synthetic model passes, so the rules above are not always-on", () => {
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 10, lenses: { cold_read: PASS } },
+    { dir: "2026-11-02-ceiling-32000", id: 20, lenses: { cold_read: PASS } },
+  ]);
+  assert.deepEqual(evidence(rels, root), []);
+});
+
+test("evidence: citing one run twice cannot pad the majority", () => {
+  // One failing run and one passing run, the passing one cited three times:
+  // counted as cited, that is 3 of 4; it is really 1 of 2.
+  const { root, rels } = evidenceRoot([
+    { dir: "2026-11-01-ceiling-32000", id: 10, lenses: { cold_read: MISS } },
+    { dir: "2026-11-02-ceiling-32000", id: 20, lenses: { cold_read: PASS } },
+  ]);
+  const problems = evidence([rels[0], rels[1], rels[1], `./${rels[1]}`], root);
+  assert.ok(problems.some((x) => /cites .*m__x\.20\.json more than once/.test(x)), problems.join("\n"));
+  assert.ok(problems.some((x) => /only 1 of 2 runs/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a cited file that does not exist under evals/results fails", () => {
+  const { root, rels } = evidenceRoot([{ dir: "2026-11-01-ceiling-32000", id: 10, lenses: { cold_read: PASS } }]);
+  const problems = evidence([...rels, "evals/results/2026-11-01-ceiling-32000/m__x.99.json"], root);
+  assert.ok(problems.some((x) => /m__x\.99\.json does not exist/.test(x)), problems.join("\n"));
+});
+
+test("evidence: a lens no cited run scored fails", () => {
+  const { root, rels } = evidenceRoot([{ dir: "2026-11-01-ceiling-32000", id: 10, lenses: { security: PASS } }]);
+  const problems = evidence(rels, root);
+  assert.ok(problems.some((x) => /no cited run scored lens cold_read/.test(x)), problems.join("\n"));
+});
 
 test("evidence: a model with no cited results fails", () => {
   const problems = checkEvidence(preset({ evidence: {} }), { names: NAMES, root: ROOT });
@@ -326,8 +490,8 @@ test("local: an unknown preset fails", () => {
   assert.throws(() => localModelChooser({ preset: "nope", fallback: "x/y", root: ROOT }), /unknown preset/);
 });
 
-test("run-local --preset runs each lens on the preset's model", (t) => {
-  // End to end through the real runner with a fake pi that records its argv.
+// End to end through the real runner with a fake pi that records its argv.
+function runLocal(args, env = {}) {
   const repo = mkdtempSync(join(tmpdir(), "bpr-preset-local-"));
   const git = (...a) => spawnSync("git", a, { cwd: repo, encoding: "utf8" });
   git("init", "--initial-branch", "main");
@@ -336,6 +500,7 @@ test("run-local --preset runs each lens on the preset's model", (t) => {
   git("checkout", "-b", "feature");
   writeFileSync(join(repo, "a.txt"), "changed\n");
   const log = join(repo, "argv.log");
+  writeFileSync(log, "");
   const fakePi = join(repo, "fake-pi.mjs");
   writeFileSync(fakePi, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from "node:fs";
@@ -344,16 +509,95 @@ appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");
 process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findings: [] }));
 `);
   spawnSync("chmod", ["+x", fakePi]);
-  const res = spawnSync(process.execPath, [join(ROOT, "scripts", "run-local.mjs"), "--preset", "budget", "--lens", "cold_read", "--lens", "security"], {
-    cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, PI_BIN: fakePi },
+  const res = spawnSync(process.execPath, [join(ROOT, "scripts", "run-local.mjs"), ...args], {
+    cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, PI_BIN: fakePi, ...env },
   });
-  const argv = readFileSync(log, "utf8").trim().split("\n");
-  assert.equal(argv.length, 2, res.stdout + res.stderr);
-  // Lenses run in parallel through the slot pool (#217), so pi's calls can land
-  // in either order: compare the set of models, not the sequence.
-  const models = argv.map((line) => line.match(/--model (\S+)/)?.[1]).sort();
-  assert.deepEqual(models, ["google/gemini-3.8-flash", "z-ai/glm-5.2"]);
-  assert.match(res.stdout + res.stderr, /preset 'budget'/);
+  const argv = readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+  return { res, argv, out: res.stdout + res.stderr };
+}
+
+// Lenses run in parallel through the slot pool (#217), so pi's calls can land
+// in either order: compare the set of models, not the sequence.
+const modelsOf = (argv) => argv.map((line) => line.match(/--model (\S+)/)?.[1]).sort();
+
+test("run-local --preset runs each lens on the preset's model", () => {
+  const { argv, out } = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"]);
+  assert.equal(argv.length, 2, out);
+  assert.deepEqual(modelsOf(argv), ["google/gemini-3.8-flash", "z-ai/glm-5.2"]);
+  assert.match(out, /preset 'budget'/);
+});
+
+test("run-local BPR_PRESET runs each lens on the preset's model", () => {
+  const { argv, out } = runLocal(["--lens", "cold_read", "--lens", "security"], { BPR_PRESET: "budget" });
+  assert.equal(argv.length, 2, out);
+  assert.deepEqual(modelsOf(argv), ["google/gemini-3.8-flash", "z-ai/glm-5.2"]);
+  assert.match(out, /preset 'budget'/);
+});
+
+test("run-local --preset overrides BPR_PRESET", () => {
+  const { res, out } = runLocal(["--preset", "nope", "--lens", "cold_read"], { BPR_PRESET: "budget" });
+  assert.equal(res.status, 2, out);
+  assert.match(out, /unknown preset 'nope'/);
+});
+
+test("run-local --preset with no value is an error, not a silent no-preset run", () => {
+  for (const args of [["--lens", "cold_read", "--preset"], ["--preset", "", "--lens", "cold_read"]]) {
+    const { res, argv, out } = runLocal(args);
+    assert.equal(res.status, 1, out);
+    assert.match(out, /--preset requires a value/);
+    assert.equal(argv.length, 0, "pi must not run");
+  }
+});
+
+test("run-local: an exported MODEL overriding a preset says so, and names the model every lens runs", () => {
+  // The preset's floors still apply (#215) and do not cover this model, so the
+  // run states that running it unfloored is intended.
+  const { argv, out } = runLocal(["--lens", "cold_read", "--lens", "security"], { BPR_PRESET: "budget", MODEL: "anthropic/claude-sonnet-5", ALLOW_UNFLOORED_MODEL: "true" });
+  assert.equal(argv.length, 2, out);
+  for (const a of argv) assert.match(a, /--model anthropic\/claude-sonnet-5/);
+  assert.match(out, /MODEL=anthropic\/claude-sonnet-5 overrides preset 'budget'/);
+  assert.doesNotMatch(out, /per-lens models from presets/);
+});
+
+test("run-local: --model overriding a preset says so too", () => {
+  const { argv, out } = runLocal(["--preset", "budget", "--model", "anthropic/claude-sonnet-5", "--lens", "cold_read"], { ALLOW_UNFLOORED_MODEL: "true" });
+  assert.match(argv[0], /--model anthropic\/claude-sonnet-5/);
+  assert.match(out, /--model anthropic\/claude-sonnet-5 overrides preset 'budget'/);
+});
+
+// ── mode=lens: the model comes from `model` (the matrix entry), not the preset ─
+
+test("lens mode: no note when the lens runs the preset's model for it", () => {
+  assert.equal(lensModeNote({ preset: "budget", lens: "cold_read", model: "z-ai/glm-5.2", actionPath: ROOT }), null);
+  assert.equal(lensModeNote({ preset: "budget", lens: "security", model: "google/gemini-3.8-flash", actionPath: ROOT }), null);
+});
+
+test("lens mode: no preset, no note", () => {
+  assert.equal(lensModeNote({ preset: "", lens: "cold_read", model: "x/y", actionPath: ROOT }), null);
+});
+
+test("lens mode: a model other than the preset's for that lens is named, not silently run", () => {
+  // The action's own default model with preset=budget on cold_read: the case
+  // where a caller forgot `model: ${{ matrix.model }}`.
+  const note = lensModeNote({ preset: "budget", lens: "cold_read", model: "google/gemini-3.8-flash", actionPath: ROOT });
+  assert.match(note, /cold_read runs google\/gemini-3\.8-flash.*preset 'budget' gives it z-ai\/glm-5\.2/);
+  assert.match(note, /matrix\.model/);
+});
+
+test("CLI, mode=lens: warns when the lens's model differs from the preset's, and still succeeds", () => {
+  const dir = mkdtempSync(join(tmpdir(), "preset-env-"));
+  const envFile = join(dir, "env");
+  writeFileSync(envFile, "");
+  const run = (extra) => spawnSync(process.execPath, [join(ROOT, "scripts", "presets.mjs")], {
+    env: { PATH: process.env.PATH, ACTION_PATH: ROOT, GITHUB_ENV: envFile, PRESET: "budget", MODE: "lens", LENS: "cold_read", ...extra },
+    encoding: "utf8",
+  });
+  const off = run({ MODEL: "google/gemini-3.8-flash" });
+  assert.equal(off.status, 0, off.stdout + off.stderr);
+  assert.match(off.stdout, /::warning::.*cold_read runs google\/gemini-3\.8-flash/);
+  const on = run({ MODEL: "z-ai/glm-5.2" });
+  assert.equal(on.status, 0, on.stdout + on.stderr);
+  assert.doesNotMatch(on.stdout, /::warning::/);
 });
 
 // ── GITHUB_ENV writing ────────────────────────────────────────────────────────
@@ -364,11 +608,39 @@ test("env entries are heredoc-delimited and survive multi-line values", () => {
   assert.ok(m, txt);
 });
 
-test("a value containing the delimiter cannot forge another variable", () => {
-  // The delimiter is random per call, so a value cannot predict it.
-  const a = envFileEntries({ A: "v" }).split("\n")[0];
-  const b = envFileEntries({ A: "v" }).split("\n")[0];
-  assert.notEqual(a, b);
+// GitHub's GITHUB_ENV reader, for the heredoc form: NAME<<DELIM, lines, DELIM.
+function parseEnvFile(txt) {
+  const out = {};
+  const lines = txt.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^([^<=]+)<<(.+)$/);
+    if (m) {
+      const body = [];
+      for (i++; lines[i] !== m[2]; i++) {
+        if (i >= lines.length) throw new Error(`unterminated ${m[1]}`);
+        body.push(lines[i]);
+      }
+      out[m[1]] = body.join("\n");
+    } else if (lines[i].includes("=")) {
+      const k = lines[i].slice(0, lines[i].indexOf("="));
+      out[k] = lines[i].slice(k.length + 1);
+    }
+  }
+  return out;
+}
+
+test("a value with delimiter-like and NAME=value lines cannot end its entry early or add a variable", () => {
+  // A value shaped like an attack on a fixed delimiter: it closes a heredoc
+  // with a guessable token, then sets a variable of its own.
+  const hostile = "x = y\nEOF\nEOF_000000000000000000000000\nINJECTED=1\nB<<EOF\nforged\nEOF";
+  const txt = envFileEntries({ A: hostile, C: "ok" });
+  assert.deepEqual(parseEnvFile(txt), { A: hostile, C: "ok" });
+});
+
+test("the delimiter is random per entry, so a value cannot predict it", () => {
+  const delims = new Set();
+  for (let i = 0; i < 20; i++) delims.add(envFileEntries({ A: "v" }).split("\n")[0]);
+  assert.equal(delims.size, 20);
 });
 
 test("CLI: writes EFFECTIVE_* for the action and fails loudly on a bad preset", () => {

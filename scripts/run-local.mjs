@@ -131,7 +131,10 @@ for (let i = 0; i < argv.length; i++) {
     (lensOverride ??= []).push(v.trim());
   }
   else if (a === "--model") { MODEL = argv[++i]; modelExplicit = true; }
-  else if (a === "--preset") PRESET = argv[++i] ?? "";
+  else if (a === "--preset") {
+    PRESET = argv[++i];
+    if (!PRESET) { console.error("error: --preset requires a value"); process.exit(1); }
+  }
   else if (a === "--provider") PROVIDER = argv[++i];
   else if (a === "--slots") {
     slotsFlag = argv[++i];
@@ -158,7 +161,10 @@ catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 let models;
 try { models = localModelChooser({ preset: PRESET, model: modelExplicit ? MODEL : null, fallback: MODEL, root: ROOT }); }
 catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
-if (models.preset) {
+if (models.preset && modelExplicit) {
+  const how = process.argv.includes("--model") ? `--model ${MODEL}` : `MODEL=${MODEL}`;
+  console.error(`${how} overrides preset '${models.preset.name}': every lens runs ${MODEL}, not the preset's per-lens models.`);
+} else if (models.preset) {
   console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json` +
     ((process.env.MODELS_CONFIG || "").trim() ? "; MODELS_CONFIG overrides its routing floors." : ", with its routing floors (models_config)."));
 }

@@ -19,6 +19,7 @@ together.
 | `contracts/shared_review_contract.md` | Shared JSON findings contract |
 | `scripts/run-local.mjs`, `scripts/dispatch.mjs` | Local pi runner; out-of-host lens dispatch (codex, pi, any agent CLI) |
 | `.claude-plugin/`, `skills/check/`, `agents/`, `adapters/` | Plugin and local harness adapters |
+| `local-evidence/`, `scripts/local-evidence.mjs` | Optional offline evidence pipeline (Python, uv) and its Node bridge; see `docs/local-evidence.md` |
 | `examples/caller-workflow.yml` | Drop-in consumer workflow |
 | `.github/blind-peer-review/policy.md` | This repo's own Policy & Provenance rules |
 | `.github/workflows/` | Self-review dogfood, lint, and release automation |
@@ -26,7 +27,7 @@ together.
 
 ## Local development
 
-No build step. Use Node 20 or newer (see `package.json`). Start with the offline
+No build step. Use Node 24 or newer (see `package.json`; CI pins Node 24). Start with the offline
 checks that CI runs:
 
 ```bash

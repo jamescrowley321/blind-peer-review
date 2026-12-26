@@ -1,4 +1,4 @@
-// Minimal OpenRouter chat client. Zero dependencies, Node >= 20 (native fetch).
+// Minimal OpenRouter chat client. Zero dependencies, Node >= 24 (native fetch).
 //
 // The model is PINNED by the caller and recorded in the scorecard: a lens score
 // is meaningless without knowing which model produced it, and this repo has

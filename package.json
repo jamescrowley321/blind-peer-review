@@ -17,6 +17,7 @@
     "scripts/",
     "lenses/",
     "contracts/",
+    "presets/",
     "citations/",
     "adapters/",
     "agents/",
@@ -25,6 +26,6 @@
     "version.txt"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   }
 }

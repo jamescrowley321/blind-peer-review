@@ -44,7 +44,7 @@ const PATTERNS = [
   ["auth", /\b401\b|\b403\b|unauthori[sz]ed|forbidden|invalid[ _-]?api[ _-]?key|incorrect api key|no api key|missing api key|api key (is )?(missing|invalid|not set)|authenticat|credential|permission denied/i],
   ["rate_limit", /\b429\b|rate[ _-]?limit|too many requests|throttl/i],
   ["timeout", /ETIMEDOUT|ESOCKETTIMEDOUT|timed? ?out|timeout|deadline exceeded/i],
-  ["provider_error", /\b400\b|not a valid model|model (id )?not found|no endpoints found|\b5\d\d\b|internal server error|bad gateway|service unavailable|gateway time|overloaded|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENOENT|EACCES|socket hang up|network|upstream|provider error|spawn/i],
+  ["provider_error", /\b400\b|\b404\b|all providers have been ignored|not a valid model|model (id )?not found|no endpoints found|\b5\d\d\b|internal server error|bad gateway|service unavailable|gateway time|overloaded|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENOENT|EACCES|socket hang up|network|upstream|provider error|spawn/i],
   ["invalid_output", /not (valid )?JSON|unexpected token|unexpected end of JSON|schema|contract object|no parseable JSON|wrote no final message/i],
 ];
 

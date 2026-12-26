@@ -262,6 +262,39 @@ inputs:
           gitleaks
     required: false
     default: ''
+  family_policy:
+    description: |
+      mode=lens and mode=gate: model-family independence between the author
+      and the reviewers (#218). `off`, `warn` (default) or `require`.
+      warn: every model runs; a lens reviewed by the author's family is noted
+      on its review as "same family as the author", and the gate summary
+      records each lens's family and reports a coverage gap when fewer than
+      2 families independent of the author completed (reported, never
+      enforced). require: as warn, and a chain entry of the author's family
+      (or one whose family is unknown) is skipped in favour of the next entry
+      that is independent; a chain with none fails the lens closed
+      (same_family / family_unverified), and the gate fails on any completed
+      review not shown independent. Pass the same value to every lens job
+      and the gate.
+      A workflow setting, like every input: never derive it from PR content.
+      See docs/model-selection.md, "Model-family independence".
+    required: false
+    default: 'warn'
+  author_model:
+    description: |
+      mode=lens and mode=gate: who wrote the change, as the workflow declares
+      it: `human`, or model ids / family names, comma-separated (for example
+      `anthropic/claude-opus-5.5`). Empty means undeclared. The PR's own AI
+      provenance (Co-Authored-By trailers on its commits, the body's
+      provenance section, an `Author-Model:` line) is read too, but it can
+      only ADD families to the author: it never removes one, and it never
+      makes an undeclared author known. An undeclared author is `unknown`
+      whatever the PR says: families the PR names still mark reviewers of
+      those families as same-family, but no reviewer is assumed independent
+      of an unknown author, so under require every lens fails closed
+      (family_unverified) until the workflow declares the author.
+    required: false
+    default: ''
   preflight_timeout_seconds:
     description: "mode=preflight: max seconds to wait for required_checks to complete before failing."
     required: false
@@ -364,6 +397,26 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: node "${{ github.action_path }}/scripts/resolve-context.cjs"
 
+    # ── Model-family independence (#218), mode=lens and mode=gate: the
+    #    author's families, from the TRUSTED family_policy / author_model
+    #    inputs plus the PR body and commit messages read through the API
+    #    (untrusted, so additive only: they can make the check stricter,
+    #    never relax it). Runs before the PR head is checked out; nothing is
+    #    read from the head tree. Outputs come from a fixed vocabulary. ──
+    - name: Resolve the author's model family
+      id: family
+      if: inputs.mode == 'lens' || inputs.mode == 'gate'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        FAMILY_POLICY: ${{ inputs.family_policy }}
+        AUTHOR_MODEL: ${{ inputs.author_model }}
+        PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
+      with:
+        github-token: ${{ inputs.github_token }}
+        script: |
+          const { run } = require("${{ github.action_path }}/scripts/model-family.cjs");
+          await run({ core, github, context, env: process.env });
+
     # ── Consumer checkout (mode=lens): reviewers read surrounding code to confirm findings. ──
     #
     #    The ref is resolved rather than read off the event: on workflow_dispatch
@@ -435,6 +488,10 @@ runs:
         MODELS: ${{ inputs.models }}
         MAX_ATTEMPTS: ${{ inputs.max_attempts }}
         CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+        # Model-family independence (#218): under require, entries of the
+        # author's family are dropped from the chain before model_N is set.
+        FAMILY_POLICY: ${{ steps.family.outputs.policy }}
+        AUTHOR: ${{ steps.family.outputs.author }}
       run: node "${{ github.action_path }}/scripts/ci-chain.mjs" resolve
 
     # ── Write pi's models.json so per-model OpenRouter routing guardrails (ZDR,
@@ -701,6 +758,12 @@ runs:
         ADVISORY_ONLY: ${{ inputs.advisory_only }}
         DISMISS_SUPERSEDED: ${{ inputs.dismiss_superseded }}
         CLEANUP_AGENT_COMMENTS: ${{ inputs.cleanup_agent_comments }}
+        # Model-family independence (#218): the review records which model
+        # wrote it, and a require block fails the lens closed with its class.
+        FAMILY_POLICY: ${{ steps.family.outputs.policy }}
+        AUTHOR: ${{ steps.family.outputs.author }}
+        INDEPENDENCE_BLOCK: ${{ steps.chain.outputs.independence_block }}
+        INDEPENDENCE_REASON: ${{ steps.chain.outputs.independence_reason }}
       with:
         script: |
           const { runChainPost } = require("${{ github.action_path }}/scripts/parse-and-post.cjs");
@@ -773,6 +836,11 @@ runs:
         EXPECTED: ${{ steps.ctx.outputs.expected }}
         PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         LEDGER_DIR: ${{ runner.temp }}/bpr-attempt-ledger
+        # Model-family independence (#218): the coverage section and marker
+        # (a gap is reported, never enforced); under require, a completed
+        # review not shown independent of the author fails the gate.
+        FAMILY_POLICY: ${{ steps.family.outputs.policy }}
+        AUTHOR: ${{ steps.family.outputs.author }}
       with:
         script: |
           const { run } = require("${{ github.action_path }}/scripts/gate.cjs");

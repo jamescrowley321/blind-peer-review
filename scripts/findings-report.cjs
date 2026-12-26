@@ -3,6 +3,7 @@ const { writeOutput } = require("./safe-output.cjs");
 const { resolveCitations, renderCitations } = require("./citations.cjs");
 const { classifyFailure, isFailedRow, evidenceGapOf, salvageLeads } = require("./reviewer-failure.cjs");
 const { normalizeAttempt, summarizeLedger } = require("./attempt-ledger.cjs");
+const { INDEPENDENCE_CLASSES, renderIndependence } = require("./model-family.cjs");
 const path = require("node:path");
 const SEVERITIES = ["MUST FIX", "SHOULD FIX", "NITPICK"];
 const FORMAT = "<!-- blind-peer-review:rendered-v1 -->";
@@ -31,8 +32,11 @@ function encodeCode(value) {
   return String(value).replace(/[&<>"'\\`*_{}\[\]()#+.!|~=\-\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-function renderReview(lens, summary, findings) {
+// `marker`: the model-family marker (model-family.cjs reviewMarker), above
+// every finding block, where parseReview never reads.
+function renderReview(lens, summary, findings, { marker = null } = {}) {
   const lines = [`## ${lens}`, "", FORMAT, ""];
+  if (marker) lines.push(marker, "");
   if (summary) lines.push(...encode(summary).split("\n").map((l) => `> ${l}`), "");
   // Above the first finding block, where parseReview never reads.
   const cited = renderCitations(resolveCitations(findings.map((f) => f.detail)), encode);
@@ -90,11 +94,14 @@ function parseReview(body) {
 // note is replaced by a fixed class description, because a caller's note may
 // carry raw provider text. Anything a failed attempt reported is a lead.
 function failureOf(entry) {
+  // A lens that failed closed on model-family independence (#218): its own class.
+  const ind = entry.independence && entry.independence.class;
+  if (ind && Object.hasOwn(INDEPENDENCE_CLASSES, ind)) return { lane: "tooling", class: ind, summary: INDEPENDENCE_CLASSES[ind] };
   const given = entry.failure && classifyFailure({ kind: entry.failure.class });
   return given && given.class === entry.failure.class ? given : classifyFailure({ text: entry.note });
 }
 
-function buildReport(entries, { verdict, context = "", ledger = null } = {}) {
+function buildReport(entries, { verdict, context = "", ledger = null, independence = null } = {}) {
   const groups = new Map();
   const tooling = [], evidenceGaps = [], leads = [];
   for (const entry of entries) {
@@ -131,6 +138,8 @@ function buildReport(entries, { verdict, context = "", ledger = null } = {}) {
     tooling, evidenceGaps, leads,
     // The attempt ledger (#213): every model attempt, allowlisted fields only.
     ...(ledger && ledger.length ? { ledger: ledger.map(normalizeAttempt), ledgerTotals: summarizeLedger(ledger) } : {}),
+    // Model-family independence (#218): policy, author and coverage, display only.
+    ...(independence ? { independence } : {}),
     groups: [...groups].sort(([a], [b]) => compare(a, b)).map(([location, issues]) => {
       const sorted = [...issues.values()].map((f) => ({ ...f, attributions: f.attributions.sort((a, b) => compare(a.lens, b.lens)) })).sort((a, b) =>
         SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || compare(a.detail, b.detail) || compare(a.recommendation, b.recommendation));
@@ -168,6 +177,7 @@ function renderReport(report) {
       "| Lens | Failure | Meaning |", "| --- | --- | --- |", ...tooling.map((t) => `| ${one(t.name, 500)} | ${display(t.class, 50)} | ${display(t.summary, 500)} |`), "");
   }
   if (report.ledger && report.ledger.length) lines.push(...renderLedger(report.ledger), "");
+  if (report.independence) lines.push(...renderIndependence(report.independence), "");
   let bytes = Buffer.byteLength(lines.join("\n"));
   let omitted = 0, omittedShared = 0, omittedGaps = 0, omittedLeads = 0;
   const fits = (block) => {
@@ -242,8 +252,8 @@ function citationLines(detail) {
   return lines.length ? [...lines, ""] : [];
 }
 
-function writeLocalReport(outDir, entries, verdict, { ledger = null } = {}) {
-  const report = buildReport(entries, { verdict, ledger, context: "Local review; original per-lens JSON is preserved beside this report." });
+function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null } = {}) {
+  const report = buildReport(entries, { verdict, ledger, independence, context: "Local review; original per-lens JSON is preserved beside this report." });
   writeOutput(path.join(outDir, "review-summary.json"), JSON.stringify(report, null, 2) + "\n");
   writeOutput(path.join(outDir, "review-summary.md"), renderReport(report));
 }

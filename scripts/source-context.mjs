@@ -406,7 +406,7 @@ function inlineText(s) {
   return String(s)
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]*)\]\[[^\]]*\]/g, "$1")
-    .replace(/<[^<>]*>/g, "")
+    .split(/<[^<>]*>/).join("")
     .replace(/[<>`*_~]/g, "")
     .replace(/\s+/g, " ")
     .trim();

@@ -24,8 +24,13 @@ export const isAcPass = (f) => f.lens === "acceptance" && /^\W*AC[-\s]?\d+[a-z]?
 
 export function loadLedger({ local, github }) {
   const rows = [];
+  let skipped = 0;
   for (const run of local ? readJsonl(join(local, "local-runs.jsonl")) : []) {
-    for (const f of run.findings) {
+    // Archived runs predate harvest-time filtering: skip and count bad findings.
+    const findings = Array.isArray(run?.findings) ? run.findings : [];
+    if (run?.findings != null && !Array.isArray(run.findings)) skipped++;
+    for (const f of findings) {
+      if (!f || typeof f !== "object" || typeof f.detail !== "string") { skipped++; continue; }
       rows.push({
         source: "local",
         scope: `${run.project}/${run.session}/${run.runId}`,
@@ -44,6 +49,7 @@ export function loadLedger({ local, github }) {
     }
   }
   for (const f of github ? readJsonl(join(github, "github-findings.jsonl")) : []) {
+    if (!f || typeof f !== "object" || typeof f.detail !== "string") { skipped++; continue; }
     rows.push({
       source: "github",
       scope: `${f.repo}#${f.pr}`,
@@ -62,6 +68,7 @@ export function loadLedger({ local, github }) {
       flags: f.flags ?? [],
     });
   }
+  if (skipped) console.error(`ledger: skipped ${skipped} malformed findings`);
   for (const r of rows) {
     r.id = findingId(r);
     r.acPass = isAcPass(r);

@@ -128,6 +128,19 @@ Needs the [`pi`](https://pi.dev) CLI and a provider key. This is the same engine
 the CI gate uses, so it is the way to reproduce a CI verdict locally, or to review
 with a specific model rather than whichever one your subscription serves.
 
+Each run gets its own temporary pi config directory instead of your
+`~/.pi/agent` (pointed at with `PI_CODING_AGENT_DIR`, deleted on exit, failure or
+Ctrl-C). In it pi's built-in retries and automatic compaction are off, so a
+review is one attempt over the whole diff. Your own pi settings, extensions,
+`models.json` and saved logins are not used, so the key must be in the
+environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
+and compliance-floor check as the action's `models_config` input
+(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). A floor with no
+model pinned also fails, since pi's default model can't be known to be covered.
+pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
+context files, skills, extensions, MCP servers or project-local `.pi/`. The same
+applies to `dispatch.mjs --reviewer pi`.
+
 > The local pi runner has offline CLI regression coverage using a stub provider.
 > Live provider behavior still depends on the installed pi CLI and model.
 

@@ -1,0 +1,44 @@
+[project]
+name = "local-evidence"
+version = "0.1.0"
+description = "Optional, offline, advisory evidence pre-screening for blind-peer-review (retrieval, reranking, NLI)."
+license = "Apache-2.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "huggingface-hub==2.8.0",
+    "safetensors==0.8.0",
+    "tokenizers==0.23.3",
+    "torch==2.16.0",
+    "transformers==5.27.1",
+]
+
+[project.scripts]
+local-evidence = "local_evidence.cli:main"
+
+[dependency-groups]
+# The unit tests need neither torch nor model weights: every model is mocked.
+# CI installs this group alone (`uv sync --frozen --only-group test`).
+test = ["pytest==9.2.0"]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+default-groups = []
+# Dependency cooldown: never resolve a release younger than a week.
+exclude-newer = "7 days"
+
+# CPU-only torch on Linux: the default PyPI wheel bundles CUDA (several GB).
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

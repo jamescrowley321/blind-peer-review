@@ -4,11 +4,61 @@ Defects found in the agent action this project pins, each with the workaround
 that is live in this repo. **Nothing here has been filed upstream.** These are
 written up so a human can send them; do not auto-file them.
 
-Pinned engine: `shaftoe/pi-coding-agent-action@f7496a9aea9798c5d52d39096d98d5c5b16559b3` (v2.30.0).
+Pinned engine: `shaftoe/pi-coding-agent-action@63671c46f45edadc66938a67fa13c590773f803f` (v2.31.0).
 Re-check all three when that pin moves — a fixed upstream defect means a
 workaround here can be retired, and a workaround nobody retires becomes folklore.
 
 ## Re-check log
+
+**2026-12-26 — v2.30.0 → v2.31.0. All three defects still present; every
+workaround still required.**
+
+`63671c46…f773f803f` is the commit the v2.31.0 release tag points to. Both
+source files are byte-identical to v2.30.0 (`cmp` on shallow clones at both
+SHAs): `pr-diff.ts` 4072 B (`2f5263ad…7b0634f`) and `get-pr-diff.ts` 11334 B
+(`e30f1c70…d44e4d50a`), so the diff port needs only its provenance header
+updated. The unanchored split, unfloored byte budget and unescaped
+triple-backtick wrapper are unchanged.
+
+The lockfile now resolves the pi SDK to **1.7.0** (from 1.0.4). `pi/agent.ts`
+now also records per-message output and whether a run was aborted; it still
+supplies no output-token override. The new `collapse_intermediate_output`
+input defaults to `false`, which leaves the `response` output as the plain
+concatenation this action parses. An aborted run now fails the step, which
+the `if: always()` parse step already tolerates. **`pi-ai`'s budget rule
+changed in 1.5.x and is byte-identical in 1.7.0**: the context margin is now
+`max(4096, ceil(15% of estimated input))`, and when that leaves under 32768
+tokens of output the fixed 4096 margin is used with output capped at 32768.
+The provider preflight's `requestBudget` still computes
+`min(maxTokens, contextWindow - 4096)`. That equals the new rule at near-zero
+input, which is the probe's own size, and it is an upper bound for any real
+prompt, which now reserves the same or less. So it stays a conservative
+affordability check and needs no code change; only its comment was updated.
+The OpenRouter request path (`openai-completions.js`) passes `maxTokens` through
+unchanged, as in 1.5.2.
+
+`scripts/pi-openrouter-limits.json` was regenerated from
+`@earendil-works/pi-ai@1.7.0/dist/providers/data/openrouter.json`. The generator
+was first checked to reproduce the committed 1.0.4 snapshot byte for byte, and
+#205's 1.5.2 snapshot too. Result: 415 models with an output limit and 460 with
+a context window. The shipped default `google/gemini-3.8-flash` and the example
+`anthropic/claude-sonnet-5` are unchanged. `z-ai/glm-5.2` rose from 131072 to
+943718. `openai/gpt-3.5-turbo` left the catalog, so the small-model test now
+uses `openai/gpt-3.5-turbo-16k`, which has the same 4096 budget.
+
+The release's built `dist/index.js` was diffed against v2.30.0 for new attack
+surface. It has no new `INPUT_*` reads; the only new input is
+`collapse_intermediate_output`, which this action leaves unset. It has no new
+`child_process`/exec/spawn and the same `fetch(` count (28). New URLs are SDK
+provider endpoints (OpenCode, Kimi, Qwen, regional OpenAI) and docs links. New
+environment reads are terminal/SDK settings; `PI_SELF_UPDATE_COMMAND` is the pi
+CLI's self-update hook, unset in the action. The PR-creation tools now push to
+the repository before falling back to a fork. This action's read-only default
+`loaded_tools` allowlist does not load them.
+
+Sources: [engine comparison](https://github.com/shaftoe/pi-coding-agent-action/compare/f7496a9aea9798c5d52d39096d98d5c5b16559b3...63671c46f45edadc66938a67fa13c590773f803f),
+[`pi-ai@1.7.0`](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.7.0).
+No paid provider calls were used for validation.
 
 **2026-10-16 — v2.28.1 → v2.30.0. All three defects still present; every
 workaround still required.**

@@ -17,3 +17,9 @@ evals/.work/
 # committed here goes stale the moment a fixture is added, and a stale
 # baseline is worse than none.
 evals/baseline/
+
+# Optional local evidence package: its venv and Python caches. Model weights
+# live outside the repo (see docs/local-evidence.md).
+local-evidence/.venv/
+__pycache__/
+.pytest_cache/

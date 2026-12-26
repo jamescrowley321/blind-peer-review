@@ -146,6 +146,7 @@ not evidence of reviewer activation or complete analysis.
 | `github_token` | — (required) | `${{ secrets.GITHUB_TOKEN }}`; needs `pull-requests: write` |
 | `api_key` | — | Provider key (required for `mode: lens`) |
 | `provider` | `openrouter` | pi provider backend |
+| `preset` | — (empty) | `mode: config` and `mode: lens`: a named model preset from [`presets/`](presets/) (currently `budget`) that sets `lens_models`, `default_model` and `models_config` together. Each is tested to keep the three in step and backed by eval results; see [Presets](docs/model-selection.md#9-presets). An explicit `lens_models`, `default_model` or `models_config` overrides the preset for that input. The config job carries the name on each matrix entry, so pass `preset: ${{ matrix.preset }}` to the lens job. |
 | `model` | `z-ai/glm-5.2` | Any model your provider exposes |
 | `models_config` | — (empty) | JSON for pi's `~/.pi/agent/models.json` (path is `$HOME`-relative), written before the lens runs (`mode: lens` only). Enforce per-model OpenRouter routing guardrails — `compat.openRouterRouting` with `zdr: true`, `sort: "price"`, `quantizations`, and `ignore` lists — on the request itself, not just at the account level. **Strict allowlist:** only `providers.<provider>.modelOverrides.<model>.compat.openRouterRouting` with safe scalar/array keys is accepted; dangerous keys (`baseUrl`, `endpoint`, `headers`, `apiKey`, `token`) are rejected loudly to prevent redirecting key-bearing requests. Invalid/out-of-schema JSON fails the job. Empty/omitted removes any stale file (no-op on ephemeral runners). Must be workflow-author-controlled — never derive from untrusted PR/issue content. |
 | `trusted_lens_overrides` | `false` | `mode: lens`: load existing lens overrides at `.blind-peer-review/lenses/<key>.md` from the target PR's immutable base commit via GitHub API. Requires `contents: read`. Operator must protect allowed base branches and the workflow; never derive opt-in from PR content. Missing path uses pinned persona; retrieval/malformed-file failures fail closed. Pinned shared contract always applies. |
@@ -361,6 +362,16 @@ node scripts/run-local.mjs --lens security --lens red_team   # a subset (repeata
 
 Requires the `pi` CLI and a provider key in `OPENROUTER_API_KEY`. Findings are
 written to `.blind-peer-review/`.
+
+### Optional: local evidence pipeline
+
+[`local-evidence/`](local-evidence/) is an optional, offline Python package
+(uv-managed) that uses small pinned Hugging Face models to rank passages for a
+claim and pre-screen support with NLI. `setup`
+downloads the weights at pinned commit SHAs; every other command is offline.
+Its scores are advisory: they rank evidence and never block or clear a finding.
+Without it, reviews run and note that local scoring was skipped. See
+[`docs/local-evidence.md`](docs/local-evidence.md).
 
 ## Credits & provenance
 

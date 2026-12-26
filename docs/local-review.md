@@ -108,12 +108,17 @@ resolved reviewer of `host`.
 ### Model-call slots
 
 Every model call in a run shares one pool of slots, so a run never has more
-than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**. Both
+than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**, and at
+most 16 (a larger value is refused). Both
 `dispatch.mjs` and `run-local.mjs` print the pool size first
 (`Model-call slots: 3 (default)`). A lens holds its slot until it is finished,
 including any retries or fallbacks, so queued lenses wait rather than being
-overtaken. An error marked fatal (budget, auth, config) cancels the lenses still
-queued; they report FAILED with the cause, and the lenses already running finish.
+overtaken. The pool can cancel the lenses still queued when a call fails with an
+error marked fatal (budget, auth, config): they would report FAILED with the
+cause, and the lenses already running would finish. **Neither runner raises a
+fatal error yet**, so today a quota or auth failure on the first lens still lets
+every queued lens start its call. Classifying provider errors as fatal comes with
+the fallback chain (#212, #216).
 The pool size changes only how many run at once, never what a lens returns or
 the verdict; `run-local.mjs` still prints its transcript lens by lens, in order.
 

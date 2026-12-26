@@ -48,7 +48,7 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses } from "./dispatch.mjs";
+import { chooseLenses, piIsolationArgs } from "./dispatch.mjs";
 import { parseReviewOutput } from "./review-output.mjs";
 const { writeLocalReport } = reportTools;
 
@@ -196,6 +196,10 @@ const live = new Set();
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 const forward = (sig) => { for (const child of live) child.kill(sig); };
 for (const sig of SIGNALS) process.once(sig, forward);
+// And on a way out with no signal (an uncaught error, process.exit): an "exit"
+// listener can only do synchronous work, which kill() is. Registered before the
+// sandbox's own exit handler, so pi is stopped before its config is deleted.
+process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); });
 
 // Every attempt of every lens's chain, in the attempt ledger (#213).
 const ledger = createLedger();
@@ -228,9 +232,14 @@ function runPi(input, model, sessionDir) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
-    // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
-    // would otherwise be able to turn retries or compaction back on.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, "--no-approve", "--session-dir", sessionDir], {
+    // piIsolationArgs (shared with dispatch.mjs): read-only tools, and nothing
+    // from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
+    // extensions or MCP servers. The session goes only into this attempt's
+    // private sessionDir (for the attempt ledger, #213). --no-approve also
+    // matters for the sandbox: a repo's .pi/settings.json overrides agent-dir
+    // settings, and could turn retries or compaction back on. The lens still
+    // reads the patch and source files, so the read tools stay.
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...piIsolationArgs(sessionDir)], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     live.add(child);

@@ -167,6 +167,29 @@ export function resolveReviewer({ flag = null, model = null, env = {}, repoConfi
   return resolved;
 }
 
+/**
+ * pi flags that keep a review read-only and cut off the repo's own agent setup:
+ * no session file, no context files (AGENTS.md/CLAUDE.md), skills, extensions or
+ * MCP servers, project-local .pi/ ignored (--no-approve), read-only tools. Shared
+ * with run-local.mjs so both local pi paths isolate the reviewer the same way.
+ */
+export const PI_ISOLATION_ARGS = Object.freeze([
+  "--no-session",
+  "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
+  "--tools", "read,grep,find,ls",
+]);
+
+/**
+ * PI_ISOLATION_ARGS, with the session persisted only into `sessionDir` when one
+ * is given (a private 0700 temp dir outside the repo that the caller removes,
+ * where the attempt ledger reads served model and cost, #213). Every other
+ * isolation flag is unchanged.
+ */
+export function piIsolationArgs(sessionDir) {
+  if (!sessionDir) return [...PI_ISOLATION_ARGS];
+  return PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f]));
+}
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
 export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir }) {
   if (reviewer === "codex") {
@@ -186,12 +209,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
     // With a sessionDir (a private temp dir the caller removes) pi persists the
     // session there, which is where the attempt ledger reads the served model
     // and cost (#213); without one, nothing is persisted.
-    return ["pi", [
-      "-p", ...(sessionDir ? ["--session-dir", sessionDir] : ["--no-session"]),
-      "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
-      "--tools", "read,grep,find,ls",
-      ...(model ? ["--model", model] : []),
-    ]];
+    return ["pi", ["-p", ...piIsolationArgs(sessionDir), ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);

@@ -167,6 +167,19 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 
 // ── run-local.mjs end to end, with a fake HOME and a stub pi ────────────────
 
+test("a compliance floor with no model pinned fails closed, unless explicitly allowed", (t) => {
+  // No model means pi runs its own default, which no floor entry can be known
+  // to cover — so the floor would silently not apply.
+  const tmpRoot = scratch(t);
+  for (const model of [undefined, "", "  "]) {
+    assert.throws(() => createPiSandbox({ tmpRoot, modelsConfig: floored(), model }), /no model is pinned/);
+    assert.deepEqual(readdirSync(tmpRoot), []);
+  }
+  const box = createPiSandbox({ tmpRoot, modelsConfig: floored(), allowUnflooredModel: true });
+  t.after(() => box.cleanup());
+  assert.ok(existsSync(join(box.agentDir, "models.json")));
+});
+
 // The stub records what pi would have been given: argv, the agent-dir env, the
 // key's presence, and the settings/models it found in that dir.
 function stubPi(dir, exitCode = 0) {
@@ -244,8 +257,17 @@ test("run-local: pi gets a private agent dir with retries/compaction off; ~/.pi/
   // The key reached pi through the environment and was written nowhere.
   assert.equal(r.rec.key, "sk-env-key-456");
   for (const [, body] of r.rec.files) assert.doesNotMatch(body, /sk-env-key-456|sk-from-auth-json/);
-  // Project-local pi config can't turn retries back on.
-  assert.ok(r.rec.argv.includes("--no-approve"));
+  // Project-local pi config can't turn retries back on, and the repo under
+  // review can't add context files, skills, extensions or MCP servers, or widen
+  // the read-only toolset: the same isolation dispatch.mjs --reviewer pi uses.
+  for (const flag of ["--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp"]) {
+    assert.ok(r.rec.argv.includes(flag), `run-local pi argv lacks ${flag}: ${r.rec.argv.join(" ")}`);
+  }
+  // The session is persisted only into the attempt's private session dir (the
+  // attempt ledger reads it, #213), never pi's default session store.
+  assert.ok(!r.rec.argv.includes("--no-session"));
+  assert.ok(r.rec.argv.includes("--session-dir"), `run-local pi argv lacks --session-dir: ${r.rec.argv.join(" ")}`);
+  assert.equal(r.rec.argv[r.rec.argv.indexOf("--tools") + 1], "read,grep,find,ls");
   // Gone afterwards.
   assert.equal(existsSync(r.rec.agent), false);
   assert.deepEqual(readdirSync(r.tmp), []);
@@ -280,7 +302,7 @@ test("run-local: an out-of-allowlist models_config is rejected before pi starts"
 
 // ── dispatch.mjs --reviewer pi ──────────────────────────────────────────────
 
-test("dispatch: pi reviewer runs against the isolated config and leaves ~/.pi/agent alone", (t) => {
+function dispatchPi(t, { modelArgs = ["--model", MODEL], env = {} } = {}) {
   const repo = repoWithChange(t);
   writeFileSync(join(repo, "diff.patch"), "diff --git a/x b/x\n");
   const home = fakeHome(t);
@@ -292,10 +314,15 @@ test("dispatch: pi reviewer runs against the isolated config and leaves ~/.pi/ag
   const base = { ...process.env };
   for (const k of ["BPR_REVIEWER", "BPR_MODEL", "BPR_REVIEWER_CMD", "MODELS_CONFIG", "ALLOW_UNFLOORED_MODEL", "PI_CODING_AGENT_DIR"]) delete base[k];
   const cli = fileURLToPath(new URL("./dispatch.mjs", import.meta.url));
-  const run = spawnSync(process.execPath, [cli, "--repo", repo, "--diff", "diff.patch", "--lens", "security", "--reviewer", "pi", "--model", MODEL], {
+  const run = spawnSync(process.execPath, [cli, "--repo", repo, "--diff", "diff.patch", "--lens", "security", "--reviewer", "pi", ...modelArgs], {
     encoding: "utf8", timeout: 20_000,
-    env: { ...base, HOME: home, TMPDIR: tmp, XDG_CONFIG_HOME: join(home, ".config"), PATH: `${bin}:${process.env.PATH}`, OPENROUTER_API_KEY: "sk-env-key-456", MODELS_CONFIG: floored() },
+    env: { ...base, HOME: home, TMPDIR: tmp, XDG_CONFIG_HOME: join(home, ".config"), PATH: `${bin}:${process.env.PATH}`, OPENROUTER_API_KEY: "sk-env-key-456", MODELS_CONFIG: floored(), ...env },
   });
+  return { run, record, home, tmp, before };
+}
+
+test("dispatch: pi reviewer runs against the isolated config and leaves ~/.pi/agent alone", (t) => {
+  const { run, record, home, tmp, before } = dispatchPi(t);
   assert.equal(run.status, 0, run.stderr + run.stdout);
   const rec = JSON.parse(readFileSync(record, "utf8"));
   assert.ok(rec.agent.startsWith(tmp));
@@ -307,4 +334,14 @@ test("dispatch: pi reviewer runs against the isolated config and leaves ~/.pi/ag
   assert.equal(existsSync(rec.agent), false);
   assert.deepEqual(readdirSync(tmp), []);
   assert.deepEqual(snapshot(join(home, ".pi")), before);
+});
+
+test("dispatch: a floored MODELS_CONFIG with no model pinned stops before pi starts", (t) => {
+  const r = dispatchPi(t, { modelArgs: [] });
+  assert.notEqual(r.run.status, 0, r.run.stdout);
+  assert.match(r.run.stderr, /no model is pinned/);
+  assert.equal(existsSync(r.record), false);
+  assert.deepEqual(readdirSync(r.tmp), []);
+  const allowed = dispatchPi(t, { modelArgs: [], env: { ALLOW_UNFLOORED_MODEL: "true" } });
+  assert.equal(allowed.run.status, 0, allowed.run.stderr + allowed.run.stdout);
 });

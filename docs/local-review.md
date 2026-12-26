@@ -109,7 +109,8 @@ resolved reviewer of `host`.
 ### Model-call slots
 
 Every model call in a run shares one pool of slots, so a run never has more
-than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**. Both
+than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**, and at
+most 16 (a larger value is refused). Both
 `dispatch.mjs` and `run-local.mjs` print the pool size first
 (`Model-call slots: 3 (default)`). A lens holds its slot until it is finished,
 including its whole fallback chain, so queued lenses wait rather than being
@@ -149,8 +150,11 @@ review is one attempt over the whole diff. Your own pi settings, extensions,
 `models.json` and saved logins are not used, so the key must be in the
 environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
 and compliance-floor check as the action's `models_config` input
-(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). The same applies
-to `dispatch.mjs --reviewer pi`.
+(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). A floor with no
+model pinned also fails, since pi's default model can't be known to be covered.
+pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
+context files, skills, extensions, MCP servers or project-local `.pi/`. The same
+applies to `dispatch.mjs --reviewer pi`.
 
 Lenses run in parallel through the same [model-call slots](#model-call-slots)
 (`--slots`, `BPR_SLOTS`, default 3); `--slots 1` reviews one lens at a time.

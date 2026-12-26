@@ -57,7 +57,7 @@ import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
-import { isFatalChainError, LensChainError, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
+import { isFatalChainError, LensChainError, lensOutcome, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
 import ledgerTools from "./attempt-ledger.cjs";
@@ -364,6 +364,9 @@ async function reviewLens(key, log, signal) {
     const out = res.stdout || "";
     try {
       writeOutput(join(OUT, `${key}.json`), out);
+      // With a chain, every attempt's raw output is also kept on its own, so a
+      // later attempt never overwrites what an earlier one reported.
+      if (planned > 1) writeOutput(join(OUT, `${key}.attempt-${n}.json`), out);
       if (res.status !== 0) writeOutput(join(OUT, `${key}.err`), res.stderr || "");
     } catch (e) {
       log(`  ! could not safely write review output: ${e.message}`);
@@ -389,9 +392,13 @@ async function reviewLens(key, log, signal) {
       const failureClass = outcomeFromPiSession(session) || result.class;
       log(`  ! ${label}: ${join(OUT, `${key}.json`)} is not a valid review (${failureClass})`);
       diagnose(name, `${result.why}\n${out}`);
-      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), meta };
+      // Its in-diff MUST FIX findings are carried: no later attempt can drop them.
+      const carried = result.carried || [];
+      if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX inside the change carried forward`);
+      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta };
     }
-    return { ok: true, value: result.review, meta };
+    if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines dropped to leads`);
+    return { ok: true, value: { review: result.review, outside: result.outside || [] }, meta };
   };
 
   const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push(a) });
@@ -399,17 +406,27 @@ async function reviewLens(key, log, signal) {
 }
 
 /** A chain's result as the lens's verdict row. */
+// A carried MUST FIX (lens-chain.mjs lensOutcome): a later PASS cannot clear
+// it, and a chain that never completes still BLOCKs on it.
 function lensVerdict(key, name, r, log) {
+  const o = lensOutcome(r, (v) => v.review.findings);
+  const carriedNote = o.carried.length
+    ? `${o.carried.length} MUST FIX carried from attempt ${[...new Set(o.carried.map((c) => c.attempt))].join(", ")}` : "";
   if (r.ok) {
-    const must = r.value.findings.filter((f) => f && f.severity === "MUST FIX").length;
-    log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""})`);
-    return { key, name, state: must ? "BLOCK" : "PASS", must, findings: r.value.findings };
+    log(`  → ${join(OUT, `${key}.json`)} (${o.must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""}${carriedNote ? `; ${carriedNote}` : ""})`);
+    const leads = r.value.outside?.length ? { leads: salvageLeads({ findings: r.value.outside }) } : {};
+    return { key, name, state: o.state, must: o.must, findings: o.findings, ...leads };
   }
   if (r.cancelled) log(`  ! run cancelled: no further attempts`);
-  else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s) — lens FAILED`);
+  else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s)${o.state === "BLOCK" ? "" : " — lens FAILED"}`);
   else if (r.stopped && r.attempts.length) log(`  ! stopped on ${r.class}: another model cannot fix it`);
+  const leads = r.last?.leads ? { leads: r.last.leads } : {};
+  if (o.state === "BLOCK") {
+    log(`  → BLOCK: ${carriedNote}; the chain did not complete (${r.class})`);
+    return { key, name, state: "BLOCK", must: o.must, findings: o.findings, note: `${carriedNote}; chain incomplete (${r.class})`, ...leads };
+  }
   return { key, name, state: "FAILED", must: 0, note: r.last?.note || r.class,
-    failure: classifyFailure({ kind: r.class }), ...(r.last?.leads ? { leads: r.last.leads } : {}) };
+    failure: classifyFailure({ kind: r.class }), ...leads };
 }
 
 // A chain stopped on an exhausted budget, a bad key or a pi that cannot run is

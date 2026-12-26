@@ -91,6 +91,22 @@ export function findingsOutsideDiff(findings, changed) {
   return out;
 }
 
+/**
+ * The well-formed MUST FIX findings of a review that failed validation, whose
+ * location is inside the change (or is not a `path:line` to judge). A failed
+ * attempt carries these forward so that no later attempt can drop them: see
+ * lens-chain.mjs, "carried MUST FIX". Only the four contract fields are kept.
+ * @returns {Array<{severity: "MUST FIX", location: string, detail: string, recommendation: string}>}
+ */
+export function carriedMustFix(parsed, changed) {
+  const findings = parsed && typeof parsed === "object" && Array.isArray(parsed.findings) ? parsed.findings : [];
+  const wellFormed = findings.filter((f) => f && typeof f === "object" && f.severity === "MUST FIX" &&
+    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()));
+  const outside = new Set(findingsOutsideDiff(wellFormed, changed).map((x) => x.index));
+  return wellFormed.filter((_, i) => !outside.has(i))
+    .map((f) => ({ severity: f.severity, location: f.location, detail: f.detail, recommendation: f.recommendation }));
+}
+
 /** Every fenced block in `text`: { tag, body }, or { unclosed: true } for a fence that never closes. */
 function fencedBlocks(text) {
   const lines = text.split(/\r?\n/);
@@ -130,21 +146,35 @@ export function extractReviewJson(text) {
  * @param {string} text  the reviewer's final output
  * @param {{lens?: string, changed?: Map|null}} [opts]  the lens name the review
  *   must declare; the diff's changedLines(), to require findings inside it
- * @returns {{ok: true, review: object}
- *         | {ok: false, class: "invalid_output", why: string, parsed: unknown}}
+ * @returns {{ok: true, review: object, outside: object[]}
+ *         | {ok: false, class: "invalid_output", why: string, parsed: unknown, carried: object[]}}
  *   `parsed` is the JSON value when it parsed but failed validation (for
- *   salvageLeads), else null.
+ *   salvageLeads), else null. `outside` holds the findings dropped from a
+ *   valid review for pointing outside the change (leads, never adjudicated).
+ *   `carried` holds a failed review's well-formed in-diff MUST FIX findings.
+ *
+ * Out-of-diff findings: if the review is otherwise valid and still has a MUST
+ * FIX inside the change, it is a valid review of its in-diff findings (a
+ * BLOCK). Otherwise it is invalid_output and the chain moves on.
  */
 export function parseReviewOutput(text, { lens, changed = null } = {}) {
   const got = extractReviewJson(text);
-  if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null };
+  if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null, carried: [] };
   const why = reviewError(got.json, lens);
-  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json };
+  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed) };
   const outside = findingsOutsideDiff(got.json.findings, changed);
   if (outside.length) {
-    return { ok: false, class: "invalid_output", parsed: got.json,
+    const out = new Set(outside.map((x) => x.index));
+    const inside = got.json.findings.filter((_, i) => !out.has(i));
+    // A schema-valid review with a MUST FIX inside the change is a valid BLOCK:
+    // the out-of-diff findings are dropped from it (and flagged as leads by the
+    // caller), never allowed to void the MUST FIX and move the chain on.
+    if (inside.some((f) => f.severity === "MUST FIX")) {
+      return { ok: true, review: { ...got.json, findings: inside }, outside: got.json.findings.filter((_, i) => out.has(i)) };
+    }
+    return { ok: false, class: "invalid_output", parsed: got.json, carried: [],
       why: `finding ${outside[0].index} location ${JSON.stringify(outside[0].location)} is outside the changed lines` +
         (outside.length > 1 ? ` (and ${outside.length - 1} more)` : "") };
   }
-  return { ok: true, review: got.json };
+  return { ok: true, review: got.json, outside: [] };
 }

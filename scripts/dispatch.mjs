@@ -73,7 +73,7 @@ const { writeLocalReport } = reportTools;
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
-import { isFatalChainError, LensChainError, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
+import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
@@ -260,11 +260,17 @@ export function adjudicate(results) {
       continue;
     }
     const mustFix = r.result.findings.filter((f) => f.severity === "MUST FIX");
+    // Findings outside the changed lines were dropped from the review (#239):
+    // flagged as leads, never adjudicated.
+    const leads = salvageLeads({ findings: r.outside || [] });
+    const carried = r.carriedFrom?.length ? `, MUST FIX carried from attempt ${r.carriedFrom.join(", ")}` : "";
+    const incomplete = r.incomplete ? `; the chain did not complete (${r.incomplete})` : "";
     rows.push({
       key: r.key,
       verdict: mustFix.length ? "BLOCK" : "PASS",
-      note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX`,
+      note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX${carried}${incomplete}`,
       mustFix,
+      ...(leads.length || r.leads?.length ? { leads: [...leads, ...(r.leads || [])] } : {}),
     });
   }
   // BLOCK only from a completed lens's MUST FIX; a failure alone is
@@ -452,9 +458,9 @@ async function dispatch(key, model, meta = {}) {
     rmSync(lastMsg, { force: true });
     if (!parsed.ok) {
       return { key, ok: false, why: value == null ? `final message is not a review (${parsed.why})` : parsed.why,
-        failure: { class: parsed.class }, leads: salvageLeads(value) };
+        failure: { class: parsed.class }, leads: salvageLeads(value), carried: parsed.carried || [] };
     }
-    return { key, ok: true, result: parsed.review };
+    return { key, ok: true, result: parsed.review, outside: parsed.outside || [] };
   } finally {
     try {
       if (started !== undefined) {
@@ -494,10 +500,27 @@ async function reviewLens(key, signal) {
       if ((cls === "unknown" || cls === "invalid_output") && meta.sessionOutcome) cls = meta.sessionOutcome;
       if (result.failure) result.failure = { ...result.failure, class: cls };
       // A local refusal (an output symlink) is not the model's fault: stop.
-      return { ok: false, class: cls, stop: Boolean(result.local), value: result, meta };
+      return { ok: false, class: cls, stop: Boolean(result.local), value: result, carried: result.carried || [], meta };
     },
   });
-  return r.ok ? r.value : r.last?.value ?? { key, ok: false, why: "cancelled before its first attempt", failure: { class: r.class } };
+  return chainResult(key, r);
+}
+
+/**
+ * A chain's result as dispatch()'s result shape, with carried MUST FIX findings
+ * applied (lens-chain.mjs lensOutcome): a later PASS cannot clear one, and a
+ * chain that never completes still BLOCKs on it, as a review of the carried
+ * findings that says the chain did not complete.
+ */
+function chainResult(key, r) {
+  const o = lensOutcome(r, (v) => v.result.findings);
+  const carried = o.carried.length ? { carriedFrom: [...new Set(o.carried.map((c) => c.attempt))] } : {};
+  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried };
+  if (o.state === "BLOCK") {
+    return { key, ok: true, ...carried, incomplete: r.class, leads: r.last?.value?.leads || [],
+      result: { lens: byKey.get(key).name, summary: `MUST FIX carried from a failed attempt; the chain did not complete (${r.class}).`, findings: o.findings } };
+  }
+  return r.last?.value ?? { key, ok: false, why: "cancelled before its first attempt", failure: { class: r.class } };
 }
 
 // A chain stopped on an exhausted budget or a bad key is fatal (#216 classes,
@@ -505,7 +528,7 @@ async function reviewLens(key, signal) {
 // before their next attempt.
 const pool = createSlotPool({ size: slots.slots, isFatal: isFatalChainError });
 const results = await Promise.all(keys.map((key) => pool.schedule(({ signal }) => reviewLens(key, signal)).catch((e) => {
-  if (e instanceof LensChainError) return e.result.last.value;
+  if (e instanceof LensChainError) return chainResult(key, e.result);
   if (e instanceof SlotsCancelledError) {
     return { key, ok: false, why: e.message, failure: { class: e.cause instanceof LensChainError ? e.cause.failureClass : "unknown" } };
   }

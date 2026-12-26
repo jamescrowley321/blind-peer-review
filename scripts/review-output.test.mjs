@@ -67,7 +67,7 @@ test("a fence marker inside a JSON string is not a fence", () => {
 // ── parse + validate ──
 
 test("parseReviewOutput validates the extracted object against the findings contract", () => {
-  assert.deepEqual(parseReviewOutput(`ok:\n${fence(body)}`, { lens: LENS }), { ok: true, review });
+  assert.deepEqual(parseReviewOutput(`ok:\n${fence(body)}`, { lens: LENS }), { ok: true, review, outside: [] });
   const wrongLens = parseReviewOutput(body, { lens: "Cold Read" });
   assert.equal(wrongLens.ok, false);
   assert.equal(wrongLens.class, "invalid_output");

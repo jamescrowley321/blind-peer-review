@@ -784,14 +784,30 @@ failure classes of the Tooling lane (`scripts/reviewer-failure.cjs`):
 | Provider error (5xx, 400 for a rejected model id, 404 no allowed provider) | `provider_error` | tries the next model |
 | Timed out or killed | `timeout` | tries the next model |
 | Rate-limited | `rate_limit` | tries the next model |
-| Not JSON, several fenced blocks, a schema failure, a finding whose `file:line` is outside the changed lines | `invalid_output` | tries the next model |
+| Not JSON, several fenced blocks, a schema failure, a finding whose `file:line` is outside the changed lines (and no MUST FIX inside them) | `invalid_output` | tries the next model, carrying any MUST FIX inside the change |
 | Failed for a reason the classifier does not recognise | `unknown` | tries the next model |
 | Budget, credits or quota exhausted | `quota` | **stops, and cancels the queued lenses** |
 | Missing or rejected key | `auth` | **stops, and cancels the queued lenses** |
 | pi cannot be started, or a local output path is refused | config | **stops** (a pi that cannot start also cancels the queued lenses) |
 
 The first valid result is final. A valid MUST FIX is never retried in the hope
-that another model returns a PASS. A quota or auth failure would fail the same
+that another model returns a PASS.
+
+**A MUST FIX is never lost to a later attempt.** A MUST FIX at a location
+inside the change, from any attempt, is kept:
+
+- A review whose only fault is a finding outside the changed lines, and that
+  still has a MUST FIX inside them, is a valid BLOCK review of its in-diff
+  findings. The chain stops there. The out-of-diff findings are dropped from it
+  and listed as leads.
+- An attempt that fails for another reason (a schema failure, for example) but
+  holds well-formed MUST FIX findings inside the change carries them forward.
+  **A later PASS cannot clear a carried MUST FIX**: the lens BLOCKs on it. A
+  chain that ends with no valid review at all (exhausted, stopped, cancelled,
+  or fatal) also BLOCKs on a carried MUST FIX, with a note that the chain did
+  not complete. It never reads PASS, or INCOMPLETE with the blocker dropped.
+- With a chain, `run-local.mjs` also writes each attempt's raw output to
+  `<key>.attempt-N.json`, so a later attempt never overwrites an earlier one. A quota or auth failure would fail the same
 way on every model and every lens, so it is fatal for the run's slot pool: the
 lenses still queued never start, and the ones already running stop before their
 next attempt. The lens is FAILED (INCOMPLETE in the summary), never a PASS.
@@ -806,8 +822,10 @@ its outcome.
 **A finding outside the change.** The contract asks for a `file:line` that
 appears in the change. A finding whose path is not in the diff, or whose line no
 hunk of that file shows (added or context lines; old-side lines for a deleted
-file), makes the review `invalid_output`, and the lens moves on. Its findings are
-kept as non-blocking leads. A location that is not `path:line` (for example the
+file; for a hunk that only deletes lines, the new-side line where the removed
+lines were), is outside the change. If the review has no MUST FIX inside the
+change it is `invalid_output` and the lens moves on, its findings kept as
+non-blocking leads; otherwise it is a BLOCK as above. A location that is not `path:line` (for example the
 PR description) is not judged.
 
 **Routing floors apply to every entry.** Each chain entry must be covered by the

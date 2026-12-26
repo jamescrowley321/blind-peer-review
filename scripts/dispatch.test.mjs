@@ -455,8 +455,22 @@ test("executable CLI classifies a failure from stderr and exit fields, never fro
   assert.equal(report.tooling[0].class, "unknown");
 });
 
-test("executable CLI keeps a mis-identified review's findings as non-blocking leads", (t) => {
+test("executable CLI: a mis-identified review is not a review, but its in-diff MUST FIX is carried and blocks (#239)", (t) => {
+  // The review names the wrong lens, so it fails validation and its findings
+  // are never taken as this lens's review. A well-formed MUST FIX inside the
+  // change is still never dropped: the lens BLOCKs on it, noting the chain did
+  // not complete, rather than reading INCOMPLETE with the blocker lost.
   const run = cli(t, { ...clean, lens: "Cold Read", findings: [must] });
+  assert.equal(run.status, 1);
+  const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
+  assert.equal(report.verdict, "BLOCK");
+  assert.equal(report.groups.length, 1);
+  assert.match(report.lenses[0].note, /carried from attempt 1.*did not complete/);
+  assert.match(run.stdout, /^MUST FIX/m);
+});
+
+test("executable CLI: a mis-identified review with no MUST FIX keeps its findings as non-blocking leads", (t) => {
+  const run = cli(t, { ...clean, lens: "Cold Read", findings: [{ ...must, severity: "SHOULD FIX" }] });
   assert.equal(run.status, 1);
   const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
   assert.equal(report.verdict, "INCOMPLETE");

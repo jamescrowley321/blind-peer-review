@@ -25,7 +25,9 @@
 //            a pi binary that cannot be run), optionally as fatal.
 //
 // The first valid result is final. A valid MUST FIX is never retried in the
-// hope of a PASS. Each entry is tried once, in order, and at most
+// hope of a PASS. A MUST FIX inside the change from an attempt that failed for
+// another reason is carried forward: a later PASS cannot clear it, and a chain
+// that never completes still BLOCKs on it (lensOutcome). Each entry is tried once, in order, and at most
 // `maxAttempts` (default 3) attempts run per lens.
 //
 // The whole chain for one lens runs inside ONE slot-pool task (#217):
@@ -124,22 +126,59 @@ export function isFatalChainError(e) {
  */
 export async function runLensChain({ chain, maxAttempts = DEFAULT_MAX_ATTEMPTS, signal, attempt, onAttempt }) {
   const attempts = [];
+  // MUST FIX findings, inside the change, from attempts that failed (#239):
+  // on every result, so no way out of the chain can drop them.
+  const carried = [];
   let last = null;
   const limit = Math.min(chain.length, maxAttempts);
   for (let i = 0; i < limit; i++) {
-    if (signal?.aborted) return { ok: false, class: last?.class ?? "unknown", last, attempts, cancelled: true };
+    if (signal?.aborted) return { ok: false, class: last?.class ?? "unknown", last, attempts, carried, cancelled: true };
     const model = chain[i];
     const r = await attempt(model, i + 1);
     const outcome = r.ok ? "ok" : (FAILURE_CLASSES.includes(r.class) ? r.class : "unknown");
     attempts.push({ model, outcome });
     onAttempt?.({ attempt: i + 1, requestedModel: model, outcome, ...(r.meta || {}) });
-    if (r.ok) return { ok: true, value: r.value, model, attempts };
+    if (r.ok) return { ok: true, value: r.value, model, attempts, carried };
+    for (const f of Array.isArray(r.carried) ? r.carried : []) carried.push({ ...f, attempt: i + 1, model });
     last = { ...r, class: outcome, model };
     if (FATAL_CLASSES.has(outcome) || r.fatal) {
-      const err = new LensChainError({ ok: false, class: outcome, last, attempts, stopped: true });
-      throw err;
+      throw new LensChainError({ ok: false, class: outcome, last, attempts, carried, stopped: true });
     }
-    if (r.stop) return { ok: false, class: outcome, last, attempts, stopped: true };
+    if (r.stop) return { ok: false, class: outcome, last, attempts, carried, stopped: true };
   }
-  return { ok: false, class: last?.class ?? "unknown", last, attempts, exhausted: true };
+  return { ok: false, class: last?.class ?? "unknown", last, attempts, carried, exhausted: true };
+}
+
+const contractFields = (f) => ({ severity: f.severity, location: f.location, detail: f.detail, recommendation: f.recommendation });
+const identity = (f) => JSON.stringify([f.severity, f.location, f.detail, f.recommendation]);
+
+/**
+ * A chain's result as the lens's state, with carried MUST FIX findings applied.
+ *
+ * The rule (#239): a later PASS cannot clear a carried MUST FIX. A completed
+ * chain's findings are its final review's plus every carried MUST FIX it does
+ * not already report; any MUST FIX makes it BLOCK. A chain that ended without
+ * a valid review (exhausted, stopped, cancelled or fatal) but carries a MUST
+ * FIX is BLOCK too, with `incomplete` set, never PASS or a bare FAILED. Only a
+ * chain with nothing carried and no valid review is FAILED.
+ *
+ * @param {object} r  runLensChain's result (or a LensChainError's `result`)
+ * @param {(value: unknown) => object[]} findingsOf  the final value's findings
+ * @returns {{state: "PASS"|"BLOCK"|"FAILED", findings: object[], must: number,
+ *            carried: object[], incomplete: boolean}}
+ */
+export function lensOutcome(r, findingsOf) {
+  const carried = Array.isArray(r?.carried) ? r.carried : [];
+  const own = r?.ok ? [...(findingsOf(r.value) || [])] : [];
+  const seen = new Set(own.map(identity));
+  const extra = [];
+  for (const f of carried) {
+    const c = contractFields(f);
+    if (!seen.has(identity(c))) { seen.add(identity(c)); extra.push(c); }
+  }
+  const findings = [...own, ...extra];
+  const must = findings.filter((f) => f && f.severity === "MUST FIX").length;
+  if (r?.ok) return { state: must ? "BLOCK" : "PASS", findings, must, carried, incomplete: false };
+  if (must) return { state: "BLOCK", findings, must, carried, incomplete: true };
+  return { state: "FAILED", findings: [], must: 0, carried, incomplete: true };
 }

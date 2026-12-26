@@ -514,6 +514,8 @@ in, because the incumbent is the row every decision is measured against.
 
 ## 7. One model per lens, not one model per repo
 
+(Each lens can also name a fallback chain of models instead of one: §10.)
+
 The `review` job is a matrix over lenses and `model:` sits inside it, so each
 lens can run on its own model. The action's `mode: config` resolves it — the
 caller writes inputs, not a script:
@@ -737,17 +739,131 @@ Before you dispatch, price each run with §6's formula,
 current catalogue price. This document does not record `gpt-6.1-sol`'s price.
 
 **Local runs.** `--preset` (or `BPR_PRESET`; `--preset` wins) picks each
-lens's model. `--model` / `MODEL` overrides it for every lens, and the runner
-says so. `--preset` or `--model` with no value, or a blank `BPR_PRESET`, is
-an error. The runner prints each lens's model. Locally, routing floors come
-from `MODELS_CONFIG` only; the preset's own `models_config` is not written into
-the private pi config (#228). Pass it, or your own, as `MODELS_CONFIG`. The
-floor is checked for every model a chosen lens runs, so one lens on an uncovered
-model stops the run before pi starts (unless `ALLOW_UNFLOORED_MODEL=true`). A
-model no lens uses is not checked. With no `MODELS_CONFIG` the runner says the
-requests carry no routing floor.
+lens's model (or chain, §10). `--model` / `MODEL` overrides it for every lens,
+and the runner says so. `--preset` or `--model` with no value, or a blank
+`BPR_PRESET`, is an error. The preset's own routing floors (its
+`models_config`) apply to local runs too: they are written to the run's private
+pi config (#215), never to `~/.pi/agent/models.json`. If `MODELS_CONFIG` is set,
+it wins and the preset's floors are not used. The runner prints each lens's
+model (or chain) and which floors apply. The floor is checked for every model a
+chosen lens runs, every chain entry included, so one lens on an uncovered model
+stops the run before pi starts, exactly as the lens step fails in CI, unless
+`ALLOW_UNFLOORED_MODEL=true`. This holds for an explicit `--model` that
+overrides the preset, too: the preset's floors still apply to it. A model no
+lens uses is not checked. With no preset and no `MODELS_CONFIG` the runner says
+the requests carry no routing floor.
 
-**Format** (for #212 and new presets): `{ name, summary, default_model,
-lens_models: { <lens>: <slug> }, models_config, evidence: { <slug>: { results:
-[paths], zdr } } }`. `evidence.<slug>.zdr` records what is known about that
-model's ZDR and data-policy routing. A file with an unknown key fails validation.
+**Format:** `{ name, summary, default_model, lens_models: { <lens>: <slug> |
+[<slug>, ...] }, models_config, evidence: { <slug>: { results: [paths], zdr }
+} }`. `default_model` may also be a list. A JSON string is one slug and a JSON
+array is a fallback chain (§10); a comma inside a string is an error, so there
+is one way to write a chain in a preset. `evidence.<slug>.zdr` records what is
+known about that model's ZDR and data-policy routing. A file with an unknown key
+fails validation. Every chain entry counts as a model the preset can emit: it
+needs a routing entry, a catalogue entry and evidence for every lens it may
+review, because a fallback reviews the lens as surely as the first model does.
+
+## 10. Fallback chains
+
+A lens can name an ordered list of models instead of one (#212). If the first
+cannot produce a valid review, the lens moves to the next:
+
+```yaml
+lens_models: |
+  cold_read = z-ai/glm-5.2, google/gemini-3.8-flash
+  security  = google/gemini-3.8-flash
+default_model: google/gemini-3.8-flash, deepseek/deepseek-v4-flash
+```
+
+**Syntax.** One list syntax everywhere a model is named as text: slugs
+separated by commas, in order, in `lens_models`, `default_model`, and locally in
+`--model` / `MODEL`. In a preset the same chain is a JSON array (§9). A single
+slug is a chain of one, so every existing config means what it did. A chain has
+at most 5 entries. An empty entry (`a,,b`), a repeated model, or anything that is
+not a model slug (spaces, quotes, `;`) fails the config job, as does an unknown
+lens, before any model is called.
+
+**When the lens moves on, and when it stops.** The decision is keyed on the
+failure classes of the Tooling lane (`scripts/reviewer-failure.cjs`):
+
+| Outcome of an attempt | Class | The lens |
+|---|---|---|
+| A valid review (PASS or MUST FIX) | `ok` | **stops: the result is final** |
+| Provider error (5xx, 400 for a rejected model id, 404 no allowed provider) | `provider_error` | tries the next model |
+| Timed out or killed | `timeout` | tries the next model |
+| Rate-limited | `rate_limit` | tries the next model |
+| Not JSON, several fenced blocks, a schema failure, a finding whose `file:line` is outside the changed lines (and no MUST FIX inside them) | `invalid_output` | tries the next model, carrying any MUST FIX inside the change |
+| Failed for a reason the classifier does not recognise | `unknown` | tries the next model |
+| Budget, credits or quota exhausted | `quota` | **stops, and cancels the queued lenses** |
+| Missing or rejected key | `auth` | **stops, and cancels the queued lenses** |
+| pi cannot be started, or a local output path is refused | config | **stops** (a pi that cannot start also cancels the queued lenses) |
+
+The first valid result is final. A valid MUST FIX is never retried in the hope
+that another model returns a PASS.
+
+**A MUST FIX is never lost to a later attempt.** A MUST FIX at a location
+inside the change, from any attempt, is kept:
+
+- A review whose only fault is a finding outside the changed lines, and that
+  still has a MUST FIX inside them, is a valid BLOCK review of its in-diff
+  findings. The chain stops there. The out-of-diff findings are dropped from it
+  and listed as leads.
+- An attempt that fails for another reason (a schema failure, for example) but
+  holds well-formed MUST FIX findings inside the change carries them forward.
+  **A later PASS cannot clear a carried MUST FIX**: the lens BLOCKs on it. A
+  chain that ends with no valid review at all (exhausted, stopped, cancelled,
+  or fatal) also BLOCKs on a carried MUST FIX, with a note that the chain did
+  not complete. It never reads PASS, or INCOMPLETE with the blocker dropped.
+- With a chain, `run-local.mjs` also writes each attempt's raw output to
+  `<key>.attempt-N.json`, so a later attempt never overwrites an earlier one. A quota or auth failure would fail the same
+way on every model and every lens, so it is fatal for the run's slot pool: the
+lenses still queued never start, and the ones already running stop before their
+next attempt. The lens is FAILED (INCOMPLETE in the summary), never a PASS.
+
+**Bounded.** Each entry is tried once, in order, and at most `--max-attempts`
+(else `BPR_MAX_ATTEMPTS`, else **3**) attempts run per lens. pi's own retries
+stay off (#215), so the chain is the only retry. The whole chain runs inside
+the lens's one model-call slot (#217), so a fallback never jumps the queue. Every
+attempt is a row in the attempt ledger (#213) with the model it asked for and
+its outcome.
+
+**A finding outside the change.** The contract asks for a `file:line` that
+appears in the change. A finding whose path is not in the diff, or whose line no
+hunk of that file shows (added or context lines; old-side lines for a deleted
+file; for a hunk that only deletes lines, the new-side line where the removed
+lines were), is outside the change. If the review has no MUST FIX inside the
+change it is `invalid_output` and the lens moves on, its findings kept as
+non-blocking leads; otherwise it is a BLOCK as above. A location that is not `path:line` (for example the
+PR description) is not judged.
+
+**Routing floors apply to every entry.** Each chain entry must be covered by the
+`models_config` floors, the same rule as §8 for a single model:
+
+- locally, `run-local.mjs` and `dispatch.mjs --reviewer pi` check every model of
+  every selected lens's chain before pi starts, against `MODELS_CONFIG` if set,
+  else (for `run-local.mjs --preset`) the preset's own `models_config` (§9). An uncovered entry fails the run
+  unless `ALLOW_UNFLOORED_MODEL=true`, which turns it into the usual warning;
+- in CI, the `config` job checks every chain entry when it is given
+  `models_config` (or a preset), with the same error and the same
+  `allow_unfloored_model` escape hatch. The lens job checks the model it runs,
+  as before.
+
+**CI runs the first model of each chain, for now.** The matrix entry's `model`
+is the chain's first entry, and `models` carries the whole chain; the config job
+prints a notice when a chain is set. The local runners fall back along it. A CI
+fallback needs more than a loop: the lens job runs pi through
+`shaftoe/pi-coding-agent-action`, a SHA-pinned `uses:` step that a composite
+action cannot repeat in a loop, and its "Parse findings + post review" step
+posts the review in the same step that validates it. The plan:
+
+1. Split `parse-and-post.cjs` into a validate step, which classifies the
+   attempt and posts nothing, and a post step that runs once, for the final
+   attempt.
+2. Unroll a fixed number of attempts (3) as copies of the pi step, each with
+   `if:` on the previous attempt's class, taking its model from a step output
+   computed from the matrix entry's `models`, never from untrusted input in a
+   `run:` line. The provider check runs per attempt.
+3. Write `models.json` once for every chain entry, and record each attempt in
+   the ledger artifact, so the gate can show why a lens fell back.
+
+Until then a chain in CI is a documented first-model run, not a silent one.

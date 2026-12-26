@@ -98,6 +98,7 @@ silent fall back to in-host. To run the dispatcher directly:
 node scripts/scope-diff.mjs [--base <ref>]
 node scripts/dispatch.mjs --reviewer codex --diff .blind-peer-review/out/review-diff.patch --repo .
 node scripts/dispatch.mjs --reviewer pi --model z-ai/glm-5.2 --diff my.patch --repo . --lens security,cold_read
+node scripts/dispatch.mjs --reviewer pi --model "z-ai/glm-5.2,google/gemini-3.8-flash" --diff my.patch --repo .   # fallback chain
 node scripts/dispatch.mjs --print-reviewer --repo .     # which reviewer would run
 ```
 
@@ -112,13 +113,9 @@ than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**, and at
 most 16 (a larger value is refused). Both
 `dispatch.mjs` and `run-local.mjs` print the pool size first
 (`Model-call slots: 3 (default)`). A lens holds its slot until it is finished,
-including any retries or fallbacks, so queued lenses wait rather than being
-overtaken. The pool can cancel the lenses still queued when a call fails with an
-error marked fatal (budget, auth, config): they would report FAILED with the
-cause, and the lenses already running would finish. **Neither runner raises a
-fatal error yet**, so today a quota or auth failure on the first lens still lets
-every queued lens start its call. Classifying provider errors as fatal comes with
-the fallback chain (#212, #216).
+including its whole fallback chain, so queued lenses wait rather than being
+overtaken. A chain that stops on budget, auth or a pi that cannot start is fatal
+and cancels the lenses still queued; they report FAILED with the cause, and the lenses already running finish.
 The pool size changes only how many run at once, never what a lens returns or
 the verdict; `run-local.mjs` still prints its transcript lens by lens, in order.
 
@@ -163,6 +160,37 @@ applies to `dispatch.mjs --reviewer pi`.
 
 Lenses run in parallel through the same [model-call slots](#model-call-slots)
 (`--slots`, `BPR_SLOTS`, default 3); `--slots 1` reviews one lens at a time.
+
+With `--preset <name>` (or `BPR_PRESET`), each lens runs the preset's models,
+and the preset's routing floors are written to the run's private pi config. A
+`MODELS_CONFIG` you set replaces them.
+
+### Fallback chains
+
+`--model` / `MODEL` (and a preset's `lens_models`) may list several models,
+comma-separated, in order:
+
+```
+MODEL="z-ai/glm-5.2, google/gemini-3.8-flash" node scripts/run-local.mjs
+node scripts/run-local.mjs --model "a/b, c/d" --max-attempts 2
+```
+
+If a model returns a provider error, times out, is rate-limited, or prints
+something that is not a valid review (not JSON, a schema failure, a finding
+whose `file:line` is outside the changed lines), the lens moves to the next
+model. An exhausted budget or a bad key stops the lens and cancels the lenses
+still queued. The first valid review is final; a valid MUST FIX is never
+retried. At most `--max-attempts` (else `BPR_MAX_ATTEMPTS`, else 3) attempts run
+per lens, all inside the lens's one slot. Each attempt is printed
+(`! attempt 1/2 bad/model: exit 1, provider_error`) and is a row in the attempt
+ledger. Every model of every chain is checked against the routing floors before
+pi starts. `dispatch.mjs` takes the same chain in `--model` and the same
+`--max-attempts`. The full rules are in
+[model-selection.md §10](model-selection.md#10-fallback-chains).
+
+The output parser accepts bare JSON, one fenced block, or prose around exactly
+one fenced JSON block (#230); two or more fenced blocks are rejected rather than
+guessed between, and count as `invalid_output`.
 
 > The local pi runner has offline CLI regression coverage using a stub provider.
 > Live provider behavior still depends on the installed pi CLI and model.

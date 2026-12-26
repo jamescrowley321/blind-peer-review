@@ -222,6 +222,10 @@ test("an absolute or Windows location is read against the repo root, else matche
   assert.deepEqual(findingsOutsideDiff([f("/home/me/repo/src/add.js:1")], changed), [], "no root: the suffix at a / boundary");
   assert.deepEqual(findingsOutsideDiff([f("C:\\work\\repo\\src\\add.js:1:3")], changed, { root: "C:\\work\\repo" }), []);
   assert.deepEqual(findingsOutsideDiff([f("C:\\work\\repo\\src\\add.js:1")], changed), []);
+  // A root spelled in another case is not stripped, and the / boundary still places it.
+  const caseChanged = changedLines(["--- a/Src/add.js", "+++ b/Src/add.js", "@@ -1,1 +1,1 @@", "-a", "+b", ""].join("\n"));
+  assert.deepEqual(findingsOutsideDiff([f("c:\\Work\\Repo\\Src\\add.js:1")], caseChanged, { root: "C:\\work\\repo" }), []);
+  assert.deepEqual(findingsOutsideDiff([f("c:\\Work\\Repo\\Src\\other.js:1")], caseChanged, { root: "C:\\work\\repo" }).map((x) => x.index), [0]);
   // A boundary, not a substring: xsrc/add.js is another file.
   assert.deepEqual(findingsOutsideDiff([f("/home/me/repo/xsrc/add.js:1"), f("/home/me/repo/src/add.js:5")], changed).map((x) => x.index), [0, 1]);
 });
@@ -238,6 +242,12 @@ test("git's quoted paths are unquoted, in diff headers and in locations", () => 
   assert.deepEqual(changed.get('tab\tq"x.js'), [[1, 1]]);
   const f = (location) => ({ severity: "NITPICK", location, detail: "d", recommendation: "r" });
   assert.deepEqual(findingsOutsideDiff([f("sp ace.js:1"), f('"b/sp ace.js":1'), f("café.js:1"), f('"caf\\303\\251.js":1'), f('"a/caf\\303\\251.js":1:2')], changed), []);
+});
+
+test("a top-level directory named 1 or 2 is not taken for a git prefix", () => {
+  // As with --no-prefix: only git's a/ b/ and mnemonic c/ i/ w/ o/ are prefixes.
+  const changed = changedLines(["--- 1/x.js", "+++ 1/x.js", "@@ -1,1 +1,1 @@", "-a", "+b", ""].join("\n"));
+  assert.deepEqual([...changed.keys()], ["1/x.js"]);
 });
 
 test("diff.mnemonicPrefix headers (c/, i/, w/, o/) are read like a/ and b/", () => {

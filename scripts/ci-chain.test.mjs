@@ -340,6 +340,15 @@ describe("posting the final outcome (runChainPost)", () => {
     assert.doesNotMatch(core.failed, /Re-run this job to retry/);
   });
 
+  test("a carried MUST FIX outside the PR's files is posted with exactly one [UNVERIFIED LOCATION] mark", async () => {
+    const { calls } = await post([
+      rec(1, "m/one", { env: envFor(schemaFail(must("src/other.js:99"))), sessionText: session() }),
+      rec(2, "m/two", { env: envFor(review([])) }),
+    ], { chain: ["m/one", "m/two"] });
+    const [posted] = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
+    assert.equal(posted.detail, "[UNVERIFIED LOCATION: outside-changed-lines] a real bug");
+  });
+
   test("a routing floor the provider check could not verify does not advise a re-run (#252 review)", async () => {
     const { core, calls } = await post([rec(1, "m/one", { probeClass: "provider_error", probeKind: "routing", env: envFor("") })], { chain: ["m/one"] });
     assert.equal(calls.createReview.length, 0);

@@ -119,8 +119,8 @@ export function changedLines(diffText) {
 }
 
 // git's diff prefixes: a/ and b/, or with diff.mnemonicPrefix c/ (commit),
-// i/ (index), w/ (worktree), o/ (object), and 1/ 2/ for --no-index.
-const PREFIX = /^[abciow12]\//;
+// i/ (index), w/ (worktree), o/ (object).
+const PREFIX = /^[abciow]\//;
 const stripPrefix = (p) => p.replace(PREFIX, "");
 
 /**
@@ -161,11 +161,11 @@ function rangesFor(rawPath, changed, root) {
   // A backslash is a separator only in a location that is not git-quoted:
   // the quoted form has already turned its escapes into text.
   if (!rawPath.trim().startsWith('"')) p = slashes(p);
+  // Under the root: made relative. Anything else absolute (another spelling
+  // of the root, a Windows drive in another case) is matched on a / boundary below.
   if (root) {
     const r = slashes(root).replace(/\/+$/, "");
-    const caseless = /^[A-Za-z]:\//.test(r);
-    const head = p.slice(0, r.length + 1);
-    if (caseless ? head.toLowerCase() === `${r}/`.toLowerCase() : head === `${r}/`) p = p.slice(r.length + 1);
+    if (p.startsWith(`${r}/`)) p = p.slice(r.length + 1);
   }
   while (p.startsWith("./")) p = p.slice(2);
   for (const key of [p, stripPrefix(p)]) if (changed.has(key)) return changed.get(key);

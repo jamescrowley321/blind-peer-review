@@ -88,7 +88,10 @@ async function inspectLocations({ github, owner, repo, headSha, files, findings 
 // keeps its severity (#201) and its detail says why. CI's post step (#206) and
 // the local runners (a location outside the changed lines) use the same mark,
 // which the combined report lists as an evidence gap.
+// Marked once: a finding already marked (a carried MUST FIX the chain marked
+// outside the change, then checked again by the post step) keeps its mark.
 function markUnverifiedLocation(finding, reason) {
+  if (/^\[UNVERIFIED LOCATION: /.test(String(finding.detail ?? ""))) return finding;
   return { ...finding, detail: `[UNVERIFIED LOCATION: ${reason}] ${finding.detail}` };
 }
 

@@ -89,7 +89,11 @@ export function readUserFloors(path, { uid = process.getuid?.(), home, platform 
   }
   try { validateModelsConfig(raw); }
   catch (e) { throw new Error(`routing floors file ${path}: ${e.message}`); }
-  return { path, target, raw, warnings: parentWarnings(path, home) };
+  const warnings = platform === "win32"
+    ? [`routing floors file ${path}: its write permissions were not checked (Windows; ACLs are not read). ` +
+        `Make sure only you can write it: anyone who can could weaken your routing floors.`]
+    : parentWarnings(path, home);
+  return { path, target, raw, warnings };
 }
 
 /**

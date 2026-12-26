@@ -202,7 +202,8 @@ the reason, if the file:
 
 On Windows the mode and owner checks are skipped. `fstat` reports every file
 there as 0666 and there is no POSIX owner, so those checks would refuse every
-file. ACLs are not read, so keep the file where only you can write it.
+file. ACLs are not read either, so each run warns that the file's write
+permissions were not checked: keep it where only you can write it.
 
 A directory above the file, up to `$HOME`, that is world-writable gets a
 warning, not a failure: anyone who can write it could delete the file, and a

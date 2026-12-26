@@ -108,7 +108,10 @@ test("an invalid MODELS_CONFIG fails resolveFloors, naming MODELS_CONFIG", () =>
 test("on win32 the mode and owner checks are skipped: fstat reports 0666 there", (t) => {
   const { file } = fakeHome(t, USER_FLOORS, 0o666);
   assert.throws(() => readUserFloors(file, { platform: "linux" }), /group- or world-writable/);
-  assert.equal(readUserFloors(file, { platform: "win32", uid: 12345 }).raw, USER_FLOORS);
+  const win = readUserFloors(file, { platform: "win32", uid: 12345 });
+  assert.equal(win.raw, USER_FLOORS);
+  assert.ok(win.warnings.some((w) => w.includes(file) && /write permissions were not checked/.test(w)), win.warnings.join("\n"));
+  assert.ok(!readUserFloors(fakeHome(t, USER_FLOORS).file, { platform: "linux" }).warnings.some((w) => /not checked/.test(w)));
   // The content is still validated there.
   const bad = fakeHome(t, "{ nope", 0o666);
   assert.throws(() => readUserFloors(bad.file, { platform: "win32" }), /not valid JSON/);

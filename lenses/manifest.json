@@ -58,6 +58,54 @@
       "activation": "llm-surface",
       "default_enabled": true,
       "summary": "OWASP GenAI LLM Top 10 2026 and Agentic Top 10 2026, cited by ID; self-skips when no LLM/AI surface."
+    },
+    {
+      "key": "decision_consistency",
+      "name": "Decision Consistency",
+      "mode": "documents",
+      "activation": "documents",
+      "default_enabled": false,
+      "summary": "Contradicts or silently replaces an accepted decision."
+    },
+    {
+      "key": "terms",
+      "name": "Terms",
+      "mode": "documents",
+      "activation": "documents",
+      "default_enabled": false,
+      "summary": "A term used differently from its definition, or a name reused with a new meaning."
+    },
+    {
+      "key": "requirements_quality",
+      "name": "Requirements Quality",
+      "mode": "documents",
+      "activation": "documents",
+      "default_enabled": false,
+      "summary": "Each requirement testable, owned and scoped."
+    },
+    {
+      "key": "evidence",
+      "name": "Evidence",
+      "mode": "documents",
+      "activation": "documents",
+      "default_enabled": false,
+      "summary": "Factual claims carry a source; until source context (#237) it reports cannot-check leads, not guesses."
+    },
+    {
+      "key": "plain_language",
+      "name": "Plain Language",
+      "mode": "documents",
+      "activation": "documents",
+      "default_enabled": false,
+      "summary": "The intended reader can act on the text."
+    },
+    {
+      "key": "existing_work",
+      "name": "Existing Work",
+      "mode": "documents",
+      "activation": "documents",
+      "default_enabled": false,
+      "summary": "Extends, replaces or ignores something that already exists; until repo context (#234) it reports cannot-check leads, not guesses."
     }
   ]
 }

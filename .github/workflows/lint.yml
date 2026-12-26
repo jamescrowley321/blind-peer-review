@@ -56,6 +56,13 @@ jobs:
             "scripts/compose-prompt.cjs",
             "scripts/parse-and-post.cjs",
             "scripts/check-example.mjs",
+            "scripts/review-mode.cjs",
+            "scripts/review-mode.test.mjs",
+            "scripts/doc-sections.cjs",
+            "scripts/doc-sections.test.mjs",
+            "scripts/document-review.mjs",
+            "scripts/document-review.test.mjs",
+            "docs/document-review.md",
             "scripts/citations.cjs",
             "scripts/local-evidence.mjs",
             "scripts/local-evidence.test.mjs",
@@ -355,6 +362,19 @@ jobs:
 
       - name: Unit-test local diff scope (branch, working edits, untracked files)
         run: node --test scripts/scope-diff.test.mjs
+
+      # Document review mode (#233): the Markdown section splitter, code vs
+      # document mode selection and the strict documents config, and both local
+      # runners end to end with stub reviewers. Includes the proof that a code
+      # diff's prompts and lens set are unchanged. No model calls.
+      - name: Syntax-check the document review modules
+        run: |
+          node --check scripts/review-mode.cjs
+          node --check scripts/doc-sections.cjs
+          node --check scripts/document-review.mjs
+
+      - name: Unit-test document review mode (splitter, mode selection, config, runners)
+        run: node --test scripts/doc-sections.test.mjs scripts/review-mode.test.mjs scripts/document-review.test.mjs
 
       # The optional local evidence bridge (local-evidence/, Python). A stub uv
       # stands in for the package: no Python, torch or model weights here. The

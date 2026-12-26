@@ -31,6 +31,8 @@ import { validateModelsConfig, complianceFloorGap, floorModelIds } from "./model
 
 const ROOT = join(import.meta.dirname, "..");
 const NAMES = readRegistry(ROOT);
+const DOCUMENT_LENSES = new Set(JSON.parse(readFileSync(join(ROOT, "lenses", "manifest.json"), "utf8")).lenses.filter((l) => l.mode === "documents").map((l) => l.key));
+const CODE_NAMES = Object.fromEntries(Object.entries(NAMES).filter(([k]) => !DOCUMENT_LENSES.has(k)));
 const CATALOGUE = loadCatalogue(ROOT);
 const SHIPPED = listPresets(ROOT);
 
@@ -92,9 +94,12 @@ for (const name of SHIPPED) {
     for (const m of presetModelIds(p)) assert.ok(CATALOGUE.has(m), `${m} is not in pi-openrouter-limits.json`);
   });
 
-  test(`${name}: every model is backed by eval results for every lens it runs`, () => {
+  test(`${name}: every model is backed by eval results for every code lens it runs`, () => {
+    // Document lenses (#233) have fixtures but no scored run yet: a preset
+    // routes them to its default_model unmeasured, and docs/document-review.md
+    // says so. They are held out here rather than given invented evidence.
     const p = readPreset(name, ROOT);
-    assert.deepEqual(checkEvidence(p, { names: NAMES, root: ROOT }), []);
+    assert.deepEqual(checkEvidence(p, { names: CODE_NAMES, root: ROOT }), []);
   });
 }
 

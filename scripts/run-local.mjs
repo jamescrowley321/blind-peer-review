@@ -14,6 +14,7 @@
 //   node scripts/run-local.mjs --preset budget      # or BPR_PRESET=budget; per-lens models from presets/
 //   node scripts/run-local.mjs --slots 1           # at most 1 model call at a time
 //   node scripts/run-local.mjs --private-diagnostics   # raw reviewer output to this terminal only
+//   node scripts/run-local.mjs --mode documents    # or code; default auto (docs/document-review.md)
 //
 // Lenses run in parallel through one pool of model-call slots: at most N pi
 // processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
@@ -37,7 +38,8 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses, reviewError, piIsolationArgs } from "./dispatch.mjs";
+import { chooseLenses, reviewError, piIsolationArgs, readConfig } from "./dispatch.mjs";
+import { planReview, documentsFromConfig, repoReader } from "./document-review.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -96,6 +98,7 @@ if (process.env.BPR_PRESET !== undefined && process.env.BPR_PRESET !== "" && !PR
 }
 let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
+let modeFlag; // --mode: auto (default) | code | documents
 // Raw reviewer output is printed to this terminal only, never into a report.
 let privateDiagnostics = false;
 const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
@@ -135,6 +138,10 @@ for (let i = 0; i < argv.length; i++) {
     if (slotsFlag === undefined) { console.error("error: --slots requires a value"); process.exit(2); }
   }
   else if (a === "--private-diagnostics") privateDiagnostics = true;
+  else if (a === "--mode") {
+    modeFlag = argv[++i];
+    if (modeFlag === undefined) { console.error("error: --mode requires a value"); process.exit(2); }
+  }
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
 }
@@ -174,6 +181,19 @@ try {
 }
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
+
+// Code or document review (#233). Code mode returns the lens set chosen above
+// and no preamble, so a code review is unchanged.
+let plan;
+try {
+  plan = planReview({
+    diff, manifest, modeFlag, lensArg: lensOverride?.join(",") ?? null, chooseLenses,
+    documents: documentsFromConfig(readConfig(join(repo, ".blind-peer-review/config.json")), manifest),
+    readFile: repoReader(repo), outDir: OUT,
+  });
+} catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
+lenses = plan.lenses;
+if (plan.mode === "documents") console.log(`Review mode: documents (${plan.selection.reason}); sections in ${plan.sectionsPath}`);
 
 const attempts = new Map(); // key -> { elapsedMs, usage } for the attempt ledger (#213)
 
@@ -294,6 +314,7 @@ async function reviewLens(key, log) {
     `\`${patch}\` (a \`git diff\`). Read that file instead of calling any GitHub tool.`,
     "Read surrounding source files on disk to confirm findings. Do NOT modify files.",
     "",
+    ...(plan.prefixFor(key) ? [plan.prefixFor(key), ""] : []),
     persona,
     "",
     contractText,

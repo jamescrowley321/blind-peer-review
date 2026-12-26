@@ -68,6 +68,9 @@ import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
+import ledgerTools from "./attempt-ledger.cjs";
+const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
+
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
 const ROOT = resolve(HERE, "..");
@@ -167,8 +170,19 @@ export const PI_ISOLATION_ARGS = Object.freeze([
   "--tools", "read,grep,find,ls",
 ]);
 
+/**
+ * PI_ISOLATION_ARGS, with the session persisted only into `sessionDir` when one
+ * is given (a private 0700 temp dir outside the repo that the caller removes,
+ * where the attempt ledger reads served model and cost, #213). Every other
+ * isolation flag is unchanged.
+ */
+export function piIsolationArgs(sessionDir) {
+  if (!sessionDir) return [...PI_ISOLATION_ARGS];
+  return PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f]));
+}
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
-export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg }) {
+export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir }) {
   if (reviewer === "codex") {
     return ["codex", [
       "exec",
@@ -183,7 +197,11 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   if (reviewer === "pi") {
     // Read-only tools and nothing from the repo's own agent setup: no context
     // files, skills, extensions or MCP servers — the diff is the only input.
-    return ["pi", ["-p", ...PI_ISOLATION_ARGS, ...(model ? ["--model", model] : [])]];
+    // With a sessionDir (a private temp dir outside the repo, which the caller
+    // removes) pi persists the
+    // session there, which is where the attempt ledger reads the served model
+    // and cost (#213); without one, nothing is persisted.
+    return ["pi", ["-p", ...piIsolationArgs(sessionDir), ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -395,19 +413,27 @@ function prompt(key) {
   ].join("\n");
 }
 
+// key -> { elapsedMs, usage } for the attempt ledger (#213).
+const attempts = new Map();
+
 async function dispatch(key) {
-  let privateOut, lastMsg;
+  let privateOut, lastMsg, sessionDir, started;
   try {
     prepareOutput(join(outDir, `${key}.json`));
     rmSync(join(outDir, `${key}.json`), { force: true });
     privateOut = mkdtempSync(join(outDir, ".reviewer-output-"));
     lastMsg = join(privateOut, "last.json");
   } catch (e) { return { key, ok: false, why: e.message, local: true }; }
+  // pi's session goes to a private 0700 temp dir outside the repo: lenses run
+  // in parallel with read tools rooted at the repo, so a transcript under
+  // outDir could be read by another lens. Null means no session is kept.
+  if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
   try {
-    const [bin, args] = reviewerArgv(reviewer, { schemaPath, lastMsg });
+    const [bin, args] = reviewerArgv(reviewer, { schemaPath, lastMsg, sessionDir });
     let stdout;
     try {
       const input = prompt(key);
+      started = performance.now();
       const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
       child.child.stdin.end(input);
       ({ stdout } = await child);
@@ -436,7 +462,18 @@ async function dispatch(key) {
     if (why) return { key, ok: false, why, failure: { class: "invalid_output" }, leads: salvageLeads(parsed) };
     return { key, ok: true, result: parsed };
   } finally {
-    rmSync(privateOut, { recursive: true, force: true });
+    try {
+      if (started !== undefined) {
+        const elapsedMs = performance.now() - started;
+        let usage;
+        // Display only: a session that cannot be read is unknown fields, never a lens failure.
+        try { usage = usageFromPiSession(sessionDir ? readPiSessionDir(sessionDir)?.text : ""); } catch { usage = usageFromPiSession(""); }
+        attempts.set(key, { elapsedMs, usage });
+      }
+    } finally {
+      removeSessionDir(sessionDir, (m) => console.error(`dispatch: warning: ${m}`));
+      rmSync(privateOut, { recursive: true, force: true });
+    }
   }
 }
 
@@ -452,10 +489,15 @@ const results = await Promise.all(keys.map((key) => pool.schedule(() => dispatch
 }))));
 
 const { verdict, passed, rows } = adjudicate(results);
+const ledger = createLedger();
+for (const r of rows) {
+  if (attempts.has(r.key)) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, requestedModel: reviewer.model,
+    ...attempts.get(r.key), outcome: r.verdict === "FAILED" ? r.failure?.class || "unknown" : "ok" });
+}
 try {
   const byResult = new Map(results.map((r) => [r.key, r]));
   writeLocalReport(outDir, rows.map(({ diagnostic, ...r }) => ({ ...r, name: byKey.get(r.key).name,
-    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict);
+    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts() });
 } catch (e) {
   console.error(`dispatch: warning: combined report could not be written: ${e.message}`);
 }
@@ -472,6 +514,7 @@ for (const r of rows) {
   }
 }
 
+for (const line of ledgerLines(ledger.attempts())) console.log(line);
 console.log(`Verdict: ${verdict}`);
 console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family.`);
 console.log(`Per-lens objects and combined review-summary.md in ${outDir}/`);

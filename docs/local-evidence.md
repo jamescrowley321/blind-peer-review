@@ -6,10 +6,11 @@ involved. It lives in [`local-evidence/`](../local-evidence/), a self-contained
 Python package managed with [uv](https://docs.astral.sh/uv/). Node talks to it
 through [`scripts/local-evidence.mjs`](../scripts/local-evidence.mjs).
 
-It is **optional**. Reviews run without it. When it is missing, the bridge
-returns `{ available: false, reason }` and the caller prints a visible note,
-for example *"Local evidence scoring skipped: local evidence package not
-installed …"*, instead of failing.
+It is **optional**, and no review flow calls it yet: claim checking (#233 /
+#237) is where it will be wired in. When it is missing, the bridge returns
+`{ available: false, reason }` and `skipNote()` gives the line a caller should
+print, for example *"Local evidence scoring skipped: local evidence package
+not installed …"*, so a caller can carry on instead of failing.
 
 It is **advisory**. See [What the scores mean](#what-the-scores-mean-and-dont).
 
@@ -64,27 +65,43 @@ volume. They are never written inside the repository.
 2. calls `huggingface_hub.snapshot_download(repo_id, revision=<sha>,
    allow_patterns=<exact file list>)`, so only those files at that commit are
    fetched;
-3. checks the sha256 of every file against the manifest, and deletes the file
+3. removes anything in the model directory the manifest doesn't list (apart
+   from `huggingface_hub`'s own `.cache/huggingface/` bookkeeping), unlinking
+   symlinks rather than following them;
+4. checks the sha256 of every file against the manifest, and deletes the file
    and fails if one doesn't match;
-4. only then writes a completion marker.
+5. only then writes a completion marker.
 
 Every other command is offline, in three layers:
 
 - **Environment.** The CLI sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`,
   `HF_DATASETS_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1` and
   `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` before importing any Hugging Face library.
-- **Loading.** Every file is re-hashed before each load. A file changed after
-  `setup`, for example in a shared `LOCAL_EVIDENCE_HOME`, is refused with exit
-  3 and `models_corrupt`, which costs about 0.7 s for the 715 MB NLI weights.
+- **Loading.** Every file is re-hashed before each load, and the whole model
+  directory is listed. A file changed after `setup`, or any file, directory or
+  symlink the manifest doesn't list (an index file, a `generation_config.json`,
+  a stray `.bin`), for example in a shared `LOCAL_EVIDENCE_HOME`, is refused
+  with exit 3 and `models_corrupt`, as is a symlink anywhere below
+  `LOCAL_EVIDENCE_HOME` on the way to a model directory (`setup` refuses those
+  too, so its cleanup can't be pointed elsewhere). A directory that can be
+  entered but not listed counts as unreadable. The check runs before each load,
+  so it is point-in-time: it doesn't stop a writer who swaps a file between
+  the check and the read. `status` checks presence, readability and unlisted
+  files, but doesn't re-hash. Re-hashing costs about 0.7 s for the 715 MB
+  NLI weights.
   Models then load with `local_files_only=True`, `use_safetensors=True` and
   `trust_remote_code=False`, from the pinned directory only. The NLI model's
   `id2label` must match the manifest's label order exactly, so swapped ids
   can't turn every entailment into a contradiction.
-- **Socket guard.** Outbound `connect`, `create_connection` and `getaddrinfo`
-  raise `NetworkBlocked` in-process. Anything that still tries to reach the
-  network fails loudly instead of downloading quietly.
+- **Socket guard.** `connect`, `connect_ex`, `sendto` and `sendmsg` on any
+  non-`AF_UNIX` socket (so TCP and UDP, connected or not), `create_connection`,
+  and every resolver call (`getaddrinfo`, `gethostbyname`, `gethostbyname_ex`,
+  `gethostbyaddr`, `getnameinfo`) raise `NetworkBlocked` in-process. It is a
+  backstop that patches the `socket` module, not a sandbox: code that calls
+  into C directly isn't covered.
 
-If weights are missing or incomplete, the command exits 3 with
+If weights are missing, incomplete or unreadable (including a completion
+marker that isn't a JSON object), the command exits 3 with
 `{"error": {"code": "models_missing", "message": "… Run `cd local-evidence &&
 uv run --frozen local-evidence setup` …"}}`. It never fetches them itself.
 
@@ -192,7 +209,7 @@ across windows:
    window is split by tokens.
 2. The cross-encoder reranker scores every window for relevance to the claim.
 3. NLI scores the three most relevant windows. The reported `label`, `scores`
-   and `evidence_span` (character offsets into the passage) come from the
+   and `evidence_span` (`[start, end)` offsets into the passage) come from the
    **most relevant** window. All three are listed under `considered`, so a
    disagreement between windows is visible.
 
@@ -250,6 +267,16 @@ They **never block, and never clear, a finding**:
   must decide using a reviewer and verifier that quote the source. Local
   scores only choose which passages those reviewers see first, and the report
   says when local scoring was skipped.
+
+### Span units
+
+The CLI reports `evidence_span` and `considered[].span` in Unicode **code
+points** (Python `str` indices) and says so with `"span_units": "codepoints"`.
+JavaScript strings index by UTF-16 code unit, so every emoji or other astral
+character before a span would shift it. The Node bridge converts every span
+to UTF-16 code units against the passages it sent and sets
+`"span_units": "utf16"`, so `passage.slice(...evidence_span)` is the window.
+A span that doesn't fit its passage, or unknown units, is `malformed_output`.
 
 ## Node API (for callers)
 

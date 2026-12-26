@@ -3,6 +3,7 @@
 // into the findings ledger, and link each finding to a git outcome.
 //
 //   node evals/insights/ledger-github.mjs --harvest <dir> --out <new-dir> --repo-owner <owner> [--cache <dir>] [--no-git]
+//        [--trusted-authors login1,login2]
 //
 // Outcome per finding (evidence, not ground truth):
 //   changed    the flagged lines (±WINDOW) changed between the reviewed head and
@@ -11,12 +12,15 @@
 //   untouched  the file did not change after the review.
 //   reraised   the same lens raised a matching finding in a later round.
 //   final_unaddressed  raised on the PR's final head; nothing followed it.
-//   unknown    no reviewed SHA, no location, the compare failed, or the
-//              commit list was truncated (final head not known).
+//   unknown    no reviewed SHA, no location, the compare failed, the
+//              commit list was truncated (final head not known), or the
+//              compare hit GitHub's 300-file / 250-commit cap (compare_truncated).
+// --trusted-authors keeps only outputs from the listed logins plus the CI bots
+// (TRUSTED_BOTS); the count of dropped outputs is printed.
 // A round whose compare range contains a merge commit is flagged merge_in_range.
 // Compare results are cached under <out>/compare-cache so reruns are free.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 
@@ -208,28 +212,90 @@ export function outcomeFor(finding, compare) {
   return oldRanges(hit.patch).some(([a, b]) => line >= a - WINDOW && line <= b + WINDOW) ? "changed" : "file_only";
 }
 
-function compareFiles(repo, base, head, cacheDir) {
-  const path = join(cacheDir, `${repo.replace("/", "__")}__${base.slice(0, 12)}__${head.slice(0, 12)}.json`);
-  if (existsSync(path)) {
+// GitHub's compare API lists at most 300 files and 250 commits, unpaginated.
+export const COMPARE_FILE_CAP = 300;
+
+/**
+ * A compare that hit a cap: a flagged file past it would read as `untouched`,
+ * and a merge commit past it would hide from merge_in_range. Older cache
+ * entries are a bare file list, so their length is the only evidence.
+ */
+export function compareTruncated(cmp) {
+  if (!cmp) return false;
+  const files = Array.isArray(cmp) ? cmp : cmp.files ?? [];
+  if (cmp.truncated || files.length >= COMPARE_FILE_CAP) return true;
+  return Number.isFinite(cmp.totalCommits) && Number.isFinite(cmp.commits) && cmp.commits < cmp.totalCommits;
+}
+
+const COMPARE_JQ = "{files: [.files[] | {filename, previous_filename, patch}], merged: any(.commits[]; (.parents | length) > 1), commits: (.commits | length), totalCommits: .total_commits}";
+const ghCompare = (repo, base, head) => execFileSync("gh", ["api", `repos/${repo}/compare/${base}...${head}`, "--jq", COMPARE_JQ], { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "ignore"] });
+
+/** A cache entry, or null when it is missing or unreadable (a torn write is a miss, not a crash). */
+function readCache(path) {
+  if (!existsSync(path)) return null;
+  try {
     const cached = JSON.parse(readFileSync(path, "utf8"));
-    if (cached) return cached;
+    return cached && typeof cached === "object" ? cached : null;
+  } catch {
+    return null;
   }
+}
+
+/**
+ * Files changed between two SHAs, cached by SHA pair (compares are immutable).
+ * `run` is the gh call, injectable for tests. A failure is never cached; a
+ * success is written to a temp file and renamed, so an interrupted run cannot
+ * leave a half-written entry behind.
+ */
+export function compareFiles(repo, base, head, cacheDir, { run = ghCompare } = {}) {
+  const path = join(cacheDir, `${repo.replace("/", "__")}__${base.slice(0, 12)}__${head.slice(0, 12)}.json`);
+  const cached = readCache(path);
+  if (cached) return cached;
   let files = null;
   try {
     // `merged`: a merge commit in the range means files from the base branch
     // can show up as changed, so outcomes for that round are flagged.
-    const raw = execFileSync("gh", ["api", `repos/${repo}/compare/${base}...${head}`, "--jq", "{files: [.files[] | {filename, previous_filename, patch}], merged: any(.commits[]; (.parents | length) > 1)}"], { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "ignore"] });
-    files = JSON.parse(raw);
+    files = JSON.parse(run(repo, base, head));
+    if (!files || typeof files !== "object") return null;
   } catch {
     return null; // transient (network, rate limit) or gone (force-pushed SHA): never cache a failure
   }
-  writeFileSync(path, JSON.stringify(files));
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(files));
+  renameSync(tmp, path);
   return files;
 }
 
-export function snapshotRows(snapshot, { repo, compare = () => null }) {
+// CI pipelines post as these apps; the corpus format detectors already require them.
+export const TRUSTED_BOTS = ["github-actions", "claude"];
+const login = (author) => String(author ?? "").replace(/\[bot\]$/, "").toLowerCase();
+
+/** `--trusted-authors a,b` → Set of lowercased logins; null when the flag is absent. */
+export function parseTrustedAuthors(value) {
+  if (value == null) return null;
+  const names = String(value).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!names.length) throw new Error("--trusted-authors needs at least one login");
+  return new Set(names);
+}
+
+/**
+ * With `trustedAuthors`, only outputs posted by a listed login or a CI bot
+ * count: anyone can comment on a public PR, and a fake findings list or
+ * verdict table would otherwise feed the metrics that decide lens demotion.
+ * Without it every output counts (the historical behaviour).
+ */
+export function snapshotRows(snapshot, { repo, compare = () => null, trustedAuthors = null }) {
   const rows = [];
   const runs = [];
+  let untrustedOutputs = 0;
+  if (trustedAuthors) {
+    const ok = (o) => TRUSTED_BOTS.includes(login(o.author)) || trustedAuthors.has(login(o.author));
+    snapshot = { ...snapshot, rounds: snapshot.rounds.map((r) => {
+      const outputs = r.outputs.filter(ok);
+      untrustedOutputs += r.outputs.length - outputs.length;
+      return { ...r, outputs };
+    }) };
+  }
   // The harvest fetches at most 100 commits; past that the last one is not the head.
   const finalHead = snapshot.flags?.includes("commits_truncated") ? null : snapshot.commits?.at(-1) ?? null;
   const rounds = [...snapshot.rounds].sort((a, b) => String(a.reviewedAt).localeCompare(String(b.reviewedAt)));
@@ -238,8 +304,10 @@ export function snapshotRows(snapshot, { repo, compare = () => null }) {
     // [] = reviewed the final head (nothing followed); null = can't tell (no SHA).
     const cmp = !round.headSha || !finalHead ? null : round.headSha === finalHead ? [] : compare(repo, round.headSha, finalHead);
     // Older cache entries are a bare file list; newer ones also say whether the range has a merge.
-    const files = Array.isArray(cmp) || cmp === null ? cmp : cmp.files;
-    const flags = [...(round.flags ?? []), ...(cmp?.merged ? ["merge_in_range"] : [])];
+    // A capped compare can't say a file was untouched: the whole round is unknown.
+    const truncated = compareTruncated(cmp);
+    const files = truncated ? null : Array.isArray(cmp) || cmp === null ? cmp : cmp.files;
+    const flags = [...(round.flags ?? []), ...(cmp?.merged ? ["merge_in_range"] : []), ...(truncated ? ["compare_truncated"] : [])];
     for (const o of round.outputs) {
       const footer = o.kind !== "inline" ? parseFooter(o.body) : null;
       if (footer) runs.push({ source: "github", repo, pr: snapshot.number, round: i, lens: canonicalLens(o.lens), ...footer, at: o.createdAt });
@@ -265,7 +333,7 @@ export function snapshotRows(snapshot, { repo, compare = () => null }) {
     }
   });
   const verdicts = rounds.map((r) => ({ round: r.reviewedAt, headSha: r.headSha, verdicts: roundVerdicts(r) }));
-  return { rows, runs, verdicts };
+  return { rows, runs, verdicts, untrustedOutputs };
 }
 
 function main(argv) {
@@ -279,13 +347,15 @@ function main(argv) {
   mkdirSync(out, { recursive: true });
   mkdirSync(cache, { recursive: true });
   const git = !argv.includes("--no-git");
-  const all = { rows: [], runs: [], prs: [] };
+  const trustedAuthors = parseTrustedAuthors(arg("--trusted-authors"));
+  const all = { rows: [], runs: [], prs: [], untrustedOutputs: 0 };
   for (const file of readdirSync(harvest).filter((f) => f.endsWith(".json")).sort()) {
     const snapshot = JSON.parse(readFileSync(join(harvest, file), "utf8"));
     if (!Array.isArray(snapshot.rounds)) continue;
     const repoName = file.replace(/-\d+\.json$/, "");
     const repo = `${owner}/${repoName}`;
-    const { rows, runs, verdicts } = snapshotRows(snapshot, { repo, compare: git ? (r, b, h) => compareFiles(r, b, h, cache) : () => null });
+    const { rows, runs, verdicts, untrustedOutputs } = snapshotRows(snapshot, { repo, trustedAuthors, compare: git ? (r, b, h) => compareFiles(r, b, h, cache) : () => null });
+    all.untrustedOutputs += untrustedOutputs;
     all.rows.push(...rows);
     all.runs.push(...runs);
     all.prs.push({ repo, pr: snapshot.number, state: snapshot.mergedAt ? "merged" : snapshot.state?.toLowerCase(), createdAt: snapshot.createdAt, mergedAt: snapshot.mergedAt, rounds: verdicts });
@@ -294,7 +364,7 @@ function main(argv) {
   writeFileSync(join(out, "github-findings.jsonl"), jsonl(all.rows));
   writeFileSync(join(out, "github-runs.jsonl"), jsonl(all.runs));
   writeFileSync(join(out, "github-prs.jsonl"), jsonl(all.prs));
-  return { prs: all.prs.length, findings: all.rows.length, costedRuns: all.runs.length };
+  return { prs: all.prs.length, findings: all.rows.length, costedRuns: all.runs.length, compareTruncated: all.rows.filter((r) => r.flags.includes("compare_truncated")).length, ...(trustedAuthors ? { untrustedOutputsDropped: all.untrustedOutputs } : {}) };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) console.log(JSON.stringify(main(process.argv.slice(2)), null, 2));

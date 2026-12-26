@@ -115,6 +115,26 @@ merge is blocked until the MUST FIX findings are resolved.
   jobs. The older final-message JSON contract still works and is the documented
   fallback; set `submit_findings_tool: false` to run message-only.
 
+### Repository location evidence
+
+Before posting, the action checks finding locations against immutable Git tree
+and blob objects at the reviewed head. Only regular files in the PR's file list
+are eligible. Real context lines are valid source locations, while inline
+comments additionally require an actual added diff line.
+
+Missing, malformed, out-of-range, unsupported or unavailable locations are
+marked **UNVERIFIED LOCATION** in the finding detail and review summary. The
+annotation survives combined findings reports. Findings and their original
+severity/text remain visible; location uncertainty does not turn a `MUST FIX`
+into a pass, or establish that the model's reasoning is correct.
+
+Source reads use the existing `contents: read` permission. Per review, checks
+are capped at one complete tree, 100 blob requests, 1 MiB per file and 8 MiB of
+verified source. Truncated trees, missing access, API errors, binary data and
+exhausted limits leave locations unverified; no URL supplied by the model is
+fetched and no source text is logged or sent to a model. Successful posting is
+not evidence of reviewer activation or complete analysis.
+
 ## Inputs
 
 | Input | Default | Notes |
@@ -128,7 +148,7 @@ merge is blocked until the MUST FIX findings are resolved.
 | `provider` | `openrouter` | pi provider backend |
 | `preset` | — (empty) | `mode: config` and `mode: lens`: a named model preset from [`presets/`](presets/) (currently `budget`) that sets `lens_models`, `default_model` and `models_config` together. Each is tested to keep the three in step and backed by eval results; see [Presets](docs/model-selection.md#9-presets). An explicit `lens_models`, `default_model` or `models_config` overrides the preset for that input. The config job carries the name on each matrix entry, so pass `preset: ${{ matrix.preset }}` to the lens job. |
 | `model` | `z-ai/glm-5.2` | Any model your provider exposes |
-| `models_config` | — (empty) | JSON for pi's `~/.pi/agent/models.json` (path is `$HOME`-relative), written before the lens runs (`mode: lens` only). Enforce per-model OpenRouter routing guardrails — `compat.openRouterRouting` with `zdr: true`, `sort: "price"`, `quantizations`, and `ignore` lists — on the request itself, not just at the account level. **Strict allowlist:** only `providers.<provider>.modelOverrides.<model>.compat.openRouterRouting` with safe scalar/array keys is accepted; dangerous keys (`baseUrl`, `endpoint`, `headers`, `apiKey`, `token`) are rejected loudly to prevent redirecting key-bearing requests. Invalid/out-of-schema JSON fails the job. Empty/omitted removes any stale file (no-op on ephemeral runners). Must be workflow-author-controlled — never derive from untrusted PR/issue content. |
+| `models_config` | — (empty) | JSON for pi's `~/.pi/agent/models.json` (path is `$HOME`-relative), written before the lens runs (`mode: lens` only). Enforce per-model OpenRouter routing guardrails — `compat.openRouterRouting` with `zdr: true`, `sort: "price"`, `quantizations`, and `ignore` lists — on both the lens request and its provider probe, not just at the account level. **Strict allowlist:** only `providers.<provider>.modelOverrides.<model>.compat.openRouterRouting` with safe scalar/array keys is accepted; dangerous keys (`baseUrl`, `endpoint`, `headers`, `apiKey`, `token`) are rejected loudly to prevent redirecting key-bearing requests. Invalid/out-of-schema JSON fails the job. Empty/omitted removes any stale file (no-op on ephemeral runners). Must be workflow-author-controlled — never derive from untrusted PR/issue content. |
 | `trusted_lens_overrides` | `false` | `mode: lens`: load existing lens overrides at `.blind-peer-review/lenses/<key>.md` from the target PR's immutable base commit via GitHub API. Requires `contents: read`. Operator must protect allowed base branches and the workflow; never derive opt-in from PR content. Missing path uses pinned persona; retrieval/malformed-file failures fail closed. Pinned shared contract always applies. |
 | `allow_unfloored_model` | `false` | Escape hatch for the compliance-floor check. When `models_config` sets `zdr: true` or `data_collection: "deny"` for some model **and** the model this lens runs has no `modelOverrides` entry at all, the step **fails** — that combination sends the diff with none of the floor in force, on an otherwise green build, and a warning does not stop a merge. A floor covering some models and deliberately not others is fine and does not need this. Set `true` to state that running this model unfloored is intended. |
 | `thinking_level` | `medium` | `low` \| `medium` \| `high` |
@@ -136,6 +156,7 @@ merge is blocked until the MUST FIX findings are resolved.
 | `diff_max_bytes` | `204800` | Diff truncation guard (same disclosure). |
 | `diff_ignore_patterns` | lockfiles, build output, vendored code | Space-separated globs. Withheld paths are named in the lens prompt, so an excluded file is reported as unverified rather than missing. |
 | `pr_number` | triggering PR | Override for manual runs |
+| `require_successful_probe` | `false` | Require confirmed provider availability before starting the agent; unknown budgets, transient/malformed responses and timeouts stop the lens. Default preserves transient retries. |
 | `advisory_only` | `false` | Report-only pilot: posts `COMMENT` with all finding severities in the body, no inline threads, and no dismissal of prior reviews. Strict `true`/`false`; malformed values fail before posting. A `mode: gate` job still fails on any MUST FIX in an advisory review, so this cannot turn a BLOCK into a passing gate (and GitHub cannot dismiss a `COMMENT` review, so there is no dismissal override): for a pilot, omit `mode: gate` and leave the workflow out of required checks. Operational/model/schema errors still fail the job; an error is not a clean review. |
 | `dismiss_superseded` | `true` | On re-run, dismiss this lens's prior reviews from earlier commits + collapse their comments as OUTDATED (keeps re-pushed PRs quiet) |
 | `cleanup_agent_comments` | `true` | **Deletes** the raw-JSON comment the pi agent action posts on the PR as a side effect of running. That comment is the agent's final message verbatim — the same findings this action re-posts as a rendered `## <Lens>` review — so it is an unreadable duplicate, and nothing else removes it: `dismiss_superseded` reaches reviews and their *inline* comments only. One accumulates per lens per push (8 lenses × 7 pushes left 60 on a single PR). Deletion is lossless because the content is reproduced in the review. Only a bot-authored comment that parses as JSON, carries a `findings` array, and names *this* lens is touched, and only after the review has landed. Set `false` to keep them. |
@@ -351,7 +372,8 @@ written to `.blind-peer-review/`.
 claim and pre-screen support with NLI. `setup`
 downloads the weights at pinned commit SHAs; every other command is offline.
 Its scores are advisory: they rank evidence and never block or clear a finding.
-Without it, reviews run and note that local scoring was skipped. See
+No review flow calls it yet (claim checking, #233 / #237, will), so reviews
+run the same with or without it. See
 [`docs/local-evidence.md`](docs/local-evidence.md).
 
 ## Credits & provenance

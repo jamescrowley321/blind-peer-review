@@ -26,8 +26,12 @@ useDefault = true
 # "tokenizer.json" put the word "token" next to a 64-hex value, which the
 # generic-api-key rule reads as a credential. A schema test
 # (local-evidence/tests/test_offline_and_setup.py) fails if that file gains any
-# field outside the manifest schema or any hash that is not 64 lowercase hex,
-# so the exemption cannot hide a real secret.
+# field outside the manifest schema, any hash that is not 64 lowercase hex, any
+# file name, repo id, license or label outside its pattern or enum, any file
+# name or repo id holding 20+ letters and digits with no separator, or any
+# free-text field (_comment, role, query_prefix) that is over its length bound,
+# not printable ASCII, or holds a key-shaped run of 20+ characters. That bounds
+# what the exemption could hide; it is a shape check, not a secret scanner.
 
 [allowlist]
 description = "Synthetic credentials planted in frozen eval fixtures (evals/README.md); public model-file hashes"

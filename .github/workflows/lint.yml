@@ -313,11 +313,23 @@ jobs:
       - name: Unit-test trusted base lens overrides (immutable base, fail closed)
         run: node --test scripts/trusted-lens.test.mjs
 
+      # claude.yml's session can post nothing (a later step publishes one fixed,
+      # scanned file) and takes lens personas only from the PR's base commit.
+      # Runs the workflow's own step scripts against a stub gh and a real repo.
+      - name: Unit-test claude.yml's untrusted-input guards (fixed review file, base-branch lenses)
+        run: node --test scripts/claude-workflow.test.mjs
+
       # The free local eval path. Its danger is that a run through it looks like
       # a measurement of the model named by --model; these pin what keeps the two
       # distinguishable.
       - name: Unit-test the local codex eval provider
         run: node --test evals/lib/codex-provider.test.mjs
+
+      # The provider probe (#202): it sends the lens's own routing floor, reads
+      # the same preset-resolved models_config, and fails closed before any
+      # network call on a bad config. All fetches are stubbed; no paid calls.
+      - name: Unit-test the provider probe
+        run: node --test evals/lib/provider-check.test.mjs
 
       # Review-corpus harvester: review-time evidence recovery, format detection
       # and private-source redaction. GitHub is stubbed; nothing is fetched.
@@ -358,7 +370,7 @@ jobs:
         run: node --test scripts/model-slots.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
-        run: node --test scripts/findings-report.test.mjs
+        run: node --test scripts/findings-report.test.mjs scripts/location-evidence.test.mjs
 
       # Reviewer failures are classified and reported apart from findings
       # (#216); raw provider text never reaches a report.

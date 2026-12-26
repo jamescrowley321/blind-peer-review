@@ -2,6 +2,7 @@
 // One-command review-insights cycle: harvest → ledger → (classify) → analyze.
 //
 //   node evals/insights/run.mjs --config <corpus-config.json> [--home <dir>] [--classify-sample N] [--skip-github]
+//        [--max-cost-usd X] [--trusted-authors login1,login2]
 //
 // --config is the review-corpus config (evals/corpus/harvest.mjs), kept outside
 // the repo. --home (default ~/.local/share/review-insights) holds everything:
@@ -90,13 +91,13 @@ function main(argv) {
     execFileSync(process.execPath, [join(HERE, "..", "corpus", "harvest.mjs"), "--config", cycleConfig], { stdio: ["ignore", "inherit", "inherit"] });
     console.error("3/4 build GitHub ledger and git outcomes");
     github = join(run, "github");
-    node("ledger-github.mjs", ["--harvest", source.out, "--out", github, "--repo-owner", source.owner, "--cache", join(archive, "compare-cache")]);
+    node("ledger-github.mjs", ["--harvest", source.out, "--out", github, "--repo-owner", source.owner, "--cache", join(archive, "compare-cache"), ...(arg("--trusted-authors") ? ["--trusted-authors", arg("--trusted-authors")] : [])]);
   }
 
   const sample = arg("--classify-sample");
   if (sample) {
     console.error(`   classify a ${sample}-finding sample (Claude subscription, headless)`);
-    node("classify.mjs", ["--local", join(run, "local"), ...(github ? ["--github", github] : []), "--out", join(archive, "labels.jsonl"), "--sample", sample]);
+    node("classify.mjs", ["--local", join(run, "local"), ...(github ? ["--github", github] : []), "--out", join(archive, "labels.jsonl"), "--sample", sample, ...(arg("--max-cost-usd") ? ["--max-cost-usd", arg("--max-cost-usd")] : [])]);
   }
 
   console.error("4/4 analyze");

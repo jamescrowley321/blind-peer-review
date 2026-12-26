@@ -50,6 +50,8 @@ jobs:
             "scripts/routing-floors.test.mjs",
             "scripts/model-slots.mjs",
             "scripts/model-slots.test.mjs",
+            "scripts/model-family.cjs",
+            "scripts/model-family.test.mjs",
             "scripts/child-reaper.mjs",
             "scripts/dispatch-cleanup.test.mjs",
             "scripts/lens-matrix.mjs",
@@ -388,6 +390,12 @@ jobs:
 
       - name: Unit-test the shared model-call slot pool (bound, held slots, fatal cancel; stub pi)
         run: node --test scripts/model-slots.test.mjs
+
+      # Model-family independence between author and reviewers (#218): the
+      # family map (unknown ids included), author detection from trailers and
+      # provenance, the stricter-only rule, and chain filtering under require.
+      - name: Unit-test model-family independence (offline)
+        run: node --check scripts/model-family.cjs && node --test scripts/model-family.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs scripts/location-evidence.test.mjs

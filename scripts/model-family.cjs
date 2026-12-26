@@ -1,0 +1,434 @@
+// model-family.cjs — model-family independence between author and reviewers (#218).
+//
+// "Blind" review assumes the reviewer does not share the author's blind spots.
+// Nothing stopped a change written by one model family from being reviewed
+// only by that family. This module is the one place that decides:
+//
+//   familyOf(id)             a model id -> its family, or "unknown"
+//   resolveAuthor(...)       who wrote the change: a TRUSTED declaration
+//                            (author_model input, --author-model, config) plus
+//                            families DETECTED in untrusted PR text
+//   independenceOf(...)      one reviewer model vs the author
+//   applyFamilyPolicy(...)   a lens's fallback chain under off | warn | require
+//   coverage(...)            distinct independent families across completed lanes
+//
+// Families. A provider prefix (`anthropic/`, `z-ai/`, `meta-llama/`, ...) names
+// the family; `openrouter/` and a `:suffix` (`:free`, `:thinking`) are dropped
+// first. Bare ids (`claude-opus-5-5`, `gpt-5.2`, `glm-5.2`, Bedrock's
+// `us.anthropic.claude-...`) map by name. An id this module does not know, a
+// router (`openrouter/auto`) or a host that serves several lineages
+// (`nvidia/...`) is `unknown`, never a guess. Another version or size of the
+// same family is the same family.
+//
+// Trust. The PR's text (its body, its commit trailers) is written by the
+// author, so it is untrusted. It may only make the check STRICTER: a family it
+// names is added to the author's families, and nothing it says removes one or
+// turns an undeclared author into a known one. "Author-Model: human" in a PR
+// body therefore changes nothing. Only the trusted declaration can say
+// `human`. An undeclared author is `unknown`, which is never assumed
+// independent.
+//
+// Policy (family_policy / --family-policy / BPR_FAMILY_POLICY):
+//
+//   off      nothing is checked or reported
+//   warn     (default) every model runs; a reviewer of the author's family, or
+//            one whose independence cannot be shown, is reported, and the gate
+//            reports a coverage gap
+//   require  a chain entry that is not shown independent is skipped in favour
+//            of the next entry that is; a chain with none fails the lens closed
+//            (same_family or family_unverified), and the gate fails on a
+//            coverage gap
+//
+// Coverage. A run needs completed reviews from at least MIN_FAMILIES distinct
+// families independent of the author. Only a lane's final successful attempt
+// counts (the model that produced the posted review); a lane that completed
+// with an evidence gap still counts.
+//
+// The same functions are used by the local runners (run-local.mjs,
+// dispatch.mjs), the CI lens job (ci-chain.mjs resolve, parse-and-post.cjs)
+// and the gate (gate.cjs). Second-model verification (#220) and claim
+// verification (#237) pick a verifier with independenceOf / applyFamilyPolicy.
+
+const UNKNOWN = "unknown";
+const FAMILIES = Object.freeze([
+  "amazon", "anthropic", "cohere", "deepseek", "google", "meta", "microsoft", "minimax",
+  "mistral", "moonshot", "openai", "qwen", "xai", "zhipu",
+]);
+const POLICIES = Object.freeze(["off", "warn", "require"]);
+const DEFAULT_POLICY = "warn";
+const MIN_FAMILIES = 2;
+const STATUSES = Object.freeze(["independent", "same_family", "unverified"]);
+const AUTHOR_STATUSES = Object.freeze(["declared", "detected", "human", "unknown"]);
+
+/** Why a lens failed closed under `require`. Fixed sentences, safe to post. */
+const INDEPENDENCE_CLASSES = Object.freeze({
+  same_family: "Every model in the lens's chain is the author's model family (or unverified), and family_policy is require.",
+  family_unverified: "No model in the lens's chain can be shown independent of the author (an unknown author or reviewer family), and family_policy is require.",
+});
+
+// Provider prefix -> family. Hosts that serve several lineages are left out.
+const PREFIXES = Object.freeze({
+  anthropic: "anthropic",
+  openai: "openai",
+  google: "google",
+  "z-ai": "zhipu", zhipuai: "zhipu", thudm: "zhipu",
+  deepseek: "deepseek",
+  "meta-llama": "meta", meta: "meta",
+  mistralai: "mistral", mistral: "mistral",
+  qwen: "qwen", alibaba: "qwen",
+  "x-ai": "xai", xai: "xai",
+  moonshotai: "moonshot",
+  minimax: "minimax",
+  cohere: "cohere",
+  amazon: "amazon",
+  microsoft: "microsoft",
+});
+
+// A bare model name -> family. Anchored at the start of the name.
+const BARE = [
+  [/^(?:[a-z]{2,4}\.)?anthropic\.claude-/, "anthropic"],  // Bedrock: us.anthropic.claude-...
+  [/^claude-/, "anthropic"],
+  [/^(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))/, "openai"],
+  [/^(?:gemini-|gemma-)/, "google"],
+  [/^glm-/, "zhipu"],
+  [/^deepseek-/, "deepseek"],
+  [/^llama-/, "meta"],
+  [/^(?:mistral|mixtral|codestral|devstral|magistral)-/, "mistral"],
+  [/^qwen/, "qwen"],
+  [/^grok-/, "xai"],
+  [/^kimi-/, "moonshot"],
+  [/^minimax-/, "minimax"],
+];
+
+// The chain's slug allowlist (lens-chain.mjs), lower-cased.
+const SLUG = /^[a-z0-9][a-z0-9._:/@+~-]{0,199}$/;
+// Harnesses whose default model has a fixed family when no model id is given.
+const HARNESS_FAMILY = Object.freeze({ codex: "openai" });
+
+const uniqSorted = (xs) => [...new Set(xs)].sort((a, b) => (a === UNKNOWN) - (b === UNKNOWN) || (a < b ? -1 : a > b ? 1 : 0));
+
+/**
+ * The family of a model id, or "unknown".
+ * @param {string|null|undefined} id
+ * @param {{reviewer?: string}} [o]  the reviewer harness, for an id-less default model
+ */
+function familyOf(id, { reviewer } = {}) {
+  if (typeof id !== "string" || !id.trim()) return HARNESS_FAMILY[reviewer] || UNKNOWN;
+  let s = id.trim().toLowerCase();
+  if (!SLUG.test(s) || s.includes("..")) return UNKNOWN;
+  s = s.replace(/[:@][^/]*$/, "");                 // :free, :thinking, :0, @2025...
+  if (s.startsWith("openrouter/")) s = s.slice("openrouter/".length);
+  if (s.includes("/")) {
+    const parts = s.split("/");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return UNKNOWN;
+    return Object.hasOwn(PREFIXES, parts[0]) ? PREFIXES[parts[0]] : UNKNOWN;
+  }
+  for (const [re, family] of BARE) if (re.test(s)) return family;
+  return UNKNOWN;
+}
+
+/** off | warn | require; empty is the default (warn). Anything else throws, naming `where`. */
+function parsePolicy(raw, where = "family_policy") {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return DEFAULT_POLICY;
+  if (!POLICIES.includes(s)) throw new Error(`${where} must be off, warn or require, got ${JSON.stringify(String(raw))}`);
+  return s;
+}
+
+/**
+ * A TRUSTED author declaration: `human`, or a comma list of model ids or
+ * family names. Comes from the workflow input, a CLI flag, an env var or the
+ * user's config, never from the PR.
+ * @returns {{declared: boolean, human: boolean, families: string[]}}
+ */
+function parseAuthorDeclaration(raw, where = "author_model") {
+  const s = String(raw ?? "").trim();
+  if (!s) return { declared: false, human: false, families: [] };
+  const items = s.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  let human = false;
+  const families = [];
+  for (const item of items) {
+    if (item === "human") { human = true; continue; }
+    if (FAMILIES.includes(item)) { families.push(item); continue; }
+    if (!SLUG.test(item) || item.includes("..")) throw new Error(`${where}: ${JSON.stringify(item)} is not a model id, a family or human`);
+    families.push(familyOf(item));
+  }
+  if (human && families.length) throw new Error(`${where}: human must stand alone; list the models instead when a model co-wrote the change`);
+  return { declared: true, human, families: uniqSorted(families) };
+}
+
+// Free-text names -> family, for untrusted provenance text. Only ever adds.
+const WORDS = [
+  [/\b(?:claude|anthropic)\b/i, "anthropic"],
+  [/\b(?:gpt-?\d|chatgpt|openai|codex)/i, "openai"],
+  [/\b(?:gemini|gemma)\b/i, "google"],
+  [/\b(?:glm-?\d|zhipu|z\.ai)/i, "zhipu"],
+  [/\bdeepseek/i, "deepseek"],
+  [/\bllama/i, "meta"],
+  [/\b(?:mistral|mixtral|codestral|devstral|magistral)\b/i, "mistral"],
+  [/\bqwen/i, "qwen"],
+  [/\b(?:grok|x\.ai)\b/i, "xai"],
+  [/\b(?:kimi|moonshot)\b/i, "moonshot"],
+  [/\bminimax\b/i, "minimax"],
+  // Tools that can run any family: an AI author of unknown family.
+  [/\b(?:copilot|cursor|devin|windsurf|aider)\b/i, UNKNOWN],
+];
+const SLUG_IN_TEXT = /\b[a-z0-9][a-z0-9.-]*\/[a-z0-9][a-z0-9._:-]*/gi;
+const MAX_TEXT = 1024 * 1024;
+
+function familiesInText(text) {
+  const out = [];
+  for (const [re, family] of WORDS) if (re.test(text)) out.push(family);
+  for (const m of text.match(SLUG_IN_TEXT) || []) {
+    const f = familyOf(m);
+    if (f !== UNKNOWN) out.push(f);
+  }
+  return out;
+}
+
+/** The PR body's AI-provenance section(s): a heading naming provenance, up to the next heading of its level or higher; or a `Provenance:` label line. */
+function provenanceSections(text) {
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const h = lines[i].match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if (h && /provenance/i.test(h[2])) {
+      const level = h[1].length;
+      const body = [h[2]];
+      for (let j = i + 1; j < lines.length; j++) {
+        const n = lines[j].match(/^\s{0,3}(#{1,6})\s/);
+        if (n && n[1].length <= level) break;
+        body.push(lines[j]);
+      }
+      out.push(body.join("\n"));
+      continue;
+    }
+    const label = lines[i].match(/^\s*(?:[-*]\s*)?(?:\*\*|__)?[^:\n]{0,40}provenance[^:\n]{0,20}:(?:\*\*|__)?\s*(.*)$/i);
+    if (label) out.push(label[1]);
+  }
+  return out;
+}
+
+/**
+ * Families named in UNTRUSTED text: Co-Authored-By trailers, an
+ * `Author-Model:` field, "Generated with Claude Code", and the AI-provenance
+ * section. Additive only: `human` is ignored here.
+ * @returns {string[]} sorted, `unknown` last
+ */
+function detectAuthorFamilies(text) {
+  if (typeof text !== "string" || !text) return [];
+  const t = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
+  const out = [];
+  for (const m of t.matchAll(/^[ \t>]*co-authored-by:[ \t]*(.+)$/gim)) {
+    for (const [re, family] of WORDS) if (re.test(m[1])) out.push(family);
+  }
+  for (const m of t.matchAll(/^[ \t>*_-]*author[- ]model(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+)$/gim)) {
+    for (const item of m[1].split(",").map((x) => x.trim().replace(/[`*_]/g, "")).filter(Boolean)) {
+      if (item.toLowerCase() === "human") continue;
+      const lower = item.toLowerCase();
+      out.push(FAMILIES.includes(lower) ? lower : familyOf(item));
+    }
+  }
+  if (/generated (?:with|by) \[?claude code\b/i.test(t)) out.push("anthropic");
+  for (const section of provenanceSections(t)) out.push(...familiesInText(section));
+  return uniqSorted(out);
+}
+
+/**
+ * Who wrote the change.
+ * @param {{declared?: string, untrustedText?: string}} o
+ * @returns {{status: "declared"|"detected"|"human"|"unknown", families: string[], human: boolean,
+ *            declared: string[], detected: string[]}}
+ */
+function resolveAuthor({ declared = "", untrustedText = "" } = {}) {
+  const d = typeof declared === "object" && declared ? declared : parseAuthorDeclaration(declared);
+  const detected = detectAuthorFamilies(untrustedText);
+  const families = uniqSorted([...d.families, ...detected]);
+  const status = d.families.length ? "declared" : families.length ? "detected" : d.human ? "human" : "unknown";
+  return { status, families, human: status === "human", declared: [...d.families], detected };
+}
+
+/** An author as passed between CI steps: JSON of {status, families}. Anything malformed is the unknown author. */
+function authorFromJson(raw) {
+  try {
+    const v = JSON.parse(String(raw ?? ""));
+    if (!v || !AUTHOR_STATUSES.includes(v.status) || !Array.isArray(v.families)) throw new Error("shape");
+    if (!v.families.every((f) => f === UNKNOWN || FAMILIES.includes(f))) throw new Error("family");
+    const families = uniqSorted(v.families);
+    if ((v.status === "declared" || v.status === "detected") !== families.length > 0) throw new Error("status");
+    return { status: v.status, families, human: v.status === "human", declared: [], detected: [] };
+  } catch {
+    return resolveAuthor({});
+  }
+}
+const authorToJson = (a) => JSON.stringify({ status: a.status, families: a.families });
+
+/** One line naming the author, for a report. */
+function describeAuthor(a) {
+  if (!a || a.status === "unknown") return "unknown (undeclared; not assumed independent)";
+  if (a.status === "human") return "human (declared)";
+  return `${a.families.join(", ")} (${a.status === "declared" ? "declared" : "detected from the PR's AI provenance"})`;
+}
+
+const label = (model, reviewer) => (model ? model : `the ${reviewer || "reviewer"}'s default model`);
+
+/**
+ * One reviewer model against the author.
+ * @returns {{model, family, status: "independent"|"same_family"|"unverified", reason: string}}
+ */
+function independenceOf(model, author, { reviewer } = {}) {
+  const family = familyOf(model, { reviewer });
+  const who = label(model, reviewer);
+  const a = author || resolveAuthor({});
+  if (family === UNKNOWN) return { model: model ?? null, family, status: "unverified", reason: `${who} has no known model family` };
+  if (a.families.includes(family)) return { model: model ?? null, family, status: "same_family", reason: `${who} is the same family as the author (${family})` };
+  if (a.status === "unknown") return { model: model ?? null, family, status: "unverified", reason: `the author is unknown (undeclared), so ${who} is not assumed independent` };
+  if (a.families.includes(UNKNOWN)) return { model: model ?? null, family, status: "unverified", reason: `the author includes a model of unknown family, so ${who} cannot be shown independent` };
+  return { model: model ?? null, family, status: "independent", reason: `${who} (${family}) is independent of the author` };
+}
+
+/**
+ * A lens's fallback chain under the policy.
+ * @param {Array<string|null>} chain  models in order (null: the reviewer's default)
+ * @returns {{policy, entries, run: Array<string|null>, skipped: object[], warnings: string[],
+ *            blocked: null | {class: "same_family"|"family_unverified", reason: string}}}
+ */
+function applyFamilyPolicy(chain, author, { policy, reviewer } = {}) {
+  const p = parsePolicy(policy);
+  const entries = (chain || []).map((m) => independenceOf(m, author, { reviewer }));
+  if (p === "off") return { policy: p, entries, run: [...(chain || [])], skipped: [], warnings: [], blocked: null };
+  const bad = entries.filter((e) => e.status !== "independent");
+  if (p === "warn") return { policy: p, entries, run: [...(chain || [])], skipped: [], warnings: bad.map((e) => e.reason), blocked: null };
+  const run = entries.filter((e) => e.status === "independent").map((e) => e.model);
+  const skipped = bad.map((e) => ({ ...e, reason: `${e.reason}: skipped (family_policy require)` }));
+  let blocked = null;
+  if (!run.length) {
+    const list = entries.map((e) => label(e.model, reviewer)).join(", ") || "empty";
+    const a = author || resolveAuthor({});
+    if (entries.some((e) => e.status === "same_family")) {
+      blocked = { class: "same_family", reason: `every model in the chain (${list}) is the author's family (${a.families.join(", ")}) or unverified; family_policy require needs one from another family` };
+    } else if (a.status === "unknown") {
+      blocked = { class: "family_unverified", reason: `the author is unknown (undeclared), so no model in the chain (${list}) can be shown independent; declare the author (author_model / --author-model) or set family_policy to warn` };
+    } else {
+      blocked = { class: "family_unverified", reason: `no model in the chain (${list}) has a known family independent of the author (${describeAuthor(a)})` };
+    }
+  }
+  return { policy: p, entries, run, skipped, warnings: skipped.map((s) => s.reason), blocked };
+}
+
+/**
+ * Distinct families across the lanes. Only completed lanes count, by the
+ * model of their final successful attempt.
+ * @param {Array<{lens: string, model?: string|null, completed: boolean, reviewer?: string}>} lanes
+ */
+function coverage(lanes, author) {
+  const rows = (lanes || []).map((l) => ({ lens: String(l.lens ?? ""), model: l.model ?? null, completed: Boolean(l.completed),
+    ...independenceOf(l.model ?? null, author, { reviewer: l.reviewer }) }));
+  const done = rows.filter((r) => r.completed);
+  const independent = uniqSorted(done.filter((r) => r.status === "independent").map((r) => r.family));
+  return {
+    lanes: rows,
+    reviewers: uniqSorted(done.map((r) => r.family)),
+    independent,
+    sameFamily: done.filter((r) => r.status === "same_family").map((r) => r.lens),
+    unverified: done.filter((r) => r.status === "unverified").map((r) => r.lens),
+    required: MIN_FAMILIES,
+    gap: independent.length < MIN_FAMILIES,
+  };
+}
+
+/** `<!-- bpr-models:v1 author=… reviewers=… -->`: every token from the fixed vocabulary. */
+function modelsMarker(author, cov) {
+  const a = !author || author.status === "unknown" ? UNKNOWN : author.status === "human" ? "human" : author.families.join(",");
+  return `<!-- bpr-models:v1 author=${a} reviewers=${(cov?.reviewers || []).join(",")} -->`;
+}
+
+const MARKER_SLUG = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}$/;
+const safeModel = (m) => typeof m === "string" && MARKER_SLUG.test(m) && !m.includes("--") && !m.endsWith("-");
+
+/**
+ * The marker a lens review carries: which model produced it. Null for a model
+ * that cannot sit inside an HTML comment.
+ */
+function reviewMarker({ model, status, completed }) {
+  if (!safeModel(model) || !STATUSES.includes(status)) return null;
+  return `<!-- bpr-model:v1 model=${model} family=${familyOf(model)} independence=${status} complete=${completed ? "true" : "false"} -->`;
+}
+
+/** Read a lens review's marker. The family is recomputed from the model id, never trusted from the text. */
+function parseReviewMarker(body) {
+  const m = String(body ?? "").match(/^<!-- bpr-model:v1 model=(\S+) family=\S+ independence=(\S+) complete=(true|false) -->$/m);
+  if (!m || !safeModel(m[1]) || !STATUSES.includes(m[2])) return null;
+  return { model: m[1], family: familyOf(m[1]), status: m[2], completed: m[3] === "true" };
+}
+
+const cell = (v) => String(v ?? "").replace(/[\r\n]+/g, " ").replace(/[|<>`\\]/g, (c) => `&#${c.charCodeAt(0)};`).slice(0, 300);
+const STATUS_TEXT = Object.freeze({ independent: "independent", same_family: "same family as the author", unverified: "unverified" });
+
+/** The report section: policy, author, each lane, the coverage line and the marker. Empty under `off`. */
+function renderIndependence({ policy, author, coverage: cov, blocked = [] }) {
+  if (parsePolicy(policy) === "off") return [];
+  const lines = ["## Model independence", "", `Policy: \`${parsePolicy(policy)}\``, `Author: ${describeAuthor(author)}`, ""];
+  const rows = cov?.lanes || [];
+  if (rows.length || blocked.length) {
+    lines.push("| Lens | Model | Family | Independence |", "| --- | --- | --- | --- |");
+    for (const r of rows) {
+      lines.push(`| ${cell(r.lens)} | ${safeModel(r.model) ? cell(r.model) : "unknown"} | ${r.family} | ${STATUS_TEXT[r.status]}${r.completed ? "" : " (did not complete; not counted)"} |`);
+    }
+    for (const b of blocked) lines.push(`| ${cell(b.lens)} | none run | n/a | failed closed: ${cell(b.class)} |`);
+    lines.push("");
+  }
+  const n = cov?.independent?.length || 0;
+  const fams = n ? ` (${cov.independent.join(", ")})` : "";
+  if (cov?.gap) {
+    lines.push(`**Coverage gap**: ${n} independent reviewer famil${n === 1 ? "y" : "ies"}${fams}; at least ${MIN_FAMILIES} are required. ` +
+      "Another version of the same family does not count, and an unknown author or reviewer family is never assumed independent.", "");
+  } else {
+    lines.push(`Coverage: ${n} independent reviewer families${fams}.`, "");
+  }
+  lines.push(modelsMarker(author, cov));
+  return lines;
+}
+
+/**
+ * CI step (actions/github-script): resolve the author's families once per
+ * job. Reads the TRUSTED inputs FAMILY_POLICY and AUTHOR_MODEL, then the PR
+ * body and commit messages (untrusted, additive only). Outputs `policy` and
+ * `author` (JSON from the fixed vocabulary only).
+ */
+async function run({ core, github, context, env }) {
+  let policy, declared;
+  try {
+    policy = parsePolicy(env.FAMILY_POLICY, "family_policy");
+    declared = parseAuthorDeclaration(env.AUTHOR_MODEL, "author_model");
+  } catch (e) { core.setFailed(e.message); return null; }
+  core.setOutput("policy", policy);
+  if (policy === "off") { core.setOutput("author", authorToJson(resolveAuthor({ declared }))); return null; }
+  const prNumber = Number(env.PR_NUMBER);
+  let text = "";
+  try {
+    if (!Number.isInteger(prNumber) || prNumber < 1) throw new Error(`PR_NUMBER must be a positive integer (got ${JSON.stringify(env.PR_NUMBER)})`);
+    const { owner, repo } = context.repo;
+    const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+    const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: prNumber, per_page: 100 });
+    text = [pr.data?.body || "", ...commits.map((c) => c?.commit?.message || "")].join("\n\n");
+  } catch (e) {
+    // The PR text can only add families. Without it the check would be less
+    // strict than it should be, so require fails closed; warn says so.
+    const msg = `could not read the PR's AI provenance (${e.message})`;
+    if (policy === "require") { core.setFailed(`family_policy require: ${msg}`); return null; }
+    core.warning(`${msg}; the author is taken from author_model alone.`);
+  }
+  const author = resolveAuthor({ declared, untrustedText: text });
+  core.setOutput("author", authorToJson(author));
+  core.info(`Model independence (${policy}): author ${describeAuthor(author)}.`);
+  return author;
+}
+
+module.exports = {
+  FAMILIES, UNKNOWN, POLICIES, DEFAULT_POLICY, MIN_FAMILIES, STATUSES, INDEPENDENCE_CLASSES,
+  familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
+  authorFromJson, authorToJson, describeAuthor,
+  independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker, renderIndependence,
+  run,
+};

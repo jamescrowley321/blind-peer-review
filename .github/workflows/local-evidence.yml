@@ -37,8 +37,13 @@ jobs:
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_DISABLE_TELEMETRY: "1"
-      LOCAL_EVIDENCE_HOME: ${{ runner.temp }}/local-evidence-home
     steps:
+      # The `runner` context is not available in job-level env, so the model
+      # home is set here. Using it there makes the whole file fail to load.
+      - name: Point the model cache at an empty temp dir
+        run: echo "LOCAL_EVIDENCE_HOME=$RUNNER_TEMP/local-evidence-home" >> "$GITHUB_ENV"
+        working-directory: .
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false

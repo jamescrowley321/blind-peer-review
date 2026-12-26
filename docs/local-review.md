@@ -135,8 +135,11 @@ review is one attempt over the whole diff. Your own pi settings, extensions,
 `models.json` and saved logins are not used, so the key must be in the
 environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
 and compliance-floor check as the action's `models_config` input
-(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). The same applies
-to `dispatch.mjs --reviewer pi`.
+(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). A floor with no
+model pinned also fails, since pi's default model can't be known to be covered.
+pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
+context files, skills, extensions, MCP servers or project-local `.pi/`. The same
+applies to `dispatch.mjs --reviewer pi`.
 
 > The local pi runner has offline CLI regression coverage using a stub provider.
 > Live provider behavior still depends on the installed pi CLI and model.

@@ -144,6 +144,18 @@ export function resolveReviewer({ flag = null, model = null, env = {}, repoConfi
   return resolved;
 }
 
+/**
+ * pi flags that keep a review read-only and cut off the repo's own agent setup:
+ * no session file, no context files (AGENTS.md/CLAUDE.md), skills, extensions or
+ * MCP servers, project-local .pi/ ignored (--no-approve), read-only tools. Shared
+ * with run-local.mjs so both local pi paths isolate the reviewer the same way.
+ */
+export const PI_ISOLATION_ARGS = Object.freeze([
+  "--no-session",
+  "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
+  "--tools", "read,grep,find,ls",
+]);
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
 export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg }) {
   if (reviewer === "codex") {
@@ -160,12 +172,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   if (reviewer === "pi") {
     // Read-only tools and nothing from the repo's own agent setup: no context
     // files, skills, extensions or MCP servers — the diff is the only input.
-    return ["pi", [
-      "-p", "--no-session",
-      "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
-      "--tools", "read,grep,find,ls",
-      ...(model ? ["--model", model] : []),
-    ]];
+    return ["pi", ["-p", ...PI_ISOLATION_ARGS, ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);

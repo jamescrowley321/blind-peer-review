@@ -30,7 +30,7 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses, reviewError } from "./dispatch.mjs";
+import { chooseLenses, reviewError, PI_ISOLATION_ARGS } from "./dispatch.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -168,9 +168,13 @@ for (const key of lenses) {
   ].join("\n");
 
   console.log(`── ${name} ──`);
-  // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
-  // would otherwise be able to turn retries or compaction back on.
-  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, "--no-approve"], {
+  // PI_ISOLATION_ARGS (shared with dispatch.mjs): read-only tools, no session,
+  // and nothing from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
+  // extensions or MCP servers. --no-approve also matters for the sandbox: a repo's
+  // .pi/settings.json overrides agent-dir settings, and could turn retries or
+  // compaction back on. The lens still reads the patch and source files, so the
+  // read tools stay; --no-tools would leave it unable to review.
+  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, ...PI_ISOLATION_ARGS], {
     cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: piEnv,
   });
   if (res.error) {

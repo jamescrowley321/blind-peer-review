@@ -40,7 +40,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  complianceFloorGap, modelKeyMismatch, validateModelsConfig, writeModelsConfig,
+  complianceFloorGap, floorModelIds, modelKeyMismatch, validateModelsConfig, writeModelsConfig,
 } from "./models-config.mjs";
 
 /**
@@ -76,6 +76,18 @@ export function createPiSandbox({
   if ((modelsConfig || "").trim()) {
     const config = validateModelsConfig(modelsConfig);
     if (!allowUnflooredModel) {
+      // complianceFloorGap has nothing to compare when no model is pinned, but
+      // then pi runs its own default model, which no floor entry is known to
+      // cover. Fail closed rather than send the diff with the floor unapplied.
+      const floored = floorModelIds(config);
+      if (!(model || "").trim() && floored.length) {
+        throw new Error(
+          `MODELS_CONFIG sets a zdr/data_collection floor for ${floored.map((i) => `'${i}'`).join(", ")} ` +
+          `but no model is pinned, so pi would run its default model with none of that floor ` +
+          `in force. Pin the model (--model / MODEL / BPR_MODEL), or set ALLOW_UNFLOORED_MODEL=true ` +
+          `to state that running unfloored is intended.`,
+        );
+      }
       const gap = complianceFloorGap(config, model);
       if (gap) throw new Error(gap);
     }

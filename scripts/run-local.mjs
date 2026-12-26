@@ -35,7 +35,7 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses, reviewError } from "./dispatch.mjs";
+import { chooseLenses, reviewError, PI_ISOLATION_ARGS } from "./dispatch.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -170,9 +170,13 @@ function runPi(input) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
-    // --no-approve: a repo's .pi/settings.json overrides agent-dir settings, and
-    // would otherwise be able to turn retries or compaction back on.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, "--no-approve"], {
+    // PI_ISOLATION_ARGS (shared with dispatch.mjs): read-only tools, no session,
+    // and nothing from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
+    // extensions or MCP servers. --no-approve also matters for the sandbox: a repo's
+    // .pi/settings.json overrides agent-dir settings, and could turn retries or
+    // compaction back on. The lens still reads the patch and source files, so the
+    // read tools stay; --no-tools would leave it unable to review.
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, ...PI_ISOLATION_ARGS], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     live.add(child);

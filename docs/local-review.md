@@ -161,7 +161,8 @@ Lenses run in parallel through the same [model-call slots](#model-call-slots)
 
 Both scripted local runners write `.blind-peer-review/out/review-summary.md`
 and `review-summary.json` beside the original per-lens JSON files. The report
-keeps every lens's PASS, BLOCK, or FAILED verdict. Identical findings at the
+keeps every lens's PASS, BLOCK, or FAILED verdict, and the run's PASS, BLOCK
+or INCOMPLETE verdict. Identical findings at the
 same location share one entry with each lens attributed; distinct issue text,
 recommendations, or severities remain separate. Grouping never changes severity
 or the review verdict.
@@ -171,6 +172,31 @@ latest expected bot reviews at the current PR head that it adjudicates. It also
 shows missing lenses and the actual GitHub review states, including dismissed
 reviews. Unreadable review bodies are labeled rather than guessed. Summary
 write failures warn without changing the gate decision.
+
+### Reviewer failures are not findings
+
+A lens that could not produce a review is reported in a **Tooling** section,
+apart from findings, with one failure class: `auth`, `quota`, `rate_limit`,
+`timeout`, `invalid_output`, `provider_error` or `unknown`. Findings whose
+detail says the reviewer could not check something (`AC-n [UNVERIFIED]`,
+`[UNVERIFIED LOCATION: …]`, `[EVIDENCE GAP]`) are also listed in an
+**Evidence gap** section. They keep their severity.
+
+Gating stays fail-closed. A failed lens is never a PASS, so a run with a
+failure and no MUST FIX reads **INCOMPLETE**: the local runners exit 1 and the
+GitHub gate still fails. But a failure alone is never BLOCK, and never becomes
+a MUST FIX finding. If an attempt reported findings and then failed validation
+(for example, it named the wrong lens), its well-formed findings appear only
+under **Leads from failed reviews**. Leads don't block and are never
+adjudicated.
+
+Raw provider output (error text, stderr, unparseable replies) never goes into
+`review-summary.md`, `review-summary.json` or the gate's job summary; it is
+replaced by the failure class. To see the raw text while debugging, pass
+`--private-diagnostics` to `run-local.mjs` or `dispatch.mjs`. It prints to your
+terminal only. The per-lens files in `.blind-peer-review/out/` (for example
+`<key>.json` and `<key>.err` from `run-local.mjs`) still hold the original
+output, so treat that directory as private and don't post it.
 
 Report text is escaped for Markdown and bounded to 256 KiB. Long fields and
 omitted display entries are marked explicitly; the original per-lens files or

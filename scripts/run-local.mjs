@@ -12,6 +12,7 @@
 //   node scripts/run-local.mjs --lens security --lens red_team   # repeatable
 //   PI_BIN=pi MODEL=z-ai/glm-5.2 node scripts/run-local.mjs
 //   node scripts/run-local.mjs --slots 1           # at most 1 model call at a time
+//   node scripts/run-local.mjs --private-diagnostics   # raw reviewer output to this terminal only
 //
 // Lenses run in parallel through one pool of model-call slots: at most N pi
 // processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
@@ -41,6 +42,8 @@ const { writeLocalReport } = reportTools;
 import { scopeDiff } from "./scope-diff.mjs";
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
+import failureTools from "./reviewer-failure.cjs";
+const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -82,6 +85,9 @@ let PROVIDER = process.env.PROVIDER || "openrouter";
 let MODEL = process.env.MODEL || "z-ai/glm-5.2";
 let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
+// Raw reviewer output is printed to this terminal only, never into a report.
+let privateDiagnostics = false;
+const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
 
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
@@ -109,6 +115,7 @@ for (let i = 0; i < argv.length; i++) {
     slotsFlag = argv[++i];
     if (slotsFlag === undefined) { console.error("error: --slots requires a value"); process.exit(2); }
   }
+  else if (a === "--private-diagnostics") privateDiagnostics = true;
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
 }
@@ -238,7 +245,8 @@ async function reviewLens(key, log) {
   const res = await runPi(prompt);
   if (res.error) {
     log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
-    return { key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}` };
+    diagnose(name, res.error.message);
+    return { key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}`, failure: classifyFailure({ text: `${res.error.code} ${res.error.message}` }) };
   }
   const out = res.stdout || "";
   try {
@@ -250,7 +258,9 @@ async function reviewLens(key, log) {
   }
   if (res.status !== 0) {
     log(`  ! exit ${res.status} (see ${join(OUT, `${key}.err`)})`);
-    return { key, name, state: "FAILED", must: 0, note: `exit ${res.status}` };
+    diagnose(name, res.stderr);
+    const failure = classifyFailure({ text: res.stderr, signal: res.signal, exitCode: res.status });
+    return { key, name, state: "FAILED", must: 0, note: `exit ${res.status}, ${failure.class}`, failure };
   }
   // Adjudicate on the parsed severity, never on the text. A lens that writes
   // "no MUST FIX findings" is a pass, and substring matching would block it.
@@ -259,7 +269,8 @@ async function reviewLens(key, log) {
   const invalid = reviewError(parsed, name);
   if (invalid) {
     log(`  ! ${join(OUT, `${key}.json`)} is not the contract object — lens FAILED`);
-    return { key, name, state: "FAILED", must: 0, note: invalid };
+    diagnose(name, `${invalid}\n${out}`);
+    return { key, name, state: "FAILED", must: 0, note: "invalid_output", failure: classifyFailure({ kind: "invalid_output" }), leads: salvageLeads(parsed) };
   }
   const must = parsed.findings.filter((f) => f && f.severity === "MUST FIX").length;
   log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX)`);
@@ -309,8 +320,10 @@ for (const v of verdicts) {
   console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
 const blocked = verdicts.filter((v) => v.state !== "PASS");
+// A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
+const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), blocked.length ? "BLOCK" : "PASS");
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall);
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }
@@ -320,7 +333,7 @@ if (blocked.length) {
       console.log(`\n  [${v.name}] ${f.location}\n    ${f.detail}`);
     }
   }
-  console.log(`\nBLOCK — ${blocked.length} lens(es) blocked or failed.`);
+  console.log(`\n${overall} — ${blocked.length} lens(es) blocked or failed.`);
   process.exit(1);
 }
 console.log("\nPASS — no MUST FIX findings.");

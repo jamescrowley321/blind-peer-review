@@ -58,6 +58,24 @@ inputs:
     description: "mode=config: model for any enabled lens with no `lens_models` line. Empty means the action's own default."
     required: false
     default: '' 
+  preset:
+    description: |
+      mode=config and mode=lens: a named model preset from the action's presets/
+      directory (for example budget). It sets lens_models,
+      default_model and models_config together, from one file tested to keep the
+      three in step and backed by eval results (docs/model-selection.md, Presets).
+      Any of those three inputs set explicitly overrides the preset's value for
+      that input only. In mode=config the name is carried on every matrix entry,
+      so pass the matrix entry's preset to mode=lens and name it only once.
+      In mode=lens the preset supplies models_config only; the model is still
+      the `model` input (pass the matrix entry's model), because `model` has
+      a non-empty default and the lens job cannot see a config-job override.
+      The job warns when `model` differs from the preset's model for the lens.
+      It also warns when the matrix entry carries a preset this lens job was
+      not given.
+      An unknown name fails the job.
+    required: false
+    default: ''
   lens:
     description: "Which persona to run when mode=lens: cold_read | edge_case | acceptance | security | red_team."
     required: false
@@ -200,6 +218,30 @@ runs:
     #    example carried exactly the duplicate that check exists to prevent, just
     #    outside its reach. Logic is in scripts/lens-matrix.mjs (unit-tested in
     #    scripts/lens-matrix.test.mjs), same split as the models_config step. ──
+    # ── Model preset (mode=config and mode=lens): resolve `preset` against the
+    #    explicit lens_models / default_model / models_config and export the
+    #    effective values as EFFECTIVE_* for the steps below. Explicit inputs win,
+    #    field by field. With no preset the inputs pass through untouched. Logic in
+    #    scripts/presets.mjs (unit-tested in scripts/presets.test.mjs). ──
+    - name: Resolve the model preset
+      if: inputs.mode == 'config' || inputs.mode == 'lens'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PRESET: ${{ inputs.preset }}
+        LENS_MODELS: ${{ inputs.lens_models }}
+        DEFAULT_MODEL: ${{ inputs.default_model }}
+        MODELS_CONFIG: ${{ inputs.models_config }}
+        # mode=lens only: to warn when `model` is not the preset's model for
+        # this lens (the lens runs `model` either way; see the preset input).
+        MODE: ${{ inputs.mode }}
+        LENS: ${{ inputs.lens }}
+        MODEL: ${{ inputs.model }}
+        # mode=lens only: the config job's preset on this matrix entry (empty
+        # outside a matrix), to warn when the lens job was not given it.
+        MATRIX_PRESET: ${{ matrix.preset }}
+      run: node "${{ github.action_path }}/scripts/presets.mjs"
+
     - name: Resolve the lens matrix
       id: lens_matrix
       if: inputs.mode == 'config'
@@ -207,8 +249,9 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         ENABLED: ${{ inputs.enabled }}
-        LENS_MODELS: ${{ inputs.lens_models }}
-        DEFAULT_MODEL: ${{ inputs.default_model }}
+        LENS_MODELS: ${{ env.EFFECTIVE_LENS_MODELS }}
+        DEFAULT_MODEL: ${{ env.EFFECTIVE_DEFAULT_MODEL }}
+        PRESET: ${{ inputs.preset }}
       run: node "${{ github.action_path }}/scripts/lens-matrix.mjs"
 
     # ── Shared context: resolve the effective PR number and lens display names. ──
@@ -301,7 +344,9 @@ runs:
       if: inputs.mode == 'lens'
       shell: bash
       env:
-        MODELS_CONFIG: ${{ inputs.models_config }}
+        # The preset-resolved value: inputs.models_config when set, else the
+        # preset's, else empty. See "Resolve the model preset".
+        MODELS_CONFIG: ${{ env.EFFECTIVE_MODELS_CONFIG }}
         # The routing overrides are keyed by model id, so the step needs to know
         # which model this lens actually runs to tell whether they apply at all.
         MODEL: ${{ inputs.model }}
@@ -332,7 +377,7 @@ runs:
     - name: Run adversarial lens
       id: pi
       if: inputs.mode == 'lens'
-      uses: shaftoe/pi-coding-agent-action@f7496a9aea9798c5d52d39096d98d5c5b16559b3 # v2.30.0
+      uses: shaftoe/pi-coding-agent-action@63671c46f45edadc66938a67fa13c590773f803f # v2.31.0
       with:
         github_token: ${{ inputs.github_token }}
         provider: ${{ inputs.provider }}
@@ -348,6 +393,10 @@ runs:
         loaded_tools: ${{ env.EFFECTIVE_LOADED_TOOLS }}
         extensions: ${{ inputs.submit_findings_tool == 'true' && format('{0}/extensions/submit-findings.ts', github.action_path) || '' }}
         export_session_html: true
+        # The session JSONL is read by "Record attempt ledger" for the served
+        # model and cost (#213). It stays on the runner: only the ledger's
+        # allowlisted fields are uploaded.
+        export_session_jsonl: true
         prompt: ${{ env.COMPOSED_PROMPT }}
       env:
         # Where submit_findings writes the review. Set from runner.temp by this
@@ -385,6 +434,38 @@ runs:
           const { run } = require("${{ github.action_path }}/scripts/parse-and-post.cjs");
           await run({ core, github, context, env: process.env });
 
+    # ── Attempt ledger (#213): requested vs served model, elapsed, cost and
+    #    outcome for this lens, from the pi session. Writes the lens job's
+    #    summary and one JSON file the gate reads to say why a lens failed.
+    #    Display only, and never fails the job. ──
+    - name: Record attempt ledger
+      if: always() && inputs.mode == 'lens'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        LENS_KEY: ${{ inputs.lens }}
+        LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
+        MODEL: ${{ inputs.model }}
+        SESSION_JSONL_PATH: ${{ steps.pi.outputs.session_jsonl_path }}
+        DURATION_SECONDS: ${{ steps.pi.outputs.duration_seconds }}
+        PI_OUTCOME: ${{ steps.pi.outcome }}
+        POST_OUTCOME: ${{ steps.post.outcome }}
+        HEAD_SHA: ${{ steps.head.outputs.sha }}
+        LEDGER_DIR: ${{ runner.temp }}/bpr-attempt-ledger
+      with:
+        script: |
+          const { run } = require("${{ github.action_path }}/scripts/attempt-ledger.cjs");
+          await run({ core, github, context, env: process.env });
+
+    - name: Upload attempt ledger
+      if: always() && inputs.mode == 'lens'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: bpr-attempt-ledger-${{ inputs.lens }}
+        path: ${{ runner.temp }}/bpr-attempt-ledger/${{ inputs.lens }}.json
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 30
+
     - name: Upload review session
       if: always() && inputs.mode == 'lens' && steps.pi.outputs.session_html_path
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -394,12 +475,27 @@ runs:
         retention-days: 30
 
     # ── Merge gate (mode=gate): adjudicate the lenses on the head commit, fail closed. ──
+    # Ledgers the lens jobs of THIS workflow run uploaded. Optional: a caller
+    # whose gate runs in another workflow gets none, and the gate then says
+    # "unknown" for a failed lens, as before. Display only either way.
+    # Not merged: each artifact keeps its own directory, so the gate reads only
+    # bpr-attempt-ledger-<lens>/<lens>.json for each expected lens and keeps
+    # only that lens's attempts (see readLedgerDir).
+    - name: Download attempt ledgers
+      if: inputs.mode == 'gate'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: bpr-attempt-ledger-*
+        path: ${{ runner.temp }}/bpr-attempt-ledger
+
     - name: Aggregate lens results
       if: inputs.mode == 'gate'
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         EXPECTED: ${{ steps.ctx.outputs.expected }}
         PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
+        LEDGER_DIR: ${{ runner.temp }}/bpr-attempt-ledger
       with:
         script: |
           const { run } = require("${{ github.action_path }}/scripts/gate.cjs");

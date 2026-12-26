@@ -21,9 +21,10 @@ import { validateModelsConfig, complianceFloorGap } from "./models-config.mjs";
 const ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
 const limits = JSON.parse(readFileSync(new URL("./pi-openrouter-limits.json", import.meta.url), "utf8"));
 
-// The pinned engine does not override maxTokens. pi-ai 1.0.4's
-// api/simple-options.ts uses model.maxTokens, clamped down for prompt context.
-// Reserve the ceiling after the SDK's 4096-token context safety margin:
+// The pinned engine does not override maxTokens. pi-ai 1.7.0's
+// api/simple-options.ts uses model.maxTokens, clamped down for prompt context
+// with a margin of max(4096, 15% of estimated input). Reserve the ceiling after
+// the fixed 4096-token margin: exact for the probe's near-zero input,
 // conservative for large prompts, and
 // unlike a one-token probe subject to the same output-credit reservation.
 // Re-check the snapshot whenever the engine/SDK pin changes. No prices or

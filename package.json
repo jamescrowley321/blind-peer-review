@@ -17,6 +17,7 @@
     "scripts/",
     "lenses/",
     "contracts/",
+    "presets/",
     "citations/",
     "adapters/",
     "agents/",

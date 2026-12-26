@@ -111,3 +111,16 @@ test("every lens the example enables is in the registry", () => {
     assert.ok(NAMES[key], `example enables '${key}', which lenses/manifest.json does not define`);
   }
 });
+
+// A preset chosen in the config job has to reach the lens jobs, or the lens step
+// writes no routing floor while the config job printed one. Carrying it in the
+// matrix means the caller names it once and wires `preset: matrix.preset`.
+test("a preset is carried on every matrix entry", () => {
+  const m = buildMatrix({ enabled: "cold_read\nsecurity", lensModels: "", defaultModel: "a/b", names: NAMES, preset: "budget" });
+  assert.deepEqual(m.include.map((i) => i.preset), ["budget", "budget"]);
+});
+
+test("no preset: entries keep their old shape exactly", () => {
+  const m = buildMatrix({ enabled: "cold_read", lensModels: "", defaultModel: "a/b", names: NAMES });
+  assert.deepEqual(Object.keys(m.include[0]).sort(), ["lens", "model", "name"]);
+});

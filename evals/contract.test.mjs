@@ -1790,6 +1790,7 @@ describe("extracted step modules stay wired to action.yml", () => {
     ["Resolve context and lens names", "scripts/resolve-context.cjs"],
     ["Compose lens prompt", "scripts/compose-prompt.cjs"],
     ["Parse findings + post review", "scripts/parse-and-post.cjs"],
+    ["Record attempt ledger", "scripts/attempt-ledger.cjs"],
   ]) {
     test(`"${step}" requires ${mod}`, () => {
       const i = yml.indexOf(`- name: ${step}`);
@@ -2365,6 +2366,133 @@ describe("provider pre-check", () => {
 // that no workflow reports, preflight can only time out at 600s, and the Merge
 // Gate fails closed on every pull request with nothing in the logs naming the
 // cause.
+
+// ─────────────── "same repository" means same name, not "not a fork" (#178) ───────────────
+// `head.repo.fork` describes the HEAD REPOSITORY, not the relationship between
+// head and base. In a consumer repo that is itself a fork, every same-repo PR
+// reports `head.repo.fork == true`: preflight is skipped, the gate records the
+// PR as exempt, no lens runs and Merge Gate passes. Fail-open.
+
+describe("the same-repo check compares names, not head.repo.fork", () => {
+  const listYml = (dir) => {
+    const abs = pjoin(REPO_ROOT, dir);
+    return readdirSync(abs, { recursive: true }).filter((f) => /\.ya?ml$/.test(f)).map((f) => pjoin(dir, f));
+  };
+  const FILES = [...listYml("examples"), ...listYml("adapters"), ...listYml(".github/workflows"), "action.yml"];
+
+  test("the file walk reaches nested adapters", () => {
+    // `recursive` is silently ignored before Node 20.1; engines allows 20.0.
+    assert.ok(FILES.includes(pjoin("adapters", "github-claude", "lens-review.yml")), "nested adapter workflows are not being checked");
+  });
+
+  for (const f of FILES) {
+    test(`${f}: no head.repo.fork condition`, () => {
+      // Comments may name it (to explain why it is wrong); conditions may not.
+      const code = rf(pjoin(REPO_ROOT, f), "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+      assert.ok(!/head\.repo\.fork/.test(code),
+        "head.repo.fork is true for same-repo PRs in a forked consumer repo — compare head.repo.full_name with github.repository");
+    });
+  }
+
+  test("the example caller gates preflight and the merge gate on full_name", () => {
+    const wf = rf(pjoin(REPO_ROOT, "examples/caller-workflow.yml"), "utf8");
+    const same = wf.match(/github\.event\.pull_request\.head\.repo\.full_name == github\.repository/g) || [];
+    const diff = wf.match(/github\.event\.pull_request\.head\.repo\.full_name != github\.repository/g) || [];
+    assert.ok(same.length >= 3, `expected the same-repo test on preflight, fail-closed and adjudicate; found ${same.length}`);
+    assert.ok(diff.length >= 1, "the exempt step no longer recognises cross-repo PRs by name");
+  });
+});
+
+// ─────────────── caller example: who, when, and what a skipped job means (#179) ───────────────
+
+describe("the example caller's triggers and gate", () => {
+  const wf = rf(pjoin(REPO_ROOT, "examples/caller-workflow.yml"), "utf8");
+  const code = wf.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const job = (name) => {
+    const m = code.match(new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z_-]+:\\n|$)`));
+    assert.ok(m, `no ${name} job`);
+    return m[1];
+  };
+  const step = (body, name) => {
+    const m = body.match(new RegExp(`- name: ${name}\\n([\\s\\S]*?)(?=\\n      - name:|$)`));
+    assert.ok(m, `no "${name}" step`);
+    return m[1];
+  };
+
+  test("only a run Dependabot both authored and triggered is exempt", () => {
+    // Author alone: a human push to a dependabot/* branch would skip review.
+    // Actor alone: anyone who can make Dependabot act could exempt any PR.
+    // Requiring both errs toward reviewing.
+    // Never on `edited`: a human commit may be at head by then.
+    const exempt = "github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]' && github.event.action != 'edited'";
+    const notExempt = "(github.event.pull_request.user.login != 'dependabot[bot]' || github.actor != 'dependabot[bot]' || github.event.action == 'edited')";
+    assert.ok(job("preflight").includes(notExempt), "preflight's Dependabot skip is not author AND actor");
+    const gate = job("gate");
+    assert.ok(step(gate, "Record exempt PR").includes(exempt), "the exempt step does not require author AND actor");
+    const names = ["Record draft PR", "Fail closed when prerequisites did not succeed", "Adjudicate lenses", "Fail unless the lenses were adjudicated"];
+    for (const name of names) {
+      assert.ok(step(gate, name).includes(notExempt), `"${name}" does not use the author-AND-actor exemption`);
+    }
+    // No other Dependabot test may creep back in alongside: preflight + the
+    // exempt step + each named step, two mentions apiece.
+    assert.equal((code.match(/dependabot\[bot\]/g) || []).length, 2 * (2 + names.length), "an extra or missing Dependabot condition");
+  });
+
+  test("drafts run no paid lens", () => {
+    assert.match(job("preflight"), /github\.event\.pull_request\.draft == false/, "preflight (and so every lens) runs on drafts");
+    assert.match(job("review"), /needs: \[[^\]]*preflight/, "the lenses no longer cascade from preflight's draft skip");
+    assert.match(wf, /types: \[[^\]]*ready_for_review/, "nothing re-triggers when a draft is marked ready");
+  });
+
+  test("a draft leaves a FAILING gate, and a ready PR is always adjudicated", () => {
+    // A passing draft gate is the only Merge Gate on the commit until the
+    // ready_for_review run's gate starts — long enough to merge through.
+    const gate = job("gate");
+    const draft = step(gate, "Record draft PR");
+    assert.match(draft, /draft == true/);
+    assert.match(draft, /exit 1/, "a draft's gate passes — it must fail until a ready run adjudicates");
+    // Marking a draft ready cancels its in-progress run. With an implicit
+    // success() this step would skip, every step would skip, and the gate
+    // would finish green.
+    assert.match(draft, /if: >-\n\s*always\(\) &&/, "the draft step skips in a cancelled run");
+    for (const name of ["Fail closed when prerequisites did not succeed", "Adjudicate lenses"]) {
+      assert.match(step(gate, name), /github\.event\.pull_request\.draft == false/, `"${name}" also fires on drafts`);
+    }
+  });
+
+  test("the gate still runs on cancellation, so a cancelled run cannot report a skipped (= passing) check", () => {
+    // A skipped required check counts as success. `!cancelled()` would turn a
+    // manually cancelled run into a passing Merge Gate.
+    const gate = job("gate");
+    assert.match(gate, /if: always\(\)/);
+    // A step `if:` without a status function gets an implicit success(), which
+    // is false once the run is cancelled — the fail-closed step needs its own.
+    assert.match(step(gate, "Fail closed when prerequisites did not succeed"), /if: >-\n\s*always\(\) &&/);
+    assert.match(step(gate, "Fail closed when prerequisites did not succeed"), /cancelled or timed out/);
+  });
+
+  test("a non-exempt ready PR cannot pass the gate unless Adjudicate passed", () => {
+    // Backstop for the implicit success() that skips steps in a cancelled run.
+    const gate = job("gate");
+    assert.match(step(gate, "Adjudicate lenses"), /(^|\n)\s*id: adjudicate\n/);
+    const last = step(gate, "Fail unless the lenses were adjudicated");
+    assert.match(last, /if: >-\n\s*always\(\) &&/);
+    assert.match(last, /steps\.adjudicate\.outcome != 'success'/);
+    assert.match(last, /draft == false/);
+    assert.match(last, /exit 1/);
+    assert.ok(gate.trimEnd().endsWith(last.trimEnd()), "the backstop must be the gate's last step");
+  });
+
+  test("the no-retry decision is documented where the gate is", () => {
+    assert.match(wf, /never retries a lens/);
+    assert.match(wf, /"Re-run failed jobs" re-runs just that lens/);
+  });
+
+  test("the edited trigger's comment does not promise a narrowed re-run", () => {
+    assert.ok(!/re-runs? only the policy lens/i.test(wf));
+    assert.match(wf, /re-runs EVERY enabled lens/, "the comment no longer states what an edit costs");
+  });
+});
 
 describe("docs and examples agree with the shipped major", () => {
   const DOCS = ["README.md", "examples/caller-workflow.yml", "docs/model-selection.md", "docs/evals.md"];

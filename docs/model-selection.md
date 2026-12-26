@@ -632,6 +632,15 @@ keep the preset's floors, a model without an entry fails the lens step
 (`complianceFloorGap`). It does not run unfloored. To require ZDR, pass your
 own `models_config` with `"zdr": true`, using only models you have checked.
 
+**`mode: lens` takes the model from `model`, not the preset.** In the lens job
+the preset supplies `models_config` only. The lens runs the `model` input, which
+should be `${{ matrix.model }}`: the config job has already resolved the preset
+into each entry's model. The lens job cannot pick the model from the preset
+because `model` has a non-empty default, so "unset" and "set to the default"
+look the same. It also never sees a config-job override of `lens_models`. When
+`model` differs from the preset's model for that lens, the job prints a warning
+and runs `model`. If `model` has no routing entry, the floor check fails the job.
+
 **What every shipped preset is tested for** (`scripts/presets.test.mjs`, offline):
 
 - its `models_config` passes the action's strict allowlist (`validateModelsConfig`);
@@ -725,8 +734,9 @@ Before you dispatch, price each run with §6's formula,
 `(123 × 20k / 1e6) × $in + (123 × 1.5k / 1e6) × $out`, using the candidate's
 current catalogue price. This document does not record `gpt-6.1-sol`'s price.
 
-**Local runs.** `--preset` picks each lens's model, and `--model` / `MODEL`
-overrides it. The preset's routing floors are not yet written locally: the
+**Local runs.** `--preset` (or `BPR_PRESET`; `--preset` wins) picks each
+lens's model. `--model` / `MODEL` overrides it for every lens, and the runner
+says so. `--preset` with no value is an error. The preset's routing floors are not yet written locally: the
 runner never edits `~/.pi/agent/models.json`, so a local request is routed by
 that file and your account settings. An isolated per-run pi config (#215) is
 what applies the floors locally.

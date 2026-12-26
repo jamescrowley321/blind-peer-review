@@ -183,10 +183,14 @@ function clears(lensScore, t) {
     && lensScore.jsonValidityRate >= t.jsonValidity;
 }
 
-/** Sort key: newest first — results dir (dated) then run id. */
+/**
+ * Sort key, compared as a string: the results directory's date prefix, then the
+ * zero-padded run id. Only the date is taken from the directory name: the rest
+ * of it ('ceiling-8000' vs 'ceiling-32000') does not order runs in time.
+ */
 function recency(rel) {
-  const m = rel.match(/results\/([^/]+)\/.*\.(\d+)\.json$/);
-  return m ? `${m[1]}#${m[2].padStart(14, "0")}` : rel;
+  const m = rel.match(/results\/(\d{4}-\d{2}-\d{2})[^/]*\/.*\.(\d+)\.json$/);
+  return m ? `${m[1]}#${m[2].padStart(20, "0")}` : `0000-00-00#${rel}`;
 }
 
 /**
@@ -230,8 +234,12 @@ export function checkEvidence(p, { names, root }) {
       continue;
     }
     const runs = [];
+    const seen = new Set();
     for (const rel of cited) {
       const abs = resolve(root, rel);
+      // One run cited twice would count twice towards the majority rule.
+      if (seen.has(abs)) { problems.push(`${model}: cites ${rel} more than once`); continue; }
+      seen.add(abs);
       if (!abs.startsWith(resultsRoot + sep)) { problems.push(`${model}: ${rel} is outside evals/results/`); continue; }
       if (!existsSync(abs)) { problems.push(`${model}: ${rel} does not exist`); continue; }
       const r = JSON.parse(readFileSync(abs, "utf8"));
@@ -241,7 +249,7 @@ export function checkEvidence(p, { names, root }) {
       runs.push({ rel, r });
     }
     for (const rel of allValid[model] ?? []) {
-      if (!cited.includes(rel)) problems.push(`${model}: does not cite valid run ${rel}`);
+      if (!seen.has(resolve(root, rel))) problems.push(`${model}: does not cite valid run ${rel}`);
     }
     if (!runs.length) continue;
     runs.sort((a, b) => (recency(a.rel) < recency(b.rel) ? 1 : -1));
@@ -305,6 +313,25 @@ export function localModelChooser({ preset = "", model = null, fallback, root })
   };
 }
 
+/**
+ * mode=lens: the lens runs the action's `model` input, which in the documented
+ * setup is the config job's matrix entry (`model: ${{ matrix.model }}`). The
+ * preset does not choose it here, for two reasons: `model` has a non-empty
+ * default, so the action cannot tell "unset" from "set to the default"; and a
+ * config job may have overridden the preset's lens_models, which the lens job
+ * never sees. The preset's part in mode=lens is models_config. This returns a
+ * warning when the model differs from the preset's choice for the lens, or null.
+ */
+export function lensModeNote({ preset = "", lens, model, actionPath }) {
+  const name = String(preset || "").trim();
+  if (!name) return null;
+  const want = presetModelFor(loadPreset(name, actionPath), lens);
+  if (!model || model === want) return null;
+  return `${lens} runs ${model}, but preset '${name}' gives it ${want}. In mode=lens the model comes from the ` +
+    "`model` input, not the preset: pass `model: ${{ matrix.model }}` from the config job, or ignore this if " +
+    "the config job overrode lens_models or default_model on purpose.";
+}
+
 /** GITHUB_ENV text for {NAME: value}, each heredoc-delimited with a random token. */
 export function envFileEntries(vars) {
   let out = "";
@@ -332,6 +359,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       EFFECTIVE_DEFAULT_MODEL: r.defaultModel,
       EFFECTIVE_MODELS_CONFIG: r.modelsConfig,
     }));
+    if (process.env.MODE === "lens") {
+      const note = lensModeNote({ preset: r.preset ?? "", lens: process.env.LENS, model: process.env.MODEL, actionPath: process.env.ACTION_PATH || "." });
+      if (note) console.log(`::warning::${note}`);
+    }
     if (!r.preset) console.log("No preset: lens_models, default_model and models_config are used as given.");
     else {
       const explicit = ["lens_models", "default_model", "models_config"].filter((f) => !r.fromPreset.includes(f));

@@ -202,6 +202,33 @@ test("the documents config is strict: every wrong shape is refused by name", () 
   for (const [raw, re] of cases) assert.throws(() => valid(raw), re, JSON.stringify(raw));
 });
 
+// #234 (PR #251) shares the same top-level `documents` object: `index` holds
+// catalog/glossary/decisions/plans globs and `budgets` the source-context
+// limits. Both are accepted and validated by the same rules #251 applies, so a
+// repo that sets them does not break local dispatch.
+test("the #234 index and budgets sub-keys are accepted and kept", () => {
+  const cfg = valid({ paths: ["kb/**"], index: { glossary: ["docs/glossary.md"], decisions: ["docs/decisions/**"] }, budgets: { maxDocuments: 80, maxTerms: 20 } });
+  assert.deepEqual(cfg.index, { glossary: ["docs/glossary.md"], decisions: ["docs/decisions/**"] });
+  assert.deepEqual(cfg.budgets, { maxDocuments: 80, maxTerms: 20 });
+});
+
+test("the #234 index and budgets sub-keys are validated strictly", () => {
+  const cases = [
+    [{ index: [] }, /index must be an object/],
+    [{ index: { notes: ["a/**"] } }, /index: unknown key\(s\): notes \(known: catalog, glossary, decisions, plans\)/],
+    [{ index: { glossary: "docs/glossary.md" } }, /index\.glossary must be an array of globs/],
+    [{ index: { plans: ["../x"] } }, /index\.plans: .*glob/],
+    [{ index: { plans: Array(51).fill("a/**") } }, /index\.plans has more than 50 globs/],
+    [{ budgets: { maxHitsPerTerm: 201 } }, /above its ceiling of 200/],
+    [{ budgets: 5 }, /budgets must be an object/],
+    [{ budgets: { maxWidgets: 1 } }, /budgets: unknown key\(s\): maxWidgets/],
+    [{ budgets: { maxDocuments: 0 } }, /budgets\.maxDocuments must be a positive integer/],
+    [{ budgets: { maxDocuments: 1.5 } }, /budgets\.maxDocuments must be a positive integer/],
+    [{ budgets: { maxDocuments: 1001 } }, /budgets\.maxDocuments is 1001, above its ceiling of 1000/],
+  ];
+  for (const [raw, re] of cases) assert.throws(() => valid(raw), re, JSON.stringify(raw));
+});
+
 test("errors name the file they came from", () => {
   assert.throws(() => valid({ nope: 1 }), /^Error: config\.json: documents: /);
 });

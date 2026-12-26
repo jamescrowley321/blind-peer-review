@@ -125,7 +125,15 @@ function lensesForMode({ manifest, mode, documents = {} }) {
 
 // ───────────────────────────── config ─────────────────────────────
 
-const DOC_KEYS = ["paths", "exclude", "threshold", "lenses", "references", "templates"];
+const DOC_KEYS = ["paths", "exclude", "threshold", "lenses", "references", "templates", "index", "budgets"];
+
+// The source-context keys #234 (scripts/source-context.mjs, PR #251) reads from
+// the same `documents` object. Mirrored here, with the same rules and limits,
+// so one config validates the same way in both places. Keep in step with
+// source-context.mjs CATEGORIES / DEFAULT_BUDGETS / BUDGET_CEILINGS / MAX_GLOBS.
+const INDEX_CATEGORIES = ["catalog", "glossary", "decisions", "plans"];
+const MAX_INDEX_GLOBS = 50;
+const BUDGET_CEILINGS = { maxDocuments: 1000, maxBytes: 16 * 1024 * 1024, maxChars: 4_000_000, maxLinks: 2000, maxTerms: 500, maxHitsPerTerm: 200 };
 const TEMPLATE_KEYS = ["name", "paths", "lenses", "required_headings"];
 
 /**
@@ -141,6 +149,8 @@ const TEMPLATE_KEYS = ["name", "paths", "lenses", "required_headings"];
  *   templates   [{ name, paths, lenses?, required_headings? }] — documents under
  *               `paths` follow template `name`; only `lenses` review them, and
  *               `required_headings` are the headings the template expects
+ *   index       #234: { catalog|glossary|decisions|plans: [globs] } for source context
+ *   budgets     #234: positive integer limits on the source-context bundle
  */
 function validateDocumentsConfig(raw, { knownLenses, source = "config" }) {
   const fail = (m) => { throw new Error(`${source}: documents: ${m}`); };
@@ -168,6 +178,27 @@ function validateDocumentsConfig(raw, { knownLenses, source = "config" }) {
     out.threshold = raw.threshold;
   }
   if (raw.lenses !== undefined) out.lenses = lensList(raw.lenses, "lenses");
+  if (raw.index !== undefined) {
+    if (!object(raw.index)) fail("index must be an object");
+    const bad = Object.keys(raw.index).filter((k) => !INDEX_CATEGORIES.includes(k));
+    if (bad.length) fail(`index: unknown key(s): ${bad.join(", ")} (known: ${INDEX_CATEGORIES.join(", ")})`);
+    out.index = {};
+    for (const [cat, list] of Object.entries(raw.index)) {
+      if (Array.isArray(list) && list.length > MAX_INDEX_GLOBS) fail(`index.${cat} has more than ${MAX_INDEX_GLOBS} globs`);
+      out.index[cat] = globs(list, `index.${cat}`);
+    }
+  }
+  if (raw.budgets !== undefined) {
+    if (!object(raw.budgets)) fail("budgets must be an object");
+    const bad = Object.keys(raw.budgets).filter((k) => !(k in BUDGET_CEILINGS));
+    if (bad.length) fail(`budgets: unknown key(s): ${bad.join(", ")} (known: ${Object.keys(BUDGET_CEILINGS).join(", ")})`);
+    out.budgets = {};
+    for (const [k, v] of Object.entries(raw.budgets)) {
+      if (!Number.isSafeInteger(v) || v < 1) fail(`budgets.${k} must be a positive integer`);
+      if (v > BUDGET_CEILINGS[k]) fail(`budgets.${k} is ${v}, above its ceiling of ${BUDGET_CEILINGS[k]}`);
+      out.budgets[k] = v;
+    }
+  }
   if (raw.templates !== undefined) {
     if (!Array.isArray(raw.templates)) fail("templates must be an array");
     const names = new Set();

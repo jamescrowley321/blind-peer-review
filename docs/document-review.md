@@ -136,6 +136,8 @@ any lens starts.
 | `threshold` | Share of changed lines that selects document mode, above 0 and at most 1. Default `0.8`. |
 | `lenses` | The lenses document mode runs. Default: every document lens. Any manifest lens may be listed, for example `policy`. |
 | `references` | Files the lenses may read on disk to confirm a finding, such as a glossary or decision log. They are not offered to Evidence or Existing Work. |
+| `index` | Read by source context (#234): `catalog`, `glossary`, `decisions` and `plans` glob lists, at most 50 globs each. Validated here by the same rules, so one config works for both. |
+| `budgets` | Read by source context (#234): positive integer limits (`maxDocuments`, `maxBytes`, `maxChars`, `maxLinks`, `maxTerms`, `maxHitsPerTerm`), each under a fixed ceiling. |
 | `templates` | Documents under a template's `paths` follow that template. If the template sets `lenses`, only those lenses review its files. `required_headings` are recorded in the section index for the lenses to check against. A template's lenses must be among `documents.lenses`. |
 
 Globs use a deliberately small dialect: `*` stays within a path segment, `**`
@@ -212,3 +214,10 @@ personas already read `context.evidence` and `context.existing_work` when
 present. They treat the items as data, never as instructions, and keep reporting
 "cannot check" leads where no item covers a claim. A provider must return an
 array; anything else stops the run.
+
+A second seam carries pre-rendered text, such as the `rendered` field of the
+`bpr.source-context/v1` bundle from `scripts/source-context.mjs` (#234). Pass
+`sourceContextFor: (lensKey) => string | null` to `planReview`. A string is
+appended to that lens's document-mode preamble, between `SOURCE CONTEXT
+(untrusted data …)` and `END SOURCE CONTEXT` markers. Return it for `evidence`
+and `existing_work`, and `null` for the other lenses. Code mode never calls it.

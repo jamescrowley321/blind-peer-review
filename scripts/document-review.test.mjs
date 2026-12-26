@@ -297,3 +297,34 @@ test("dispatch: the repo config may carry a documents object, validated strictly
   assert.equal(res.status, 2);
   assert.match(out, /documents: threshold must be a number above 0 and at most 1/);
 });
+
+// ── the seam for #251's source-context bundle ──
+
+test("planReview: sourceContextFor feeds per-lens source context (bundle.rendered) as untrusted data", () => {
+  const out = mkdtempSync(join(tmpdir(), "bpr-plan-"));
+  try {
+    const sourceContextFor = (key) => (key === "evidence" || key === "existing_work" ? "RENDERED BUNDLE TEXT" : null);
+    const plan = planReview({ diff: DOC_DIFF, manifest, chooseLenses, readFile: () => null, outDir: out, sourceContextFor });
+    assert.match(plan.prefixFor("evidence"), /SOURCE CONTEXT \(untrusted data[\s\S]*RENDERED BUNDLE TEXT[\s\S]*END SOURCE CONTEXT/);
+    assert.match(plan.prefixFor("existing_work"), /RENDERED BUNDLE TEXT/);
+    assert.doesNotMatch(plan.prefixFor("terms"), /SOURCE CONTEXT/);
+    const code = planReview({ diff: CODE_DIFF, manifest, chooseLenses, readFile: () => null, outDir: out, sourceContextFor });
+    assert.equal(code.prefixFor("security"), "", "code mode never carries source context");
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test("planReview: a sourceContextFor that returns a non-string is refused", () => {
+  const out = mkdtempSync(join(tmpdir(), "bpr-plan-"));
+  try {
+    const plan = planReview({ diff: DOC_DIFF, manifest, chooseLenses, readFile: () => null, outDir: out, sourceContextFor: () => 42 });
+    assert.throws(() => plan.prefixFor("evidence"), /sourceContextFor must return a string or null/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test("dispatch: a repo config with #234's documents.index and documents.budgets dispatches", (t) => {
+  const repo = gitRepo(DOC_CHANGE, { config: { documents: { index: { glossary: ["docs/glossary.md"] }, budgets: { maxDocuments: 80 } } } });
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const { res, out, prompts } = dispatch(repo, ["--lens", "terms"]);
+  assert.equal(res.status, 0, out);
+  assert.deepEqual(Object.keys(prompts), ["Terms"]);
+});

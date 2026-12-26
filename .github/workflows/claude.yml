@@ -246,8 +246,10 @@ jobs:
             echo "apt-get attempt $i failed, retrying..."
             sleep 5
           done
-          command -v bwrap > /dev/null && command -v socat > /dev/null ||
-            { echo "::error::bubblewrap or socat is not installed, so the session's Bash sandbox cannot start."; exit 1; }
+          if ! command -v bwrap > /dev/null || ! command -v socat > /dev/null; then
+            echo "::error::bubblewrap or socat is not installed, so the session's Bash sandbox cannot start."
+            exit 1
+          fi
           smoke() { bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-user true; }
           if ! smoke 2> /dev/null; then
             if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then

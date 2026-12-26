@@ -179,8 +179,10 @@ test("an unknown lens key fails", () => {
   assert.throws(() => validate(preset({ lens_models: { cold_reed: "z-ai/glm-5.2" } })), /unknown lens: cold_reed/);
 });
 
-test("a non-string lens model fails (a list per lens is #212, not this format yet)", () => {
-  assert.throws(() => validate(preset({ lens_models: { cold_read: ["z-ai/glm-5.2"] } })), /lens_models\.cold_read/);
+test("a lens model is a slug or a list of slugs (a fallback chain, #212); anything else fails", () => {
+  assert.doesNotThrow(() => validate(preset({ lens_models: { cold_read: ["z-ai/glm-5.2"] } })));
+  assert.throws(() => validate(preset({ lens_models: { cold_read: 5 } })), /lens_models\.cold_read/);
+  assert.throws(() => validate(preset({ lens_models: { cold_read: "z-ai/glm-5.2, google/gemini-3.8-flash" } })), /lens_models\.cold_read.*JSON list/);
 });
 
 test("a missing default_model fails", () => {
@@ -199,7 +201,7 @@ test("a reserved key in lens_models fails", () => {
 
 test("a lens_models that is not an object fails", () => {
   for (const bad of ["x", [], 1, ["z-ai/glm-5.2"]]) {
-    assert.throws(() => validate(preset({ lens_models: bad })), /lens_models must be an object of <lens>: <model>/, JSON.stringify(bad));
+    assert.throws(() => validate(preset({ lens_models: bad })), /lens_models must be an object of <lens>: <model or list>/, JSON.stringify(bad));
   }
 });
 
@@ -519,6 +521,10 @@ const prompt = readFileSync(0, "utf8");
 // The persona's title line names the lens: "# Cold Read — ...".
 const lens = ((prompt.match(/^# (.+?) —/m) || [])[1] || "?").replace(/ /g, "_");
 appendFileSync(${JSON.stringify(log)}, "lens=" + lens + " " + process.argv.slice(2).join(" ") + "\\n");
+// The routing floors pi was given: the private sandbox's models.json, if any.
+let floors = "none";
+try { floors = readFileSync(process.env.PI_CODING_AGENT_DIR + "/models.json", "utf8").replace(/\\s+/g, ""); } catch {}
+appendFileSync(${JSON.stringify(log + ".floors")}, floors + "\\n");
 process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findings: [] }));
 `);
   spawnSync("chmod", ["+x", fakePi]);
@@ -526,7 +532,9 @@ process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findin
     cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, HOME: repo, PI_BIN: fakePi, ...env },
   });
   const argv = readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
-  return { res, argv, out: res.stdout + res.stderr };
+  let floors = [];
+  try { floors = readFileSync(log + ".floors", "utf8").trim().split("\n").filter(Boolean); } catch { /* pi never ran */ }
+  return { res, argv, floors, out: res.stdout + res.stderr };
 }
 
 // Lenses run in parallel, so the log is in completion order: key it by lens.
@@ -569,13 +577,42 @@ test("run-local --preset: ALLOW_UNFLOORED_MODEL=true runs past a gap, with a war
   assert.match(out, /warning: .*'google\/gemini-3\.8-flash'/);
 });
 
-test("run-local --preset banner: names each lens's model and where the floors come from", () => {
+test("run-local --preset banner: names each lens's model and which floors apply", () => {
   const none = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"]);
   assert.match(none.out, /preset 'budget': cold_read → z-ai\/glm-5\.2, security → google\/gemini-3\.8-flash/);
-  assert.match(none.out, /no MODELS_CONFIG: these requests carry no routing floor/);
-  assert.doesNotMatch(none.out, /#239/);
+  assert.match(none.out, /routing floors from preset 'budget' models_config, checked for z-ai\/glm-5\.2, google\/gemini-3\.8-flash/);
+  assert.doesNotMatch(none.out, /carry none|#239/);
   const some = runLocal(["--preset", "budget", "--lens", "cold_read"], { MODELS_CONFIG: cfg("z-ai/glm-5.2") });
-  assert.match(some.out, /routing floors from MODELS_CONFIG, checked for z-ai\/glm-5\.2/);
+  assert.match(some.out, /routing floors from MODELS_CONFIG \(in place of preset 'budget' floors\), checked for z-ai\/glm-5\.2/);
+});
+
+test("run-local --preset with no MODELS_CONFIG: pi gets the preset's own routing floors", () => {
+  const { argv, floors, out } = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"]);
+  assert.equal(argv.length, 2, out);
+  const expected = JSON.stringify(loadPreset("budget", ROOT).models_config.providers.openrouter.modelOverrides["z-ai/glm-5.2"]);
+  for (const f of floors) {
+    assert.notEqual(f, "none", "pi ran with no routing floors");
+    assert.ok(f.includes(expected), `glm-5.2's preset floor (quantizations, require_parameters) reaches pi: ${f}`);
+  }
+});
+
+test("run-local --preset with MODELS_CONFIG: MODELS_CONFIG wins over the preset's floors", () => {
+  const { floors, out } = runLocal(["--preset", "budget", "--lens", "cold_read"], { MODELS_CONFIG: cfg("z-ai/glm-5.2") });
+  assert.equal(floors.length, 1, out);
+  assert.doesNotMatch(floors[0], /quantizations|require_parameters/);
+  assert.match(floors[0], /"data_collection":"deny"/);
+});
+
+test("run-local --preset: a model the preset's floors do not cover fails closed with no MODELS_CONFIG", () => {
+  const { res, argv, out } = runLocal(["--preset", "budget", "--model", "anthropic/claude-sonnet-5", "--lens", "cold_read"]);
+  assert.notEqual(res.status, 0, out);
+  assert.match(out, /anthropic\/claude-sonnet-5/);
+  assert.equal(argv.length, 0, "pi must not run");
+});
+
+test("run-local with no preset and no MODELS_CONFIG says the requests carry no routing floor", () => {
+  const { out } = runLocal(["--lens", "cold_read"]);
+  assert.match(out, /no routing floors: these requests carry none/);
 });
 
 test("run-local --preset runs each lens on the preset's model", () => {
@@ -628,7 +665,9 @@ test("run-local --model with no value is an error, not 'every lens runs undefine
 });
 
 test("run-local: an exported MODEL overriding a preset says so, and names the model every lens runs", () => {
-  const { argv, out } = runLocal(["--lens", "cold_read", "--lens", "security"], { BPR_PRESET: "budget", MODEL: "anthropic/claude-sonnet-5" });
+  // The preset's floors still apply (#215) and do not cover this model, so the
+  // run states that running it unfloored is intended.
+  const { argv, out } = runLocal(["--lens", "cold_read", "--lens", "security"], { BPR_PRESET: "budget", MODEL: "anthropic/claude-sonnet-5", ALLOW_UNFLOORED_MODEL: "true" });
   assert.equal(argv.length, 2, out);
   assert.doesNotMatch(out, /cold_read →/);
   for (const a of argv) assert.match(a, /--model anthropic\/claude-sonnet-5/);
@@ -637,7 +676,7 @@ test("run-local: an exported MODEL overriding a preset says so, and names the mo
 });
 
 test("run-local: --model overriding a preset says so too", () => {
-  const { argv, out } = runLocal(["--preset", "budget", "--model", "anthropic/claude-sonnet-5", "--lens", "cold_read"]);
+  const { argv, out } = runLocal(["--preset", "budget", "--model", "anthropic/claude-sonnet-5", "--lens", "cold_read"], { ALLOW_UNFLOORED_MODEL: "true" });
   assert.match(argv[0], /--model anthropic\/claude-sonnet-5/);
   assert.match(out, /--model anthropic\/claude-sonnet-5 overrides preset 'budget'/);
 });

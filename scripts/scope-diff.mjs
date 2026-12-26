@@ -3,7 +3,7 @@
 // untracked files. Usage: node scope-diff.mjs [--base <ref>] [--repo <dir>]
 //                                          [--out <patch>] (default: .blind-peer-review/out/review-diff.patch)
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, copyFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, copyFileSync, rmSync, existsSync, lstatSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,25 @@ const { writeOutput } = outputTools;
 
 const LIMIT = 64 * 1024 * 1024;
 
-export function scopeDiff({ repo = process.cwd(), base = null, out = ".blind-peer-review/out/review-diff.patch" } = {}) {
+// What lstat calls each kind of path that holds no reviewable content. Claude
+// Code's Linux Bash sandbox bind-mounts /dev/null over shell dotfiles at the
+// checkout root, so inside it `git ls-files --others` lists `.bash_profile`
+// and the rest as untracked while `git diff --no-index` cannot hash them.
+const NON_REGULAR = [
+  ["isCharacterDevice", "char device"],
+  ["isBlockDevice", "block device"],
+  ["isFIFO", "FIFO"],
+  ["isSocket", "socket"],
+];
+
+export function describeScope({ base, untracked, skipped = [] }) {
+  const skip = skipped.length
+    ? `; skipped ${skipped.length} untracked non-regular file(s) with no reviewable content: ${skipped.map(({ path, kind }) => `${path} (${kind})`).join(", ")}`
+    : "";
+  return `Scope: merge base with ${base} through working tree, including ${untracked.length} untracked file(s)${skip}.`;
+}
+
+export function scopeDiff({ repo = process.cwd(), base = null, out = ".blind-peer-review/out/review-diff.patch", lstat = lstatSync } = {}) {
   const git = (args, extraEnv = {}) => execFileSync("git", args, { cwd: repo, env: { ...process.env, ...extraEnv }, encoding: "utf8", maxBuffer: LIMIT, stdio: ["ignore", "pipe", "pipe"] });
   const root = git(["rev-parse", "--show-toplevel"]).replace(/\n$/, "");
   repo = root;
@@ -43,8 +61,25 @@ export function scopeDiff({ repo = process.cwd(), base = null, out = ".blind-pee
   try { mergeBase = git(["merge-base", baseCommit, head]).trim(); }
   catch { throw new Error(`base ${JSON.stringify(base)} shares no merge base with HEAD`); }
   const outputPath = resolve(root, out);
-  const untracked = git(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).blind-peer-review/out"])
+  const listed = git(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).blind-peer-review/out"])
     .split("\0").filter(Boolean).filter((path) => resolve(root, path) !== outputPath);
+  // Devices, FIFOs and sockets are skipped, loudly. Everything else, symlinks
+  // included (git diffs a link as mode 120000 with its target as content), goes
+  // to git unchanged. An lstat failure fails closed, as git would.
+  const untracked = [];
+  const skipped = [];
+  for (const path of listed) {
+    let stats;
+    try { stats = lstat(join(root, path)); }
+    catch (e) { throw new Error(`cannot stat untracked file ${JSON.stringify(path)}: ${e.message}`); }
+    const kind = NON_REGULAR.find(([test]) => stats[test]())?.[1];
+    if (kind) {
+      skipped.push({ path, kind });
+      warnings.push(`skipped untracked non-regular file ${path} (${kind})`);
+    } else {
+      untracked.push(path);
+    }
+  }
   const basePaths = new Set(git(["ls-tree", "-r", "--name-only", "-z", mergeBase]).split("\0"));
   const recreated = untracked.filter((path) => basePaths.has(path));
   const diffArgs = ["-c", "color.ui=false", "diff", "--no-ext-diff", "--no-textconv", "--binary", mergeBase, "--", ".", ":(exclude).blind-peer-review/out"];
@@ -79,7 +114,7 @@ export function scopeDiff({ repo = process.cwd(), base = null, out = ".blind-pee
     if (result.error || ![0, 1].includes(result.status)) throw new Error(`cannot diff untracked file ${JSON.stringify(path)}: ${result.error?.message || result.stderr}`);
     diff += result.stdout;
   }
-  return { diff, base, mergeBase, warnings, untracked, root, outputPath };
+  return { diff, base, mergeBase, warnings, untracked, skipped, root, outputPath };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -96,7 +131,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const scoped = scopeDiff(options);
     writeOutput(scoped.outputPath, scoped.diff);
     for (const warning of scoped.warnings) console.error(`scope-diff: warning: ${warning}`);
-    console.log(`Scope: merge base with ${scoped.base} through working tree, including ${scoped.untracked.length} untracked file(s).`);
+    console.log(describeScope(scoped));
     console.log(scoped.diff ? `Patch: ${scoped.outputPath}` : "No changes in scope — nothing to review.");
   } catch (e) {
     console.error(`scope-diff: ${e.message}`);

@@ -595,3 +595,85 @@ distinct models it resolved, to cross-check against the block.
 This interacts with §2: a ZDR floor that is silently not applied does not fail
 loudly the way a ZDR-blocked model does. The model simply routes somewhere you
 excluded on purpose, and the review looks completely normal.
+
+## 9. Presets
+
+A preset sets `lens_models`, `default_model` and `models_config` together from
+one committed file under [`presets/`](../presets/). It exists because §8's trap
+is easy to fall into by hand: every slug the matrix can emit needs its own
+routing entry. Choose a preset with `preset:` on the action, or `--preset` /
+`BPR_PRESET` for `scripts/run-local.mjs`.
+
+```yaml
+# config job
+- uses: jamescrowley321/blind-peer-review@v3
+  with:
+    mode: config
+    preset: zdr-strict
+    enabled: |
+      cold_read
+      security
+# review job: the config job puts the preset on every matrix entry
+    model: ${{ matrix.model }}
+    preset: ${{ matrix.preset }}
+```
+
+| Preset | Lenses → model | Floors | Use it when |
+|---|---|---|---|
+| `zdr-strict` | every lens → `google/gemini-3.8-flash` | `zdr: true`, `data_collection: deny` | You need Zero-Data-Retention on every request, with the strongest evidence this repo has. It is the only model with a full clean scorecard (3 of 4 valid runs, including the latest), and it served a ZDR endpoint. |
+| `budget` | `cold_read`, `policy`, `owasp_web`, `owasp_llm`, `red_team` → `z-ai/glm-5.2`; `acceptance`, `security`, `edge_case` → `google/gemini-3.8-flash` | same | You want a lower cost per push. `glm-5.2` ($0.20/push against $0.27, §4) takes the lenses it clears in all three of its valid runs. The rest stay on `gemini-3.8-flash`. |
+
+**Precedence.** An explicit `lens_models`, `default_model` or `models_config`
+replaces the preset's value for that input only. If you replace the models but
+keep the preset's floors, a model without an entry fails the lens step
+(`complianceFloorGap`). It does not run unfloored.
+
+**What every shipped preset is tested for** (`scripts/presets.test.mjs`, offline):
+
+- its `models_config` passes the action's strict allowlist (`validateModelsConfig`);
+- every model it can emit, including `default_model`, has a routing entry, so no lens has a floor gap;
+- every model is in `scripts/pi-openrouter-limits.json`;
+- every model is backed by `evals/results/`. Each cited run must have zero
+  upstream failures. Every valid run for that model must be cited, not just the
+  best one. For each lens the preset assigns, the model must have no false
+  positive in any run (the axis that replicates, §6), and it must clear the
+  scorecard in its most recent run and in a majority of runs.
+
+**ZDR evidence is indirect.** No endpoint in this repo reports retention (§2).
+Both models completed runs with zero upstream failures on 2026-09-14
+(`gemini-3.8-flash` run `34804028580`, `glm-5.2` run `34802996543`). That was
+the same round and the same account that rejected other models with
+`ZDR violation (account settings)`. Each preset records this per model under
+`evidence.<model>.zdr`. The floor on the request is what keeps it true: if no
+ZDR endpoint remains, OpenRouter returns a 404 and the lens fails rather than
+routing to a retaining one.
+
+**Not shipped, and why:**
+
+- `multi-family` (lenses spread over 3 or more provider families). Only two
+  families have replicated per-lens results: Google (`gemini-3.8-flash`) and
+  Z.ai (`glm-5.2`). Every third-family candidate has a single valid run, or false
+  positives, or both. Examples: `openai/gpt-6.1-sol` (one run, acceptance
+  false positive), `openai/gpt-6-astra` (one run, cold_read false positive) and
+  `anthropic/claude-haiku-5.5`. One run can disqualify a model but not promote it (§6).
+- `frontier` (strongest measured model per lens). `google/gemini-4-argon` ties
+  `gemini-3.8-flash` on every column but is not in pi's catalogue, and it has
+  one run. Without it, "strongest per lens" is `gemini-3.8-flash` everywhere,
+  which is `zdr-strict`.
+
+Either can ship once evidence exists. To get it, run each candidate at least twice at the same
+ceiling, for example
+`gh workflow run evals.yml --ref main -f set=full -f model=openai/gpt-6.1-sol -f reps=3 -f max_tokens=32000 -f concurrency=8`.
+Before you dispatch, price each run with §6's formula,
+`(123 × 20k / 1e6) × $in + (123 × 1.5k / 1e6) × $out`, using the candidate's
+current catalogue price. This document does not record `gpt-6.1-sol`'s price.
+
+**Local runs.** `--preset` picks each lens's model, and `--model` / `MODEL`
+overrides it. The preset's routing floors are not yet written locally: the
+runner never edits `~/.pi/agent/models.json`, so a local request is routed by
+that file and your account settings. An isolated per-run pi config (#215) is
+what applies the floors locally.
+
+**Format** (for #212 and new presets): `{ name, summary, default_model,
+lens_models: { <lens>: <slug> }, models_config, evidence: { <slug>: { results:
+[paths], zdr } } }`. A file with an unknown key fails validation.

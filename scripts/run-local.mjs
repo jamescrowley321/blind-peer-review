@@ -11,6 +11,7 @@
 //   node scripts/run-local.mjs --base main
 //   node scripts/run-local.mjs --lens security --lens red_team   # repeatable
 //   PI_BIN=pi MODEL=z-ai/glm-5.2 node scripts/run-local.mjs
+//   node scripts/run-local.mjs --preset budget      # or BPR_PRESET=budget; per-lens models from presets/
 //
 // Requires: git, the `pi` CLI on PATH, and a provider key in OPENROUTER_API_KEY.
 // Adjust the pi argv below for your pi version if needed.
@@ -28,6 +29,7 @@ import { chooseLenses, reviewError } from "./dispatch.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
+import { localModelChooser } from "./presets.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -67,6 +69,8 @@ let lensOverride = null;
 let PI_BIN = process.env.PI_BIN || "pi";
 let PROVIDER = process.env.PROVIDER || "openrouter";
 let MODEL = process.env.MODEL || "z-ai/glm-5.2";
+let modelExplicit = Boolean(process.env.MODEL);
+let PRESET = process.env.BPR_PRESET || "";
 let THINKING = process.env.THINKING || "medium";
 
 const argv = process.argv.slice(2);
@@ -89,10 +93,21 @@ for (let i = 0; i < argv.length; i++) {
     if (!v) { console.error("error: --lens requires a value"); process.exit(1); }
     (lensOverride ??= []).push(v.trim());
   }
-  else if (a === "--model") MODEL = argv[++i];
+  else if (a === "--model") { MODEL = argv[++i]; modelExplicit = true; }
+  else if (a === "--preset") PRESET = argv[++i] ?? "";
   else if (a === "--provider") PROVIDER = argv[++i];
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
+}
+
+// A preset picks each lens's model; an explicit --model / MODEL overrides it.
+let models;
+try { models = localModelChooser({ preset: PRESET, model: modelExplicit ? MODEL : null, fallback: MODEL, root: ROOT }); }
+catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
+if (models.preset) {
+  console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json. ` +
+    "Its routing floors (models_config) are not written to your ~/.pi/agent/models.json; " +
+    "locally the request is routed by that file and your account settings.");
 }
 
 let lenses;
@@ -149,7 +164,7 @@ for (const key of lenses) {
   ].join("\n");
 
   console.log(`── ${name} ──`);
-  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING], {
+  const res = spawnSync(PI_BIN, ["--provider", PROVIDER, "--model", models.modelFor(key), "--thinking", THINKING], {
     cwd: repo, input: prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   });
   if (res.error) {

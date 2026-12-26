@@ -1,0 +1,45 @@
+{
+  "name": "budget",
+  "summary": "z-ai/glm-5.2 ($0.20/push) on the lenses it clears in every valid run, google/gemini-3.8-flash ($0.27/push) on the rest. zdr:true and data_collection:deny on both, which is how both were measured.",
+  "default_model": "google/gemini-3.8-flash",
+  "lens_models": {
+    "cold_read": "z-ai/glm-5.2",
+    "policy": "z-ai/glm-5.2",
+    "owasp_web": "z-ai/glm-5.2",
+    "owasp_llm": "z-ai/glm-5.2",
+    "red_team": "z-ai/glm-5.2"
+  },
+  "models_config": {
+    "providers": {
+      "openrouter": {
+        "modelOverrides": {
+          "google/gemini-3.8-flash": {
+            "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } }
+          },
+          "z-ai/glm-5.2": {
+            "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } }
+          }
+        }
+      }
+    }
+  },
+  "evidence": {
+    "google/gemini-3.8-flash": {
+      "results": [
+        "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34804028580.json",
+        "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34805964732.json",
+        "evals/results/2026-09-14-ceiling-24000/google__gemini-3.8-flash.34805971589.json",
+        "evals/results/2026-10-14-ceiling-32000/google__gemini-3.8-flash.38512405769.json"
+      ],
+      "zdr": "Same evidence as the zdr-strict preset: run 34804028580 ran clean on the ZDR-enforcing eval account in the round that rejected three other models for ZDR."
+    },
+    "z-ai/glm-5.2": {
+      "results": [
+        "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34802996543.json",
+        "evals/results/2026-09-14-ceiling-24000/z-ai__glm-5.2.34805120232.json",
+        "evals/results/2026-10-14-ceiling-32000/z-ai__glm-5.2.38512407750.json"
+      ],
+      "zdr": "Run 34802996543 (round three, ref 760dae8, 2026-09-14) completed with 0 upstream failures on the same ZDR-enforcing eval account, the day it rejected other models for ZDR. Not used on acceptance, security or edge_case: security missed JSON validity in all three runs, acceptance missed recall in the latest, and edge_case scored 0% recall in the latest."
+    }
+  }
+}

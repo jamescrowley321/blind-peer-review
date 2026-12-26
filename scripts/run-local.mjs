@@ -28,7 +28,7 @@
 // is the same escape hatch as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,7 +36,7 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses, reviewError, PI_ISOLATION_ARGS } from "./dispatch.mjs";
+import { chooseLenses, reviewError, piIsolationArgs } from "./dispatch.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -44,6 +44,8 @@ import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
+import ledgerTools from "./attempt-ledger.cjs";
+const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -147,19 +149,31 @@ try {
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 
+const attempts = new Map(); // key -> { elapsedMs, usage } for the attempt ledger (#213)
+
 // pi runs in the background now, several at once. A signal to this process
 // alone must not leave them running against a deleted sandbox, so pass it on.
 // Registered BEFORE the sandbox's handler, so it runs (and, being `once`, is
 // removed) first: the sandbox's handler re-raises the signal, and a listener
 // still attached at that moment would swallow it.
 const live = new Set();
+// The private pi session dirs of the attempts in flight (#213). Each is removed
+// in its attempt's finally; these handlers cover the ways out that never reach
+// it (a signal, an uncaught error, process.exit), so no transcript is left in
+// the temp dir.
+const liveSessions = new Set();
+const dropSessions = () => {
+  for (const dir of liveSessions) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+  liveSessions.clear();
+};
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
-const forward = (sig) => { for (const child of live) child.kill(sig); };
+const forward = (sig) => { for (const child of live) child.kill(sig); dropSessions(); };
 for (const sig of SIGNALS) process.once(sig, forward);
 // And on a way out with no signal (an uncaught error, process.exit): an "exit"
-// listener can only do synchronous work, which kill() is. Registered before the
-// sandbox's own exit handler, so pi is stopped before its config is deleted.
-process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); });
+// listener can only do synchronous work, which kill() and rmSync are.
+// Registered before the sandbox's own exit handler, so pi is stopped before its
+// config is deleted.
+process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); dropSessions(); });
 
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
@@ -177,17 +191,18 @@ const piEnv = sandbox.env(process.env);
 // contract as the spawnSync call it replaces: the prompt on stdin, stdout and
 // stderr collected (64 MiB cap each), `error` set if pi could not be run.
 const MAX_BUFFER = 64 * 1024 * 1024;
-function runPi(input) {
+function runPi(input, sessionDir) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
-    // PI_ISOLATION_ARGS (shared with dispatch.mjs): read-only tools, no session,
-    // and nothing from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
-    // extensions or MCP servers. --no-approve also matters for the sandbox: a repo's
-    // .pi/settings.json overrides agent-dir settings, and could turn retries or
-    // compaction back on. The lens still reads the patch and source files, so the
-    // read tools stay; --no-tools would leave it unable to review.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, ...PI_ISOLATION_ARGS], {
+    // piIsolationArgs (shared with dispatch.mjs): read-only tools, and nothing
+    // from the repo's own agent setup — no AGENTS.md/CLAUDE.md, skills,
+    // extensions or MCP servers. The session goes only into this lens's
+    // private sessionDir (for the attempt ledger, #213). --no-approve also
+    // matters for the sandbox: a repo's .pi/settings.json overrides agent-dir
+    // settings, and could turn retries or compaction back on. The lens still
+    // reads the patch and source files, so the read tools stay.
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", MODEL, "--thinking", THINKING, ...piIsolationArgs(sessionDir)], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     live.add(child);
@@ -250,7 +265,25 @@ async function reviewLens(key, log) {
   ].join("\n");
 
   log(`── ${name} ──`);
-  const res = await runPi(prompt);
+  // A private 0700 session dir outside the repo, read for the attempt ledger
+  // and then removed: pi's session holds the served model and the cost (#213).
+  // Outside the repo, because the reviewer's read tools are rooted there. Null
+  // means no session is kept and the ledger reads "unknown". Removed in a
+  // finally, so an attempt that throws leaves nothing behind.
+  const sessionDir = privateSessionDir(repo);
+  if (sessionDir) liveSessions.add(sessionDir);
+  let res;
+  try {
+    const started = performance.now();
+    res = await runPi(prompt, sessionDir);
+    const elapsedMs = performance.now() - started;
+    let usage;
+    try { usage = usageFromPiSession(sessionDir ? readPiSessionDir(sessionDir)?.text : ""); } catch { usage = usageFromPiSession(""); }
+    attempts.set(key, { elapsedMs, usage });
+  } finally {
+    removeSessionDir(sessionDir, (m) => log(`  ! warning: ${m}`));
+    liveSessions.delete(sessionDir);
+  }
   if (res.error) {
     log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
     diagnose(name, res.error.message);
@@ -327,11 +360,17 @@ for (const v of verdicts) {
   const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX)`;
   console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
+const ledger = createLedger();
+for (const v of verdicts) {
+  if (attempts.has(v.key)) ledger.record({ lens: v.key, lensName: v.name, reviewer: "pi", requestedModel: MODEL, ...attempts.get(v.key),
+    outcome: v.state === "FAILED" ? v.failure?.class || "unknown" : "ok" });
+}
+for (const line of ledgerLines(ledger.attempts())) console.log(line);
 const blocked = verdicts.filter((v) => v.state !== "PASS");
 // A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
 const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall);
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts() });
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }

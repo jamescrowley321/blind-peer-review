@@ -91,12 +91,27 @@ test("SHOULD FIX and NITPICK do not block", () => {
   assert.equal(blocked, false);
 });
 
-test("a lens that could not be read FAILS, and failing blocks", () => {
-  // A review nobody could read has not passed.
-  const { blocked, rows } = adjudicate([{ key: "a", ok: false, why: "not JSON" }]);
-  assert.equal(blocked, true);
+test("a lens that could not be read FAILS: the run is INCOMPLETE, not BLOCK, and never passes", () => {
+  // A review nobody could read has not passed (#216) — but a failure is not a finding.
+  const { blocked, incomplete, passed, verdict, rows } = adjudicate([{ key: "a", ok: false, why: "not JSON" }]);
+  assert.equal(passed, false);
+  assert.equal(blocked, false);
+  assert.equal(incomplete, true);
+  assert.equal(verdict, "INCOMPLETE");
   assert.equal(rows[0].verdict, "FAILED");
-  assert.match(rows[0].note, /not JSON/);
+  assert.equal(rows[0].failure.class, "invalid_output");
+  assert.match(rows[0].note, /invalid_output/);
+  assert.doesNotMatch(rows[0].note, /not JSON/, "the raw reason is a private diagnostic, not the note");
+  assert.equal(rows[0].diagnostic, "not JSON");
+});
+
+test("a failed lens next to a real MUST FIX still blocks; a failed lens's own MUST FIX does not", () => {
+  const failed = { key: "b", ok: false, why: "bad lens", failure: { class: "invalid_output" }, leads: [must] };
+  assert.equal(adjudicate([ok("a", [must]), failed]).verdict, "BLOCK");
+  const alone = adjudicate([ok("a", []), failed]);
+  assert.equal(alone.verdict, "INCOMPLETE");
+  assert.deepEqual(alone.rows[1].mustFix, []);
+  assert.deepEqual(alone.rows[1].leads, [must]);
 });
 
 test('a lens whose summary merely says "no MUST FIX findings" still passes', () => {
@@ -118,10 +133,12 @@ test("MUST FIX findings are surfaced, not just counted", () => {
 });
 
 test("a missing findings array fails closed rather than passing", () => {
-  const { blocked, rows } = adjudicate([{ key: "a", ok: true, result: { lens: "a", summary: "" } }]);
-  assert.equal(blocked, true);
+  const { passed, verdict, rows } = adjudicate([{ key: "a", ok: true, result: { lens: "a", summary: "" } }]);
+  assert.equal(passed, false);
+  assert.equal(verdict, "INCOMPLETE");
   assert.equal(rows[0].verdict, "FAILED");
-  assert.match(rows[0].note, /findings/);
+  assert.equal(rows[0].failure.class, "invalid_output");
+  assert.match(rows[0].diagnostic, /findings/);
 });
 
 // ── the schema the dispatch enforces ──
@@ -144,9 +161,9 @@ test("an empty result set cannot pass", () => {
 });
 
 const cliPath = fileURLToPath(new URL("./dispatch.mjs", import.meta.url));
-function cli(t, result, args = [], { fail = false, missing = false, raw = false, override = false, symlinkResult = false, symlinkDir = false,
-  reviewer = "codex", env = {}, repoConfig = null, userConfig = null } = {}) {
-  const repo = mkdtempSync(join(tmpdir(), "bpr-dispatch-"));
+function cli(t, result, args = [], { fail = false, stderr = "", missing = false, raw = false, override = false, symlinkResult = false, symlinkDir = false,
+  reviewer = "codex", env = {}, repoConfig = null, userConfig = null, repoPrefix = "bpr-dispatch-" } = {}) {
+  const repo = mkdtempSync(join(tmpdir(), repoPrefix));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   mkdirSync(join(repo, "bin"));
   writeFileSync(join(repo, "diff.patch"), "diff --git a/x b/x\n");
@@ -160,7 +177,7 @@ process.stdin.setEncoding("utf8");
 process.stdin.on("data", (data) => prompt += data);
 process.stdin.on("end", () => {
   fs.writeFileSync(${JSON.stringify(capture)}, prompt);
-  if (${fail}) process.exit(7);
+  if (${fail}) { process.stderr.write(${JSON.stringify(stderr)}); process.exit(7); }
   const path = process.argv[process.argv.indexOf("--output-last-message") + 1];
   if (!${missing}) fs.writeFileSync(path, ${JSON.stringify(payload)});
 });
@@ -175,7 +192,7 @@ process.stdin.on("data", (data) => prompt += data);
 process.stdin.on("end", () => {
   fs.writeFileSync(${JSON.stringify(capture)}, prompt);
   fs.writeFileSync(${JSON.stringify(join(repo, "argv.json"))}, JSON.stringify(process.argv.slice(2)));
-  if (${fail}) process.exit(7);
+  if (${fail}) { process.stderr.write(${JSON.stringify(stderr)}); process.exit(7); }
   process.stdout.write(${JSON.stringify(payload)});
 });
 `, { mode: 0o755 });
@@ -261,9 +278,10 @@ test("executable CLI fails closed on malformed contract objects", (t) => {
     assert.equal(run.status, 1, `${JSON.stringify(result)}: ${run.stderr}`);
     assert.match(run.stdout, /FAILED/);
     const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
-    assert.equal(report.verdict, "BLOCK");
+    assert.equal(report.verdict, "INCOMPLETE");
     assert.equal(report.lenses[0].verdict, "FAILED");
-    assert.match(run.stdout, /Verdict: BLOCK/);
+    assert.equal(report.tooling.length, 1);
+    assert.match(run.stdout, /Verdict: INCOMPLETE/);
   }
 });
 
@@ -273,9 +291,10 @@ test("executable CLI fails closed on process failure, missing output and invalid
     assert.equal(run.status, 1);
     assert.match(run.stdout, /FAILED/);
     const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
-    assert.equal(report.verdict, "BLOCK");
+    assert.equal(report.verdict, "INCOMPLETE");
     assert.equal(report.lenses[0].verdict, "FAILED");
-    assert.match(run.stdout, /Verdict: BLOCK/);
+    assert.equal(report.tooling.length, 1);
+    assert.match(run.stdout, /Verdict: INCOMPLETE/);
   }
 });
 
@@ -391,7 +410,10 @@ test("executable CLI dispatches to a user-configured command and fails closed on
   assert.match(prose.stdout, /FAILED/);
   const crashed = cli(t, clean, [], { reviewer: null, userConfig, fail: true });
   assert.equal(crashed.status, 1);
-  assert.match(crashed.stdout, /command failed/);
+  assert.match(crashed.stdout, /Tooling \(unknown\)/);
+  assert.doesNotMatch(crashed.stdout + crashed.stderr, /command failed/, "the raw reason is private by default");
+  const diagnosed = cli(t, clean, ["--private-diagnostics"], { reviewer: null, userConfig, fail: true });
+  assert.match(diagnosed.stderr, /command failed/);
 });
 
 test("executable CLI refuses a command from the repo config before running anything", (t) => {
@@ -412,6 +434,39 @@ test("a fence wrapping the whole output is stripped; prose around one is not", (
   assert.equal(unfence('\n```\n{"a":1}\n```\n'), '{"a":1}');
   assert.equal(unfence('Here you go:\n```json\n{"a":1}\n```'), 'Here you go:\n```json\n{"a":1}\n```');
   assert.equal(unfence('```json\n{}\n```\nand\n```json\n{}\n```'), '```json\n{}\n```\nand\n```json\n{}\n```');
+});
+
+test("executable CLI classifies a provider failure and keeps its raw text out of the report", (t) => {
+  const RAW = "RAW_PROVIDER_SENTINEL_7f3a: 429 Too Many Requests";
+  for (const diag of [false, true]) {
+    const run = cli(t, clean, diag ? ["--private-diagnostics"] : [], { fail: true, stderr: RAW });
+    assert.equal(run.status, 1);
+    const out = join(run.repo, ".blind-peer-review/out");
+    const json = readFileSync(join(out, "review-summary.json"), "utf8"), md = readFileSync(join(out, "review-summary.md"), "utf8");
+    assert.ok(!json.includes("RAW_PROVIDER_SENTINEL") && !md.includes("RAW_PROVIDER_SENTINEL"));
+    assert.equal(JSON.parse(json).tooling[0].class, "rate_limit");
+    assert.match(md, /## Tooling/);
+    assert.equal((run.stdout + run.stderr).includes("RAW_PROVIDER_SENTINEL"), diag, "raw text reaches the terminal only when asked");
+  }
+});
+
+test("executable CLI classifies a failure from stderr and exit fields, never from the command line", (t) => {
+  // execFile's e.message embeds the argv: codex's --output-schema path and a
+  // repo path that here contains "billing". Neither may pick the class.
+  const run = cli(t, clean, [], { fail: true, stderr: "", repoPrefix: "bpr-billing-budget-network-" });
+  assert.equal(run.status, 1);
+  const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.equal(report.tooling[0].class, "unknown");
+});
+
+test("executable CLI keeps a mis-identified review's findings as non-blocking leads", (t) => {
+  const run = cli(t, { ...clean, lens: "Cold Read", findings: [must] });
+  assert.equal(run.status, 1);
+  const report = JSON.parse(readFileSync(join(run.repo, ".blind-peer-review/out/review-summary.json")));
+  assert.equal(report.verdict, "INCOMPLETE");
+  assert.equal(report.groups.length, 0);
+  assert.equal(report.leads.length, 1);
+  assert.doesNotMatch(run.stdout, /^MUST FIX/m);
 });
 
 test("a failed reviewer reports how it failed and its last stderr line", () => {

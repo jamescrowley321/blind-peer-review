@@ -36,8 +36,12 @@
 // Usage:
 //   node scripts/dispatch.mjs --diff <patch> [--reviewer codex|pi|command]
 //                             [--model <id>] [--lens a,b] [--out <dir>]
-//                             [--lens-dir <dir>] [--repo <dir>] [--private-diagnostics]
+//                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
+//                             [--private-diagnostics]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
+//
+// Lens processes share one pool of model-call slots: at most N run at once, N
+// from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
 //
 // A lens that fails (provider error, invalid output) is reported in a Tooling
 // lane with a failure class, never as a finding; the raw error text is printed
@@ -59,6 +63,8 @@ const { prepareOutput, writeOutput } = outputTools;
 import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
+import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
@@ -152,6 +158,29 @@ export function resolveReviewer({ flag = null, model = null, env = {}, repoConfi
   return resolved;
 }
 
+/**
+ * pi flags that keep a review read-only and cut off the repo's own agent setup:
+ * no session file, no context files (AGENTS.md/CLAUDE.md), skills, extensions or
+ * MCP servers, project-local .pi/ ignored (--no-approve), read-only tools. Shared
+ * with run-local.mjs so both local pi paths isolate the reviewer the same way.
+ */
+export const PI_ISOLATION_ARGS = Object.freeze([
+  "--no-session",
+  "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
+  "--tools", "read,grep,find,ls",
+]);
+
+/**
+ * PI_ISOLATION_ARGS, with the session persisted only into `sessionDir` when one
+ * is given (a private 0700 temp dir outside the repo that the caller removes,
+ * where the attempt ledger reads served model and cost, #213). Every other
+ * isolation flag is unchanged.
+ */
+export function piIsolationArgs(sessionDir) {
+  if (!sessionDir) return [...PI_ISOLATION_ARGS];
+  return PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f]));
+}
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
 export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir }) {
   if (reviewer === "codex") {
@@ -172,12 +201,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
     // removes) pi persists the
     // session there, which is where the attempt ledger reads the served model
     // and cost (#213); without one, nothing is persisted.
-    return ["pi", [
-      "-p", ...(sessionDir ? ["--session-dir", sessionDir] : ["--no-session"]),
-      "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
-      "--tools", "read,grep,find,ls",
-      ...(model ? ["--model", model] : []),
-    ]];
+    return ["pi", ["-p", ...piIsolationArgs(sessionDir), ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -277,12 +301,12 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model"].includes(a)) {
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
     opt[({ "--lens-dir": "lensDir" })[a] || a.slice(2)] = value;
@@ -311,6 +335,10 @@ if (opt.printReviewer) {
   console.log(reviewer.reviewer);
   process.exit(0);
 }
+let slots;
+try { slots = resolveSlots({ flag: opt.slots, env: process.env }); }
+catch (e) { die(e.message); }
+
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
 }
@@ -346,6 +374,18 @@ if (!existsSync(schemaPath)) die(`no schema at ${schemaPath}`);
 const outDir = isAbsolute(opt.out) ? opt.out : resolve(repo, opt.out);
 try { prepareOutput(join(outDir, "review-diff.patch")); }
 catch (e) { die(e.message); }
+
+// pi runs against a private, temporary config (retries and auto-compaction off,
+// routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
+// shared by the lens processes; deleted on exit, failure or signal.
+let childEnv = process.env;
+if (reviewer.reviewer === "pi") {
+  try {
+    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, reviewer.model), cleanupOnExit: true });
+    for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
+    childEnv = sandbox.env(process.env);
+  } catch (e) { die(e.message); }
+}
 
 function prompt(key) {
   const lens = byKey.get(key);
@@ -394,7 +434,7 @@ async function dispatch(key) {
     try {
       const input = prompt(key);
       started = performance.now();
-      const child = run(bin, args, { cwd: repo, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
       child.child.stdin.end(input);
       ({ stdout } = await child);
     } catch (e) {
@@ -438,8 +478,15 @@ async function dispatch(key) {
 }
 
 const label = reviewer.model ? `${reviewer.reviewer} (${reviewer.model})` : reviewer.reviewer;
+console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 console.log(`Dispatching ${keys.length} lens(es) to ${label}, one process each: ${keys.join(", ")}`);
-const results = await Promise.all(keys.map(dispatch));
+// One slot per lens process, held until it has finished. No fatal classifier is
+// wired in yet (#216/#212): the pool's default cancels queued lenses only on an
+// error marked `fatal: true`, and dispatch() reports failures as values today.
+const pool = createSlotPool({ size: slots.slots });
+const results = await Promise.all(keys.map((key) => pool.schedule(() => dispatch(key)).catch((e) => ({
+  key, ok: false, why: e instanceof SlotsCancelledError ? e.message : `dispatch failed: ${e.message}`,
+}))));
 
 const { verdict, passed, rows } = adjudicate(results);
 const ledger = createLedger();

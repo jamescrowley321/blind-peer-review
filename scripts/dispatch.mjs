@@ -65,6 +65,7 @@ const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
+import { parseReviewOutput, reviewError } from "./review-output.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
@@ -188,16 +189,6 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
 }
 
-/**
- * Strip one markdown fence wrapping the WHOLE output. Without a provider-side
- * schema, models often fence the object anyway; that is unambiguous. Prose
- * around a fence is not, and still fails to parse.
- */
-export function unfence(text) {
-  const m = text.trim().match(/^```(?:json)?\n([\s\S]*)\n```$/);
-  return m && !m[1].includes("```") ? m[1] : text.trim();
-}
-
 /** Why a reviewer process failed: timeout, signal or exit code, and its last stderr line. */
 export function failure(e) {
   const how = e.killed ? `killed (${e.signal || "timeout"})` : e.code != null ? `exit ${e.code}` : (e.message || String(e)).split("\n")[0];
@@ -215,32 +206,16 @@ export function onPath(bin, cwd, path = process.env.PATH || "") {
   return path.split(delimiter).some((dir) => executable(resolve(cwd, dir || ".", bin)));
 }
 
+// Validate the local JSON result even when the CLI ignores --output-schema.
+// Lives in review-output.mjs with the parser; re-exported for existing callers.
+export { reviewError };
+
 /**
  * Fail closed. A lens BLOCKS on any MUST FIX; a lens whose output could not be
  * read has FAILED, which also blocks — a review nobody could read has not
  * passed. Decided on the parsed `severity` field, never by searching text for
  * "MUST FIX": a lens reporting "no MUST FIX findings" is a pass.
  */
-/** Validate the local JSON result even when the CLI ignores --output-schema. */
-export function reviewError(result, expectedLens) {
-  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  if (!object(result)) return "review must be an object";
-  if (Object.keys(result).some((k) => !["lens", "summary", "findings"].includes(k))) return "unexpected review field";
-  if (typeof result.lens !== "string" || !result.lens.length) return "lens must be a nonempty string";
-  if (expectedLens && result.lens !== expectedLens) return `expected lens ${JSON.stringify(expectedLens)}, got ${JSON.stringify(result.lens)}`;
-  if (typeof result.summary !== "string") return "summary must be a string";
-  if (!Array.isArray(result.findings)) return "no `findings` array";
-  for (const [i, f] of result.findings.entries()) {
-    if (!object(f)) return `finding ${i} must be an object`;
-    if (Object.keys(f).some((k) => !["severity", "location", "detail", "recommendation"].includes(k))) return `unexpected field in finding ${i}`;
-    if (!["MUST FIX", "SHOULD FIX", "NITPICK"].includes(f.severity)) return `invalid severity in finding ${i}`;
-    for (const k of ["location", "detail", "recommendation"]) {
-      if (typeof f[k] !== "string" || !f[k].length) return `finding ${i} needs a nonempty ${k}`;
-    }
-  }
-  return null;
-}
-
 export function adjudicate(results) {
   if (!results.length) throw new Error("no lenses returned results");
   const rows = [];
@@ -426,17 +401,17 @@ async function dispatch(key) {
       if (!existsSync(lastMsg)) return { key, ok: false, why: "codex wrote no final message", failure: { class: "invalid_output" } };
       text = readFileSync(lastMsg, "utf8");
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(unfence(text));
-    } catch (e) {
-      return { key, ok: false, why: `final message is not JSON (${e.message})`, failure: { class: "invalid_output" } };
-    }
-    writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(parsed, null, 2)}\n`);
+    // One parser for both runners (#230): bare JSON, or exactly one fenced
+    // block with or without prose around it, then the findings contract.
+    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name });
+    const value = parsed.ok ? parsed.review : parsed.parsed;
+    if (value !== null && value !== undefined) writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(value, null, 2)}\n`);
     rmSync(lastMsg, { force: true });
-    const why = reviewError(parsed, byKey.get(key).name);
-    if (why) return { key, ok: false, why, failure: { class: "invalid_output" }, leads: salvageLeads(parsed) };
-    return { key, ok: true, result: parsed };
+    if (!parsed.ok) {
+      return { key, ok: false, why: value == null ? `final message is not a review (${parsed.why})` : parsed.why,
+        failure: { class: parsed.class }, leads: salvageLeads(value) };
+    }
+    return { key, ok: true, result: parsed.review };
   } finally {
     if (started !== undefined) {
       attempts.set(key, { elapsedMs: performance.now() - started, usage: usageFromPiSession(readPiSessionDir(sessionDir)?.text) });

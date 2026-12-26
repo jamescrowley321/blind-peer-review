@@ -37,7 +37,8 @@ import outputTools from "./safe-output.cjs";
 const { writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
-import { chooseLenses, reviewError } from "./dispatch.mjs";
+import { chooseLenses } from "./dispatch.mjs";
+import { parseReviewOutput } from "./review-output.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -289,14 +290,15 @@ async function reviewLens(key, log) {
   }
   // Adjudicate on the parsed severity, never on the text. A lens that writes
   // "no MUST FIX findings" is a pass, and substring matching would block it.
-  let parsed = null;
-  try { parsed = JSON.parse(out.trim()); } catch { /* handled below */ }
-  const invalid = reviewError(parsed, name);
-  if (invalid) {
+  // One parser for both runners (#230): bare JSON, or exactly one fenced
+  // block with or without prose around it, then the findings contract.
+  const result = parseReviewOutput(out, { lens: name });
+  if (!result.ok) {
     log(`  ! ${join(OUT, `${key}.json`)} is not the contract object — lens FAILED`);
-    diagnose(name, `${invalid}\n${out}`);
-    return { key, name, state: "FAILED", must: 0, note: "invalid_output", failure: classifyFailure({ kind: "invalid_output" }), leads: salvageLeads(parsed) };
+    diagnose(name, `${result.why}\n${out}`);
+    return { key, name, state: "FAILED", must: 0, note: result.class, failure: classifyFailure({ kind: result.class }), leads: salvageLeads(result.parsed) };
   }
+  const parsed = result.review;
   const must = parsed.findings.filter((f) => f && f.severity === "MUST FIX").length;
   log(`  → ${join(OUT, `${key}.json`)} (${must} MUST FIX)`);
   return { key, name, state: must ? "BLOCK" : "PASS", must, findings: parsed.findings };

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { chooseLenses, personaPath, adjudicate, resolveReviewer, readConfig, reviewerArgv, unfence, failure, onPath } from "./dispatch.mjs";
+import { chooseLenses, personaPath, adjudicate, resolveReviewer, readConfig, reviewerArgv, failure, onPath } from "./dispatch.mjs";
 
 const manifest = JSON.parse(
   readFileSync(new URL("../lenses/manifest.json", import.meta.url), "utf8"),
@@ -429,12 +429,8 @@ test("executable CLI fails loudly when the chosen reviewer is not installed", (t
   assert.match(run.stderr, /`no-such-agent-xyz` is not on PATH/);
 });
 
-test("a fence wrapping the whole output is stripped; prose around one is not", () => {
-  assert.equal(unfence('```json\n{"a":1}\n```'), '{"a":1}');
-  assert.equal(unfence('\n```\n{"a":1}\n```\n'), '{"a":1}');
-  assert.equal(unfence('Here you go:\n```json\n{"a":1}\n```'), 'Here you go:\n```json\n{"a":1}\n```');
-  assert.equal(unfence('```json\n{}\n```\nand\n```json\n{}\n```'), '```json\n{}\n```\nand\n```json\n{}\n```');
-});
+// Output parsing (bare JSON, one fence, prose around one fence, several
+// fences rejected) is tested in review-output.test.mjs (#230).
 
 test("executable CLI classifies a provider failure and keeps its raw text out of the report", (t) => {
   const RAW = "RAW_PROVIDER_SENTINEL_7f3a: 429 Too Many Requests";

@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import {
   SUBCOMMANDS,
+  codePointSpanToUtf16,
   LIMITS,
   OFFLINE_ENV,
   buildInvocation,
@@ -46,7 +47,12 @@ let stdin = "";
 process.stdin.on("data", (c) => (stdin += c));
 process.stdin.on("end", () => {
   const out = (o) => process.stdout.write(JSON.stringify(o));
-  if (mode === "echo") return out({ argv: process.argv.slice(2), cwd: process.cwd(), env: process.env, stdin: JSON.parse(stdin) });
+  if (mode === "echo") {
+    const req = JSON.parse(stdin);
+    // nli output must line up with the pairs sent (the bridge checks).
+    const results = Array.isArray(req) ? req.map((_, index) => ({ index })) : undefined;
+    return out({ argv: process.argv.slice(2), cwd: process.cwd(), env: process.env, stdin: req, results });
+  }
   if (mode === "hang") return setTimeout(() => {}, 60000);
   if (mode === "hang-tree") {
     // uv run starts python as a CHILD; killing only uv would orphan it.
@@ -59,6 +65,18 @@ process.stdin.on("end", () => {
   if (mode === "flood") return process.stdout.write("x".repeat(4096));
   if (mode === "missing") { out({ error: { code: "models_missing", message: "run setup please" } }); process.exit(3); }
   if (mode === "bad-input") { out({ error: { code: "input_error", message: "queries must be a non-empty array" } }); process.exit(2); }
+  if (mode === "spans" || mode === "bad-span" || mode === "odd-units") {
+    // Like the Python CLI: spans in CODE POINTS around the word TARGET.
+    const cp = (t, i) => Array.from(t.slice(0, i)).length;
+    const results = JSON.parse(stdin).map((p, index) => {
+      const at = p.passage.indexOf("TARGET");
+      const span = [cp(p.passage, at), cp(p.passage, at + "TARGET".length)];
+      const whole = [0, Array.from(p.passage).length];
+      if (mode === "bad-span") span[1] = whole[1] + 1;
+      return { index, label: "entailment", evidence_span: span, considered: [{ span }, { span: whole }] };
+    });
+    return out({ advisory: true, span_units: mode === "odd-units" ? "bytes" : "codepoints", results });
+  }
   if (mode === "crash") { process.stderr.write("Traceback: boom"); process.exit(1); }
 });
 `,
@@ -389,3 +407,57 @@ for (const how of ["SIGTERM", "SIGINT", "exit"]) {
     }
   });
 }
+
+// ── #245: evidence_span is converted to UTF-16 code units for JavaScript ──
+
+const ASTRAL = [
+  ["emoji", "\u{1F600} smile then TARGET here"],
+  ["ZWJ family", "\u{1F469}\u200d\u{1F469}\u200d\u{1F467} TARGET"],
+  ["math letters", "\u{1D518}\u{1D52B}\u{1D526}\u{1D520}\u{1D52C}\u{1D521}\u{1D522} TARGET \u{1F680}"],
+  ["no astral", "plain TARGET text"],
+  ["astral right after", "TARGET\u{1F600}\u{1F600}"],
+];
+
+test("nli spans slice the caller's passage correctly with emoji and astral characters", async () => {
+  const f = fixture("spans");
+  try {
+    const pairs = ASTRAL.map(([, passage]) => ({ claim: "c", passage }));
+    const r = await nli(pairs, { dir: f.dir, uv: f.uv });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.result.span_units, "utf16");
+    for (const [i, [name, passage]] of ASTRAL.entries()) {
+      const res = r.result.results[i];
+      const [s, e] = res.evidence_span;
+      assert.equal(passage.slice(s, e), "TARGET", name);
+      assert.equal(passage.slice(...res.considered[0].span), "TARGET", name);
+      assert.deepEqual(res.considered[1].span, [0, passage.length], name);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a span outside the passage, or in unknown units, is malformed_output", async () => {
+  for (const mode of ["bad-span", "odd-units"]) {
+    const f = fixture(mode);
+    try {
+      const r = await nli([{ claim: "c", passage: "\u{1F600} TARGET" }], { dir: f.dir, uv: f.uv });
+      assert.equal(r.ok, false, mode);
+      assert.equal(r.error.code, "malformed_output", mode);
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+
+test("codePointSpanToUtf16 maps code-point offsets to code units", () => {
+  const t = "a\u{1F600}b\u{1D518}c";
+  assert.deepEqual(codePointSpanToUtf16(t, [0, 5]), [0, t.length]);
+  assert.deepEqual(codePointSpanToUtf16(t, [1, 2]), [1, 3]);
+  assert.equal(t.slice(...codePointSpanToUtf16(t, [3, 4])), "\u{1D518}");
+  assert.equal(codePointSpanToUtf16(t, [0, 6]), null);
+  assert.equal(codePointSpanToUtf16(t, [3, 2]), null);
+  assert.equal(codePointSpanToUtf16(t, [-1, 2]), null);
+  assert.equal(codePointSpanToUtf16(t, [0.5, 2]), null);
+  assert.equal(codePointSpanToUtf16(t, "0,1"), null);
+});

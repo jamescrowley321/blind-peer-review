@@ -187,3 +187,34 @@ def test_windowing_a_maximal_passage_is_fast(tok):
         sentence_windows(text, tok.offsets(text), budget=128)
     # Quadratic sentence-to-token matching took seconds per call here.
     assert time.monotonic() - t0 < 2.0
+
+
+# ── #245: evidence_span units ──
+
+
+def test_evidence_span_counts_code_points_with_emoji_and_astral_text(nli_model):
+    # Astral characters (emoji, math letters) are one code point but two
+    # UTF-16 code units. The CLI reports code points and says so.
+    lead = "\U0001F600 \U0001D518\U0001D52B\U0001D526 \U0001F469\u200d\U0001F469\u200d\U0001F467 intro. "
+    passage = lead + " ".join(["filler"] * 40) + ". The \U0001F680 target fact SUPPORTS it. " + " ".join(["tail"] * 40) + "."
+    [res] = run_nli([("the target fact", passage)], nli_model)
+    s, e = res["evidence_span"]
+    assert "\U0001F680 target fact SUPPORTS" in passage[s:e]
+    for w in res["considered"]:
+        ws, we = w["span"]
+        assert 0 <= ws <= we <= len(passage)
+
+
+def test_cli_nli_declares_its_span_units(monkeypatch, tmp_path, nli_model):
+    import io
+    import json
+
+    from local_evidence import cli
+
+    monkeypatch.setenv("LOCAL_EVIDENCE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "load_nli_engines", lambda home: (nli_model, FakeReranker()))
+    out = io.StringIO()
+    req = [{"claim": "c", "passage": "\U0001F600 SUPPORTS"}]
+    assert cli.main(["nli"], stdin=io.BytesIO(json.dumps(req).encode()), stdout=out) == 0
+    body = json.loads(out.getvalue())
+    assert body["span_units"] == "codepoints"

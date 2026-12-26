@@ -1,0 +1,74 @@
+# Unit tests for the optional local evidence package (local-evidence/, Python).
+#
+# Deliberately light, and separate from Lint so Lint stays Node-only:
+#   * runs only when local-evidence/ (or this file) changes;
+#   * installs the `test` dependency group ALONE (pytest only):
+#     no torch, no transformers, no model weights. Every model is mocked;
+#   * asserts afterwards that nothing was downloaded into the model cache.
+# The real models are exercised by `local-evidence benchmark`, run locally after
+# `setup`; see docs/local-evidence.md.
+
+name: Local evidence
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "local-evidence/**"
+      - ".github/workflows/local-evidence.yml"
+  push:
+    branches: [main]
+    paths:
+      - "local-evidence/**"
+      - ".github/workflows/local-evidence.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: local-evidence
+    env:
+      # Belt and braces: the tests never load a model, and must not fetch one.
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      # The `runner` context is not available in job-level env, so the model
+      # home is set here. Using it there makes the whole file fail to load.
+      - name: Point the model cache at an empty temp dir
+        run: echo "LOCAL_EVIDENCE_HOME=$RUNNER_TEMP/local-evidence-home" >> "$GITHUB_ENV"
+        working-directory: .
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.6"
+          enable-cache: false
+
+      - name: uv.lock matches pyproject.toml
+        run: uv lock --check
+
+      - name: Install the test group only (no torch, no weights)
+        run: uv sync --frozen --only-group test
+
+      - name: Heavy dependencies are absent
+        run: |
+          uv run --frozen --no-sync python -c "
+          import importlib.util as u, sys
+          bad = [m for m in ('torch', 'transformers', 'huggingface_hub') if u.find_spec(m)]
+          sys.exit(f'unexpected heavy deps installed: {bad}' if bad else 0)
+          "
+
+      - name: pytest
+        run: uv run --frozen --no-sync python -m pytest
+
+      - name: No model weights were downloaded
+        run: test ! -e "$LOCAL_EVIDENCE_HOME/models"

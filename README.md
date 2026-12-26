@@ -342,6 +342,16 @@ node scripts/run-local.mjs --lens security --lens red_team   # a subset (repeata
 Requires the `pi` CLI and a provider key in `OPENROUTER_API_KEY`. Findings are
 written to `.blind-peer-review/`.
 
+### Optional: local evidence pipeline
+
+[`local-evidence/`](local-evidence/) is an optional, offline Python package
+(uv-managed) that uses small pinned Hugging Face models to rank passages for a
+claim and pre-screen support with NLI. `setup`
+downloads the weights at pinned commit SHAs; every other command is offline.
+Its scores are advisory: they rank evidence and never block or clear a finding.
+Without it, reviews run and note that local scoring was skipped. See
+[`docs/local-evidence.md`](docs/local-evidence.md).
+
 ## Credits & provenance
 
 The reviewer runtime is the **[pi coding agent](https://pi.dev)** — every lens is

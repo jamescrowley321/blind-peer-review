@@ -48,6 +48,8 @@ jobs:
             "scripts/routing-floors.test.mjs",
             "scripts/model-slots.mjs",
             "scripts/model-slots.test.mjs",
+            "scripts/child-reaper.mjs",
+            "scripts/dispatch-cleanup.test.mjs",
             "scripts/lens-matrix.mjs",
             "scripts/lens-matrix.test.mjs",
             "scripts/presets.mjs",
@@ -72,6 +74,8 @@ jobs:
             "scripts/citations.cjs",
             "scripts/local-evidence.mjs",
             "scripts/local-evidence.test.mjs",
+            "scripts/source-context.mjs",
+            "scripts/source-context.test.mjs",
             "local-evidence/pyproject.toml",
             "local-evidence/uv.lock",
             "local-evidence/src/local_evidence/data/models.json",
@@ -373,6 +377,12 @@ jobs:
       - name: Unit-test the user routing floors file (precedence, repo file ignored, fail closed; fake HOME, stub pi)
         run: node --check scripts/routing-floors.mjs && node --test scripts/routing-floors.test.mjs
 
+      # Both local runners stop their reviewer processes on every way out
+      # (#244): a signal to the runner alone, an uncaught error, process.exit.
+      # Stub pi with a subprocess, one that ignores SIGTERM; no model calls.
+      - name: End-to-end test reviewer cleanup on signals and exit (stub pi)
+        run: node --check scripts/child-reaper.mjs && node --test scripts/dispatch-cleanup.test.mjs
+
       - name: Unit-test the shared model-call slot pool (bound, held slots, fatal cancel; stub pi)
         run: node --test scripts/model-slots.test.mjs
 
@@ -418,6 +428,16 @@ jobs:
 
       - name: Unit-test the local evidence bridge (not installed, timeout, malformed output, offline env, no shell)
         run: node --test scripts/local-evidence.test.mjs
+
+      # Pinned source context for document reviews (#234): reads only git
+      # objects at the base commit (or a pinned ancestor), never the head or the
+      # working tree; budgets fail closed on a truncated index. Throwaway git
+      # fixtures only; no network, no model.
+      - name: Syntax-check the document source-context module
+        run: node --check scripts/source-context.mjs
+
+      - name: Unit-test document source context (pinned reads, link resolution, budgets, hostile grep terms)
+        run: node --test scripts/source-context.test.mjs
 
       - name: Validate the example workflow's models_config against the allowlist
         run: node scripts/check-example.mjs

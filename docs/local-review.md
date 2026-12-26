@@ -200,6 +200,10 @@ the reason, if the file:
   opened, so it can't hang the run);
 - lies inside the repo under review.
 
+On Windows the mode and owner checks are skipped. `fstat` reports every file
+there as 0666 and there is no POSIX owner, so those checks would refuse every
+file. ACLs are not read, so keep the file where only you can write it.
+
 A directory above the file, up to `$HOME`, that is world-writable gets a
 warning, not a failure: anyone who can write it could delete the file, and a
 missing file means no floors. A group-writable directory is not warned about:
@@ -208,7 +212,11 @@ group has other members cannot be checked portably. If yours does, run
 `chmod g-w` on the directories above the file.
 
 The user file is read only when it is the source that applies, so a broken
-file doesn't stop a run that sets `MODELS_CONFIG`.
+file doesn't stop a run that sets `MODELS_CONFIG`. If the file exists but
+`MODELS_CONFIG` or a preset's `models_config` takes priority, the run warns
+that the file is not used, because the floors in it may be stricter than the
+ones applied. An invalid `MODELS_CONFIG` stops the run, and
+`dispatch.mjs --print-reviewer` exits non-zero on one.
 
 **Floors are never read from the repo under review.** A branch must not be able
 to weaken the routing of its own review. This is the same rule that stops a repo

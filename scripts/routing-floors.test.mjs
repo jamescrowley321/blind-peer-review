@@ -207,7 +207,7 @@ try { readUserFloors(${JSON.stringify(file)}); console.log("READ"); } catch (e) 
   assert.match(viaLink.stdout, /not a regular file/);
 });
 
-test("a group- or world-writable parent directory up to $HOME is warned about", (t) => {
+test("a world-writable parent directory up to $HOME is warned about", (t) => {
   const { home, xdg, file } = fakeHome(t, USER_FLOORS);
   const clean = resolveFloors({ env: { HOME: home }, userPath: file });
   assert.equal(clean.source, "user");
@@ -218,11 +218,26 @@ test("a group- or world-writable parent directory up to $HOME is warned about", 
     assert.equal(r.source, "user", "a warning, not a failure");
     assert.equal(r.warnings.length, 1, dir);
     assert.ok(r.warnings[0].includes(dir), r.warnings[0]);
-    assert.match(r.warnings[0], /group- or world-writable.*delete or replace/);
+    assert.match(r.warnings[0], /world-writable.*delete or replace.*chmod o-w/);
+    assert.doesNotMatch(r.warnings[0], /group-/);
     chmodSync(dir, 0o700);
   }
   // Above $HOME is not walked: the temp root is world-writable (sticky) on most systems.
   assert.deepEqual(resolveFloors({ env: { HOME: home }, userPath: file }).warnings, []);
+});
+
+test("a group-writable (not world-writable) parent is not warned about: ~/.config is 0775 under umask 002", (t) => {
+  const { home, xdg, file } = fakeHome(t, USER_FLOORS);
+  for (const dir of [join(xdg, "blind-peer-review"), xdg, home]) chmodSync(dir, 0o775);
+  const r = resolveFloors({ env: { HOME: home }, userPath: file });
+  assert.equal(r.source, "user");
+  assert.deepEqual(r.warnings, []);
+  // The same directory made world-writable is warned about.
+  chmodSync(xdg, 0o777);
+  const w = resolveFloors({ env: { HOME: home }, userPath: file });
+  assert.equal(w.warnings.length, 1);
+  assert.ok(w.warnings[0].includes(xdg), w.warnings[0]);
+  for (const dir of [join(xdg, "blind-peer-review"), xdg, home]) chmodSync(dir, 0o700);
 });
 
 // ── run-local.mjs and dispatch.mjs end to end, stub pi ──────────────────────

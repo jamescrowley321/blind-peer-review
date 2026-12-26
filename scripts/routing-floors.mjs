@@ -86,9 +86,12 @@ export function readUserFloors(path, { uid = process.getuid?.(), home } = {}) {
 }
 
 /**
- * Warnings for the directories above the user file that someone else can
- * write: anyone who can write one can delete or replace the file, and a
- * missing file means no floors. Walked from the file's directory up to $HOME
+ * Warnings for the directories above the user file that anyone can write:
+ * anyone who can write one can delete or replace the file, and a missing file
+ * means no floors. Only world-writable directories are warned about. A
+ * group-writable one is the norm (~/.config is 0775 under umask 002, with a
+ * private group of one), and whether a group has other members cannot be
+ * checked portably (NSS, LDAP, directory services), so it is not flagged. Walked from the file's directory up to $HOME
  * (inclusive) when the file is under it, else up to its XDG base. Above that
  * (the temp root, /home) is not the user's to fix. A warning, not a failure,
  * because the file itself has passed every check.
@@ -101,9 +104,9 @@ export function parentWarnings(path, home = process.env.HOME || homedir()) {
   for (let i = 0; i < 64; i++) {
     let st = null;
     try { st = statSync(dir); } catch { /* gone: nothing to warn about */ }
-    if (st && st.mode & 0o022) {
-      warnings.push(`${dir} is group- or world-writable (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}): ` +
-        `anyone else who can write it could delete or replace your routing floors file ${path}. Run: chmod go-w ${dir}`);
+    if (st && st.mode & 0o002) {
+      warnings.push(`${dir} is world-writable (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}): ` +
+        `anyone who can write it could delete or replace your routing floors file ${path}. Run: chmod o-w ${dir}`);
     }
     if (dir === stop || dirname(dir) === dir) break;
     dir = dirname(dir);

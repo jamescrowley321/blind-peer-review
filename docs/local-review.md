@@ -198,9 +198,12 @@ the reason, if the file:
   opened, so it can't hang the run);
 - lies inside the repo under review.
 
-A directory above the file, up to `$HOME`, that is group- or world-writable
-gets a warning, not a failure: anyone who can write it could delete the file,
-and a missing file means no floors.
+A directory above the file, up to `$HOME`, that is world-writable gets a
+warning, not a failure: anyone who can write it could delete the file, and a
+missing file means no floors. A group-writable directory is not warned about:
+`~/.config` is usually 0775 under umask 002 with a private group, and whether a
+group has other members cannot be checked portably. If yours does, run
+`chmod g-w` on the directories above the file.
 
 The user file is read only when it is the source that applies, so a broken
 file doesn't stop a run that sets `MODELS_CONFIG`.

@@ -101,8 +101,21 @@ node scripts/dispatch.mjs --reviewer pi --model z-ai/glm-5.2 --diff my.patch --r
 node scripts/dispatch.mjs --print-reviewer --repo .     # which reviewer would run
 ```
 
-One reviewer process **per lens**, in parallel. Exit 1 on BLOCK, 0 on PASS, 2 on
-misuse, an unavailable reviewer, or a resolved reviewer of `host`.
+One reviewer process **per lens**, in parallel, at most `--slots` (see below) at a
+time. Exit 1 on BLOCK, 0 on PASS, 2 on misuse, an unavailable reviewer, or a
+resolved reviewer of `host`.
+
+### Model-call slots
+
+Every model call in a run shares one pool of slots, so a run never has more
+than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**. Both
+`dispatch.mjs` and `run-local.mjs` print the pool size first
+(`Model-call slots: 3 (default)`). A lens holds its slot until it is finished,
+including any retries or fallbacks, so queued lenses wait rather than being
+overtaken. An error marked fatal (budget, auth, config) cancels the lenses still
+queued; they report FAILED with the cause, and the lenses already running finish.
+The pool size changes only how many run at once, never what a lens returns or
+the verdict; `run-local.mjs` still prints its transcript lens by lens, in order.
 
 ### Why one process per lens, and not one session running five
 
@@ -137,6 +150,9 @@ environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
 and compliance-floor check as the action's `models_config` input
 (`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). The same applies
 to `dispatch.mjs --reviewer pi`.
+
+Lenses run in parallel through the same [model-call slots](#model-call-slots)
+(`--slots`, `BPR_SLOTS`, default 3); `--slots 1` reviews one lens at a time.
 
 > The local pi runner has offline CLI regression coverage using a stub provider.
 > Live provider behavior still depends on the installed pi CLI and model.

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 MARKER = ".local-evidence-complete.json"
@@ -47,50 +48,126 @@ def model_dir(home, entry):
     return Path(home) / "models" / entry["repo_id"].replace("/", "--") / entry["revision"]
 
 
+# snapshot_download(local_dir=...) keeps its own bookkeeping here. transformers
+# never reads it, so it is the one thing allowed besides the manifest's files.
+_HF_BOOKKEEPING = ".cache/huggingface"
+
+
+def _readable(path):
+    try:
+        with open(path, "rb"):
+            return True
+    except OSError:
+        return False
+
+
 def _missing(home, entry):
+    """Listed files that are absent or unreadable, plus the marker if it is not valid."""
     d = model_dir(home, entry)
-    gone = [f for f in entry["files"] if not (d / f).is_file()]
+    gone = [f for f in entry["files"] if not _readable(d / f)]
     try:
         marker = json.loads((d / MARKER).read_text(encoding="utf-8"))
-        if marker.get("revision") != entry["revision"]:
+        if not isinstance(marker, dict) or marker.get("revision") != entry["revision"]:
             gone.append(MARKER)
     except (OSError, ValueError):
         gone.append(MARKER)
     return gone
 
 
-def _verify(home, entry):
+def _allowed(rel, entry):
+    return rel in entry["files"] or rel == MARKER or rel in (".cache", _HF_BOOKKEEPING) or rel.startswith(_HF_BOOKKEEPING + "/")
+
+
+def _unlisted(home, entry):
+    """Every file, directory or symlink in the model directory the manifest does not list.
+
+    transformers picks up more than the weights (an index file, a generation
+    config, extra tokenizer files), so anything unexpected is refused rather
+    than ignored. Symlinked directories are reported, never followed.
+    """
     d = model_dir(home, entry)
-    return [f for f in entry["files"] if _sha256(d / f) != entry["sha256"].get(f)]
+    extra = []
+    for root, dirs, files in os.walk(d, followlinks=False):
+        base = Path(root).relative_to(d)
+        for name in sorted(dirs) + sorted(files):
+            rel = (base / name).as_posix()
+            if not _allowed(rel, entry) or (name in dirs and (Path(root) / name).is_symlink()):
+                extra.append(rel)
+        # Do not descend into directories already reported.
+        dirs[:] = [n for n in dirs if (base / n).as_posix() not in extra]
+    return sorted(extra)
+
+
+def _verify(home, entry):
+    """(unreadable, changed): listed files that cannot be read, or whose sha256 differs."""
+    d = model_dir(home, entry)
+    unreadable, changed = [], []
+    for f in entry["files"]:
+        try:
+            if _sha256(d / f) != entry["sha256"].get(f):
+                changed.append(f)
+        except OSError:
+            unreadable.append(f)
+    return unreadable, changed
+
+
+def _shown(names):
+    return ", ".join(names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
 
 
 def require(home, manifest, keys, verify=True):
     """Return {key: directory} for `keys`, or raise ModelsMissing naming the fix.
 
-    With `verify` (the default, used by every load) each file is re-hashed, so
-    a file swapped after `setup`, e.g. in a shared LOCAL_EVIDENCE_HOME, is
-    refused instead of silently skewing scores.
+    Absent or unreadable files, or a bad marker, raise ModelsMissing. With
+    `verify` (the default, used by every load) every file is re-hashed and the
+    directory is checked for files the manifest does not list, so a file
+    swapped or added after `setup`, e.g. in a shared LOCAL_EVIDENCE_HOME, is
+    refused (ModelsCorrupt) instead of silently skewing scores.
     """
     problems, dirs = [], {}
     for key in keys:
         entry = manifest["models"][key]
         gone = _missing(home, entry)
         if gone:
-            shown = ", ".join(gone[:3]) + (f" +{len(gone) - 3} more" if len(gone) > 3 else "")
-            problems.append(f"{entry['repo_id']}@{entry['revision'][:12]} (missing {shown})")
+            problems.append(f"{entry['repo_id']}@{entry['revision'][:12]} (missing or unreadable {_shown(gone)})")
         dirs[key] = model_dir(home, entry)
     if problems:
         raise ModelsMissing(
             f"local evidence models are not installed under {home}: {'; '.join(problems)}. "
             f"Run `{SETUP_HINT}` once (it is the only step that uses the network)."
         )
-    if verify:
-        changed = [f"{manifest['models'][k]['repo_id']}: {', '.join(bad)}" for k in keys if (bad := _verify(home, manifest["models"][k]))]
+    if not verify:
+        return dirs
+    unreadable, changed, extra = [], [], []
+    for k in keys:
+        entry = manifest["models"][k]
+        bad_read, bad_hash = _verify(home, entry)
+        if bad_read:
+            unreadable.append(f"{entry['repo_id']}: {_shown(bad_read)}")
+        if bad_hash:
+            changed.append(f"{entry['repo_id']}: {', '.join(bad_hash)}")
+        try:
+            stray = _unlisted(home, entry)
+        except OSError as e:
+            unreadable.append(f"{entry['repo_id']}: directory ({e.strerror or e})")
+            continue
+        if stray:
+            extra.append(f"{entry['repo_id']}: {_shown(stray)}")
+    if unreadable:
+        raise ModelsMissing(
+            f"local evidence model files are unreadable ({'; '.join(unreadable)}). "
+            f"Fix their permissions or re-run `{SETUP_HINT}`."
+        )
+    if changed or extra:
+        parts = []
         if changed:
-            raise ModelsCorrupt(
-                f"local evidence model files no longer match their pinned sha256 ({'; '.join(changed)}). "
-                f"Refusing to load them. Re-run `{SETUP_HINT}`."
-            )
+            parts.append(f"no longer match their pinned sha256 ({'; '.join(changed)})")
+        if extra:
+            parts.append(f"files not in the manifest ({'; '.join(extra)})")
+        raise ModelsCorrupt(
+            f"local evidence model directories hold {' and '.join(parts)}. "
+            f"Refusing to load them. Re-run `{SETUP_HINT}`, which removes unlisted files."
+        )
     return dirs
 
 
@@ -128,6 +205,17 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def _remove_unlisted(home, entry):
+    """Delete what `_unlisted` reports. Symlinks are unlinked, never followed."""
+    d = model_dir(home, entry)
+    for rel in _unlisted(home, entry):
+        p = d / rel
+        if p.is_symlink() or not p.is_dir():
+            p.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(p)
+
+
 def setup(home, manifest, download=None):
     _check_manifest(manifest)
     if download is None:
@@ -138,6 +226,7 @@ def setup(home, manifest, download=None):
         d = model_dir(home, e)
         (d / MARKER).unlink(missing_ok=True)
         download(repo_id=e["repo_id"], revision=e["revision"], allow_patterns=list(e["files"]), local_dir=str(d))
+        _remove_unlisted(home, e)
         absent = [f for f in e["files"] if not (d / f).is_file()]
         if absent:
             raise SetupError(f"{key}: download did not produce {absent}")

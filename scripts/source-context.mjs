@@ -107,6 +107,10 @@ const MAX_SCAN_CHARS = 4096;
 // files) are listed up to this many entries; the rest is one count.
 const MAX_LISTED = 100;
 const DISPATCH_KEYS = ["reviewer", "model", "command"]; // owned by scripts/dispatch.mjs
+// Owned by document review mode (#256): key -> loose type checked here.
+const REVIEW_MODE_KEYS = Object.freeze({
+  paths: "array", exclude: "array", threshold: "number", lenses: "array", references: "array", templates: "array",
+});
 
 export class SourceContextError extends Error {
   constructor(cls, message) {
@@ -582,8 +586,15 @@ export function parseConfig(text, source = CONFIG_PATH) {
   const docs = config.documents;
   if (docs === undefined) return { index, budgets };
   if (!isObject(docs)) fail('"documents" must be an object');
-  const unknownDocs = Object.keys(docs).filter((k) => !["index", "budgets"].includes(k));
+  const unknownDocs = Object.keys(docs).filter((k) => !["index", "budgets"].includes(k) && !Object.hasOwn(REVIEW_MODE_KEYS, k));
   if (unknownDocs.length) fail(`unknown key(s) in "documents": ${unknownDocs.join(", ")}`);
+  // Keys owned by document review mode (#256), which validates them strictly
+  // itself. Here they are only type-checked, so a config written for it parses.
+  for (const [k, type] of Object.entries(REVIEW_MODE_KEYS)) {
+    if (docs[k] === undefined) continue;
+    const ok = type === "array" ? Array.isArray(docs[k]) : typeof docs[k] === type;
+    if (!ok) fail(`"documents.${k}" must be ${type === "array" ? "an array" : `a ${type}`}`);
+  }
   if (docs.index !== undefined) {
     if (!isObject(docs.index)) fail('"documents.index" must be an object');
     const unknown = Object.keys(docs.index).filter((k) => !CATEGORIES.includes(k));

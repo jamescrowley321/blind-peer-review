@@ -839,3 +839,30 @@ test("the rendered preamble says which text is quoted from the change", (t) => {
   assert.match(rendered, /"links not followed \(quoted from the change\)"/);
   assert.match(rendered, /"prior uses \(terms quoted from the change; lines from the base commit\)"/);
 });
+
+test("a full document-review-mode (#256) config parses; index and budgets stay strict", () => {
+  const config = {
+    reviewer: "pi",
+    documents: {
+      paths: ["specs/**/*.txt", "kb/**"],
+      exclude: ["CHANGELOG.md", "vendor/**"],
+      threshold: 0.8,
+      lenses: ["decision_consistency", "terms", "requirements_quality", "evidence", "plain_language", "existing_work"],
+      references: ["docs/glossary.md", "docs/decisions/**"],
+      templates: [{ name: "decision-record", paths: ["docs/decisions/**"], lenses: ["decision_consistency", "evidence"], required_headings: ["Status", "Decision", "Why"] }],
+      index: { glossary: ["docs/glossary.md"], decisions: ["docs/decisions/*.md"] },
+      budgets: { maxDocuments: 20 },
+    },
+  };
+  const parsed = parseConfig(JSON.stringify(config));
+  assert.deepEqual(parsed.index.glossary, ["docs/glossary.md"]);
+  assert.equal(parsed.budgets.maxDocuments, 20);
+  const bad = (documents, pattern) => assert.throws(() => parseConfig(JSON.stringify({ documents })),
+    (e) => e.class === "config_invalid" && pattern.test(e.message), JSON.stringify(documents));
+  bad({ ...config.documents, threshold: "high" }, /documents\.threshold" must be a number/);
+  bad({ ...config.documents, paths: "docs/**" }, /documents\.paths" must be an array/);
+  bad({ ...config.documents, templates: {} }, /documents\.templates" must be an array/);
+  bad({ ...config.documents, surprise: true }, /unknown key.*surprise/);
+  bad({ ...config.documents, index: { glossary: ["../x.md"] } }, /glob/);
+  bad({ ...config.documents, budgets: { maxDocuments: 0 } }, /maxDocuments/);
+});

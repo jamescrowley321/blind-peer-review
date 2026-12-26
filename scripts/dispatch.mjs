@@ -58,11 +58,10 @@
 //             1 a lens blocked (MUST FIX: BLOCK) or failed (INCOMPLETE);
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, isAbsolute } from "node:path";
-import { promisify } from "node:util";
 
 import outputTools from "./safe-output.cjs";
 const { prepareOutput, writeOutput } = outputTools;
@@ -71,6 +70,7 @@ import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { createReaper } from "./child-reaper.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
 import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
@@ -80,7 +80,44 @@ const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 import ledgerTools from "./attempt-ledger.cjs";
 const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
-const run = promisify(execFile);
+/**
+ * execFile's contract (stdout on success; an error with code, killed, signal
+ * and stderr on failure; timeout and maxBuffer), on spawn, because execFile
+ * drops `detached` (#244): the reviewer must lead its own process group so the
+ * reaper can stop the processes it starts too. The ChildProcess is `.child`.
+ */
+function run(bin, args, { cwd, env, timeout = 0, maxBuffer = 1024 * 1024, detached = false } = {}) {
+  const child = spawn(bin, args, { cwd, env, detached, stdio: ["pipe", "pipe", "pipe"] });
+  const p = new Promise((resolveRun, rejectRun) => {
+    const out = { stdout: [], stderr: [], bytes: { stdout: 0, stderr: 0 } };
+    let killed = false, overflow = null, timer = null;
+    const stop = () => { killed = true; try { process.kill(detached ? -child.pid : child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); } };
+    if (timeout > 0) timer = setTimeout(stop, timeout);
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].on("data", (d) => {
+        out.bytes[stream] += d.length;
+        if (out.bytes[stream] > maxBuffer) {
+          overflow ??= Object.assign(new Error(`${stream} maxBuffer length exceeded`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+          stop();
+          return;
+        }
+        out[stream].push(d);
+      });
+    }
+    const text = (k) => Buffer.concat(out[k]).toString("utf8");
+    child.on("error", (e) => { clearTimeout(timer); rejectRun(Object.assign(e, { stdout: text("stdout"), stderr: text("stderr") })); });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      const stdout = text("stdout"), stderr = text("stderr");
+      if (overflow) return rejectRun(Object.assign(overflow, { stdout, stderr, killed: true, signal }));
+      if (code === 0 && !signal) return resolveRun({ stdout, stderr });
+      const e = new Error(`Command failed: ${bin}${signal ? ` (${signal})` : ` (exit ${code})`}`);
+      rejectRun(Object.assign(e, { code, signal, killed: killed || child.killed, stdout, stderr }));
+    });
+  });
+  p.child = child;
+  return p;
+}
 const HERE = new URL(".", import.meta.url).pathname;
 const ROOT = resolve(HERE, "..");
 
@@ -371,14 +408,24 @@ const outDir = isAbsolute(opt.out) ? opt.out : resolve(repo, opt.out);
 try { prepareOutput(join(outDir, "review-diff.patch")); }
 catch (e) { die(e.message); }
 
+// The reviewer processes run in the background, several at once. On every way
+// out (SIGINT/SIGTERM/SIGHUP to dispatch alone, an uncaught error,
+// process.exit) the reaper stops them (SIGTERM, then SIGKILL after a short
+// grace) BEFORE it removes the temp dirs below, then exits non-zero (#244).
+// Shared with run-local.mjs: scripts/child-reaper.mjs.
+const reaper = createReaper({ warn: (m) => console.error(`dispatch: warning: ${m}`) }).install();
+
 // pi runs against a private, temporary config (retries and auto-compaction off,
 // routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
-// shared by the lens processes; deleted on exit, failure or signal.
+// shared by the lens processes; deleted on exit, failure or signal, after the
+// reviewer processes are stopped (the reaper's cleanups run last-in, first-out
+// and after every child is gone).
 let childEnv = process.env;
 if (reviewer.reviewer === "pi") {
   try {
     // Every model of the chain is checked against the floors (#212).
-    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, chain.filter(Boolean)), cleanupOnExit: true });
+    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, chain.filter(Boolean)));
+    reaper.cleanup(() => sandbox.cleanup());
     for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
     childEnv = sandbox.env(process.env);
   } catch (e) { die(e.message); }
@@ -417,7 +464,10 @@ const changed = changedLines(readFileSync(diffPath, "utf8"));
 
 /** One attempt of one lens on one model. Fills `meta` with what the ledger needs. */
 async function dispatch(key, model, meta = {}) {
-  let privateOut, lastMsg, sessionDir, started;
+  // Stopping on a signal: a slot freed by a dying reviewer must not start a
+  // queued lens.
+  if (reaper.stopping) return { key, ok: false, why: "dispatch is stopping", failure: { class: "unknown" } };
+  let privateOut, lastMsg, sessionDir, started, dropOut = () => {}, dropSession = () => {};
   try {
     prepareOutput(join(outDir, `${key}.json`));
     rmSync(join(outDir, `${key}.json`), { force: true });
@@ -425,23 +475,33 @@ async function dispatch(key, model, meta = {}) {
     // like the pi session dirs (#235): lenses run in parallel with read tools
     // rooted at the repo, so a file under outDir could be read by another lens.
     privateOut = mkdtempSync(join(tmpdir(), "bpr-reviewer-output-"));
+    const dir = privateOut;
+    dropOut = reaper.cleanup(() => rmSync(dir, { recursive: true, force: true }));
     chmodSync(privateOut, 0o700);
     lastMsg = join(privateOut, "last.json");
   } catch (e) {
     if (privateOut) rmSync(privateOut, { recursive: true, force: true });
+    dropOut();
     return { key, ok: false, why: e.message, local: true };
   }
   // pi's session goes to a private 0700 temp dir outside the repo: lenses run
   // in parallel with read tools rooted at the repo, so a transcript under
   // outDir could be read by another lens. Null means no session is kept.
+  // The reaper removes it too, on a way out that never reaches the finally
+  // below: no transcript is left behind on Ctrl-C (#247).
   if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
+  if (sessionDir) { const dir = sessionDir; dropSession = reaper.cleanup(() => removeSessionDir(dir)); }
   try {
     const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath, lastMsg, sessionDir });
     let stdout;
     try {
       const input = prompt(key);
       started = performance.now();
-      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
+      // detached: its own process group, so the reaper's signal reaches the
+      // reviewer's own subprocesses too. dispatch forwards a terminal's Ctrl-C.
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024, detached: true });
+      reaper.track(child.child);
+      child.child.stdin.on("error", () => {});
       child.child.stdin.end(input);
       ({ stdout } = await child);
     } catch (e) {
@@ -482,6 +542,8 @@ async function dispatch(key, model, meta = {}) {
     } finally {
       removeSessionDir(sessionDir, (m) => console.error(`dispatch: warning: ${m}`));
       rmSync(privateOut, { recursive: true, force: true });
+      dropSession();
+      dropOut();
     }
   }
 }

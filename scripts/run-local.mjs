@@ -102,7 +102,12 @@ let PI_BIN = process.env.PI_BIN || "pi";
 let PROVIDER = process.env.PROVIDER || "openrouter";
 let MODEL = process.env.MODEL || "z-ai/glm-5.2";
 let modelExplicit = Boolean(process.env.MODEL);
-let PRESET = process.env.BPR_PRESET || "";
+let PRESET = (process.env.BPR_PRESET ?? "").trim();
+// Set but blank is a mistake, not "no preset": say so rather than run without one.
+if (process.env.BPR_PRESET !== undefined && process.env.BPR_PRESET !== "" && !PRESET) {
+  console.error("error: BPR_PRESET is set but blank; unset it or name a preset");
+  process.exit(1);
+}
 let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
 let maxAttemptsFlag = null;
@@ -130,9 +135,13 @@ for (let i = 0; i < argv.length; i++) {
     if (!v) { console.error("error: --lens requires a value"); process.exit(1); }
     (lensOverride ??= []).push(v.trim());
   }
-  else if (a === "--model") { MODEL = argv[++i]; modelExplicit = true; }
+  else if (a === "--model") {
+    MODEL = argv[++i]?.trim();
+    if (!MODEL) { console.error("error: --model requires a value"); process.exit(1); }
+    modelExplicit = true;
+  }
   else if (a === "--preset") {
-    PRESET = argv[++i];
+    PRESET = argv[++i]?.trim();
     if (!PRESET) { console.error("error: --preset requires a value"); process.exit(1); }
   }
   else if (a === "--provider") PROVIDER = argv[++i];
@@ -164,9 +173,6 @@ catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 if (models.preset && modelExplicit) {
   const how = process.argv.includes("--model") ? `--model ${MODEL}` : `MODEL=${MODEL}`;
   console.error(`${how} overrides preset '${models.preset.name}': every lens runs ${MODEL}, not the preset's per-lens models.`);
-} else if (models.preset) {
-  console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json` +
-    ((process.env.MODELS_CONFIG || "").trim() ? "; MODELS_CONFIG overrides its routing floors." : ", with its routing floors (models_config)."));
 }
 
 let lenses;
@@ -225,14 +231,30 @@ const changed = changedLines(diff);
 
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
+// Every model any selected lens may run, each chain entry included (#212), and
+// only those: the fallback MODEL is not checked unless a lens uses it.
+const usedModels = [...new Set(lenses.flatMap((k) => models.chainFor(k)))];
+// A preset's own routing floors apply locally too, unless MODELS_CONFIG is set:
+// then MODELS_CONFIG wins, as an explicit models_config does in the action.
+const presetConfig = models.preset?.models_config ? JSON.stringify(models.preset.models_config) : "";
+const floorSource = (process.env.MODELS_CONFIG || "").trim()
+  ? (models.preset ? `MODELS_CONFIG (in place of preset '${models.preset.name}' floors)` : "MODELS_CONFIG")
+  : presetConfig ? `preset '${models.preset.name}' models_config` : "";
+const floorNote = floorSource
+  ? `routing floors from ${floorSource}, checked for ${usedModels.join(", ")}`
+  : "no routing floors: these requests carry none (set MODELS_CONFIG to add them)";
+if (models.preset && !modelExplicit) {
+  const show = (c) => (c.length > 1 ? `[${c.join(", ")}]` : c[0]);
+  const each = lenses.map((k) => `${k} → ${show(models.chainFor(k))}`).join(", ");
+  console.error(`preset '${models.preset.name}': ${each}. ${floorNote}.`);
+} else {
+  console.error(`${floorNote}.`);
+}
+
 let sandbox;
 try {
-  // Every model any selected lens may fall back to is checked against the
-  // floors, as the first is (#212). A preset's floors apply unless
-  // MODELS_CONFIG is set, field by field as in the action.
-  const runModels = [...new Set(lenses.flatMap((k) => models.chainFor(k)))];
-  const fallbackConfig = models.preset ? JSON.stringify(models.preset.models_config) : "";
-  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, runModels, { fallbackConfig }), cleanupOnExit: true });
+  // The floor is checked for every model in usedModels, before pi starts.
+  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, usedModels, { fallbackConfig: presetConfig }), cleanupOnExit: true });
 } catch (e) {
   console.error(`error: ${e.message}`);
   process.exit(1);

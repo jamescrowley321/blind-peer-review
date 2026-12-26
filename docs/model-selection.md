@@ -642,6 +642,8 @@ because `model` has a non-empty default, so "unset" and "set to the default"
 look the same. It also never sees a config-job override of `lens_models`. When
 `model` differs from the preset's model for that lens, the job prints a warning
 and runs `model`. If `model` has no routing entry, the floor check fails the job.
+If the matrix entry carries a preset but the lens job was not given `preset`,
+the job warns: without it the preset's floors don't apply in that lens.
 
 **What every shipped preset is tested for** (`scripts/presets.test.mjs`, offline):
 
@@ -738,12 +740,18 @@ current catalogue price. This document does not record `gpt-6.1-sol`'s price.
 
 **Local runs.** `--preset` (or `BPR_PRESET`; `--preset` wins) picks each
 lens's model (or chain, §10). `--model` / `MODEL` overrides it for every lens,
-and the runner says so. `--preset` with no value is an error. The preset's
-routing floors are written to the run's private pi config (#215), never to
-`~/.pi/agent/models.json`, unless `MODELS_CONFIG` is set, which replaces them,
-field by field as in the action. An explicit model the preset's floors do not
-cover fails before pi starts, exactly as the lens step fails in CI, unless
-`ALLOW_UNFLOORED_MODEL=true`.
+and the runner says so. `--preset` or `--model` with no value, or a blank
+`BPR_PRESET`, is an error. The preset's own routing floors (its
+`models_config`) apply to local runs too: they are written to the run's private
+pi config (#215), never to `~/.pi/agent/models.json`. If `MODELS_CONFIG` is set,
+it wins and the preset's floors are not used. The runner prints each lens's
+model (or chain) and which floors apply. The floor is checked for every model a
+chosen lens runs, every chain entry included, so one lens on an uncovered model
+stops the run before pi starts, exactly as the lens step fails in CI, unless
+`ALLOW_UNFLOORED_MODEL=true`. This holds for an explicit `--model` that
+overrides the preset, too: the preset's floors still apply to it. A model no
+lens uses is not checked. With no preset and no `MODELS_CONFIG` the runner says
+the requests carry no routing floor.
 
 **Format:** `{ name, summary, default_model, lens_models: { <lens>: <slug> |
 [<slug>, ...] }, models_config, evidence: { <slug>: { results: [paths], zdr }
@@ -832,7 +840,8 @@ PR description) is not judged.
 `models_config` floors, the same rule as §8 for a single model:
 
 - locally, `run-local.mjs` and `dispatch.mjs --reviewer pi` check every model of
-  every selected lens's chain before pi starts. An uncovered entry fails the run
+  every selected lens's chain before pi starts, against `MODELS_CONFIG` if set,
+  else (for `run-local.mjs --preset`) the preset's own `models_config` (§9). An uncovered entry fails the run
   unless `ALLOW_UNFLOORED_MODEL=true`, which turns it into the usual warning;
 - in CI, the `config` job checks every chain entry when it is given
   `models_config` (or a preset), with the same error and the same

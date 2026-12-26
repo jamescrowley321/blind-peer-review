@@ -434,9 +434,10 @@ test("run-local: a malformed --model chain is refused before pi starts", (t) => 
   assert.equal(r.status, 2);
   assert.match(r.stderr, /empty entry/);
   assert.equal(r.calls.length, 0);
+  // A blank --model is refused at the flag (#229), before any chain is built.
   const empty = runLocal(t, { args: ["--model", ""], plan: {} });
-  assert.equal(empty.status, 2);
-  assert.match(empty.stderr, /no model for/);
+  assert.equal(empty.status, 1);
+  assert.match(empty.stderr, /--model requires a value/);
   assert.equal(empty.calls.length, 0);
 });
 

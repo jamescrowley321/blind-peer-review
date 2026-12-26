@@ -19,7 +19,12 @@ test('nonexistent locations remain visible but are explicitly unverified', async
   assert.equal(result.comments.length, 0);
   const findings = parseReview(result.body);
   assert.match(findings[0].detail, /^\[UNVERIFIED LOCATION: outside-reviewed-files\] Synthetic issue$/);
-  assert.match(renderReport(buildReport([{ lens: 'Security Review', findings }], { verdict: 'BLOCK' })), /UNVERIFIED LOCATION/);
+  // A completed lens row, as the gate builds it: the mark survives as a
+  // finding (not a failed-lens lead) and lands in the evidence-gap lane.
+  const report = buildReport([{ name: 'Security Review', verdict: 'BLOCK', findings }], { verdict: 'BLOCK' });
+  assert.equal(report.leads.length, 0);
+  assert.deepEqual(report.evidenceGaps, [{ lens: 'Security Review', location: 'missing.js:1', label: 'UNVERIFIED LOCATION: outside-reviewed-files' }]);
+  assert.match(renderReport(report), /UNVERIFIED LOCATION/);
 });
 
 test('out-of-range locations are not presented as repository evidence', async () => {

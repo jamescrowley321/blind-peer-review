@@ -36,8 +36,12 @@
 // Usage:
 //   node scripts/dispatch.mjs --diff <patch> [--reviewer codex|pi|command]
 //                             [--model <id>] [--lens a,b] [--out <dir>]
-//                             [--lens-dir <dir>] [--repo <dir>] [--private-diagnostics]
+//                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
+//                             [--private-diagnostics]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
+//
+// Lens processes share one pool of model-call slots: at most N run at once, N
+// from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
 //
 // A lens that fails (provider error, invalid output) is reported in a Tooling
 // lane with a failure class, never as a finding; the raw error text is printed
@@ -60,6 +64,7 @@ import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
@@ -278,12 +283,12 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model"].includes(a)) {
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
     opt[({ "--lens-dir": "lensDir" })[a] || a.slice(2)] = value;
@@ -312,6 +317,10 @@ if (opt.printReviewer) {
   console.log(reviewer.reviewer);
   process.exit(0);
 }
+let slots;
+try { slots = resolveSlots({ flag: opt.slots, env: process.env }); }
+catch (e) { die(e.message); }
+
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
 }
@@ -432,8 +441,15 @@ async function dispatch(key) {
 }
 
 const label = reviewer.model ? `${reviewer.reviewer} (${reviewer.model})` : reviewer.reviewer;
+console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 console.log(`Dispatching ${keys.length} lens(es) to ${label}, one process each: ${keys.join(", ")}`);
-const results = await Promise.all(keys.map(dispatch));
+// One slot per lens process, held until it has finished. No fatal classifier is
+// wired in yet (#216/#212): the pool's default cancels queued lenses only on an
+// error marked `fatal: true`, and dispatch() reports failures as values today.
+const pool = createSlotPool({ size: slots.slots });
+const results = await Promise.all(keys.map((key) => pool.schedule(() => dispatch(key)).catch((e) => ({
+  key, ok: false, why: e instanceof SlotsCancelledError ? e.message : `dispatch failed: ${e.message}`,
+}))));
 
 const { verdict, passed, rows } = adjudicate(results);
 try {

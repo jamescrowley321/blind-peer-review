@@ -11,6 +11,7 @@
 //   node scripts/run-local.mjs --base main
 //   node scripts/run-local.mjs --lens security --lens red_team   # repeatable
 //   PI_BIN=pi MODEL=z-ai/glm-5.2 node scripts/run-local.mjs
+//   node scripts/run-local.mjs --private-diagnostics   # raw reviewer output to this terminal only
 //
 // Requires: git, the `pi` CLI on PATH, and a provider key in OPENROUTER_API_KEY.
 // Adjust the pi argv below for your pi version if needed.
@@ -28,6 +29,8 @@ import { chooseLenses, reviewError } from "./dispatch.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
+import failureTools from "./reviewer-failure.cjs";
+const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -68,6 +71,9 @@ let PI_BIN = process.env.PI_BIN || "pi";
 let PROVIDER = process.env.PROVIDER || "openrouter";
 let MODEL = process.env.MODEL || "z-ai/glm-5.2";
 let THINKING = process.env.THINKING || "medium";
+// Raw reviewer output is printed to this terminal only, never into a report.
+let privateDiagnostics = false;
+const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
 
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
@@ -91,6 +97,7 @@ for (let i = 0; i < argv.length; i++) {
   }
   else if (a === "--model") MODEL = argv[++i];
   else if (a === "--provider") PROVIDER = argv[++i];
+  else if (a === "--private-diagnostics") privateDiagnostics = true;
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
 }
@@ -154,7 +161,8 @@ for (const key of lenses) {
   });
   if (res.error) {
     console.log(`  ! could not run ${PI_BIN}: ${res.error.message}`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}` });
+    diagnose(name, res.error.message);
+    verdicts.push({ key, name, state: "FAILED", must: 0, note: `could not run ${PI_BIN}`, failure: classifyFailure({ text: `${res.error.code} ${res.error.message}` }) });
     continue;
   }
   const out = res.stdout || "";
@@ -168,7 +176,9 @@ for (const key of lenses) {
   }
   if (res.status !== 0) {
     console.log(`  ! exit ${res.status} (see ${join(OUT, `${key}.err`)})`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: `exit ${res.status}` });
+    diagnose(name, res.stderr);
+    const failure = classifyFailure({ text: res.stderr, signal: res.signal, exitCode: res.status });
+    verdicts.push({ key, name, state: "FAILED", must: 0, note: `exit ${res.status}, ${failure.class}`, failure });
     continue;
   }
   // Adjudicate on the parsed severity, never on the text. A lens that writes
@@ -178,7 +188,8 @@ for (const key of lenses) {
   const invalid = reviewError(parsed, name);
   if (invalid) {
     console.log(`  ! ${join(OUT, `${key}.json`)} is not the contract object — lens FAILED`);
-    verdicts.push({ key, name, state: "FAILED", must: 0, note: invalid });
+    diagnose(name, `${invalid}\n${out}`);
+    verdicts.push({ key, name, state: "FAILED", must: 0, note: "invalid_output", failure: classifyFailure({ kind: "invalid_output" }), leads: salvageLeads(parsed) });
     continue;
   }
   const must = parsed.findings.filter((f) => f && f.severity === "MUST FIX").length;
@@ -196,8 +207,10 @@ for (const v of verdicts) {
   console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
 const blocked = verdicts.filter((v) => v.state !== "PASS");
+// A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
+const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), blocked.length ? "BLOCK" : "PASS");
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall);
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }
@@ -207,7 +220,7 @@ if (blocked.length) {
       console.log(`\n  [${v.name}] ${f.location}\n    ${f.detail}`);
     }
   }
-  console.log(`\nBLOCK — ${blocked.length} lens(es) blocked or failed.`);
+  console.log(`\n${overall} — ${blocked.length} lens(es) blocked or failed.`);
   process.exit(1);
 }
 console.log("\nPASS — no MUST FIX findings.");

@@ -36,6 +36,7 @@ jobs:
             "scripts/lens-matrix.test.mjs",
             "scripts/yaml-block.mjs",
             "scripts/gate.cjs",
+            "scripts/reviewer-failure.cjs",
             "scripts/preflight.cjs",
             "scripts/resolve-context.cjs",
             "scripts/compose-prompt.cjs",
@@ -295,6 +296,11 @@ jobs:
 
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs
+
+      # Reviewer failures are classified and reported apart from findings
+      # (#216); raw provider text never reaches a report.
+      - name: Unit-test reviewer failure classification
+        run: node --test scripts/reviewer-failure.test.mjs
 
       # Citation IDs are rendered as links from citations/, never from model
       # text; these pin the catalogues' shape and the posted-review round trip.

@@ -859,6 +859,10 @@ model:  ${{ matrix.model }}
 models: ${{ toJSON(matrix.models) }}   # null for an entry with no chain
 ```
 
+The attempts run one after another, so give the lens job a `timeout-minutes`
+that covers all of them. The example allows 10 minutes per attempt, 30 in
+all: a job cancelled at its timeout never reaches the fallback.
+
 A lens job given only `model` runs that one model, as before, and the config job
 prints a notice when a chain is set. The lens job runs pi through
 `shaftoe/pi-coding-agent-action`, a SHA-pinned `uses:` step that a composite

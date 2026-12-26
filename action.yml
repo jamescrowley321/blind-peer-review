@@ -473,6 +473,7 @@ runs:
         LIMIT: ${{ steps.chain.outputs.limit }}
         MODEL: ${{ steps.chain.outputs.model_1 }}
         PROBE_CLASS: ${{ steps.probe_1.outputs.class }}
+        PROBE_STATUS: ${{ steps.probe_1.outputs.status }}
         PI_OUTCOME: ${{ steps.pi_1.outcome }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}
@@ -526,6 +527,7 @@ runs:
         LIMIT: ${{ steps.chain.outputs.limit }}
         MODEL: ${{ steps.chain.outputs.model_2 }}
         PROBE_CLASS: ${{ steps.probe_2.outputs.class }}
+        PROBE_STATUS: ${{ steps.probe_2.outputs.status }}
         PI_OUTCOME: ${{ steps.pi_2.outcome }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}
@@ -579,6 +581,7 @@ runs:
         LIMIT: ${{ steps.chain.outputs.limit }}
         MODEL: ${{ steps.chain.outputs.model_3 }}
         PROBE_CLASS: ${{ steps.probe_3.outputs.class }}
+        PROBE_STATUS: ${{ steps.probe_3.outputs.status }}
         PI_OUTCOME: ${{ steps.pi_3.outcome }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}

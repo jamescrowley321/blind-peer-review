@@ -499,7 +499,7 @@ async function runChainPost({ core, github, context, env }) {
         owner: context.repo.owner, repo: context.repo.repo, pull_number: Number(env.PR_NUMBER), per_page: 100,
       });
     } catch (e) {
-      core.warning(`could not read the PR's files to place carried MUST FIX findings (${e.message}); keeping them all.`);
+      core.warning(`could not read the PR's files to place carried MUST FIX findings (${e.message}); keeping them all, and posting without inline comments.`);
     }
   }
   const o = chain.ciOutcome(result, files ? chain.changedFromPrFiles(files) : null);
@@ -508,10 +508,14 @@ async function runChainPost({ core, github, context, env }) {
   if (o.state === "FAILED") {
     const last = result.last || {};
     const cls = result.class || "unknown";
+    // A last attempt the provider check refused (a 404: the model is not
+    // available to this account) will not change on a re-run either.
+    const permanent = /provider check/.test(String(last.why || "")) && /unavailable to this account/.test(String(last.why || ""));
     const reason = chain.stoppedFatally(result)
       ? `the chain stopped on ${cls}: ${describeFailure(cls)} No other model can fix it, so re-running will not help until that is fixed.`
       : `no model in the chain produced a valid review (${tried || "no attempt ran"}). ${describeFailure(cls)}` +
-        (last.why ? ` Last attempt: ${last.why}.` : "") + " Re-run this job to retry.";
+        (last.why ? ` Last attempt: ${last.why}.` : "") +
+        (permanent ? " Re-running will not help: change the model, or the account's provider settings." : " Re-run this job to retry.");
     core.setFailed(`Lens "${lensName}" — ${reason}`);
     return null;
   }
@@ -525,7 +529,9 @@ async function runChainPost({ core, github, context, env }) {
   else if (result.attempts.length > 1) notes.push(`Reviewed by ${result.model}, attempt ${result.attempts.length} of the fallback chain (${tried}).`);
   const own = o.incomplete ? "" : String(result.value?.summary || "");
   const summary = [own, ...notes].filter(Boolean).join("\n\n");
-  const posted = await postReview({ core, github, context, env, summary, findings: o.findings, files });
+  // files ?? []: a listFiles failure must not throw again inside postReview,
+  // or a carried BLOCK would never be posted.
+  const posted = await postReview({ core, github, context, env, summary, findings: o.findings, files: files ?? [] });
   if (o.incomplete) {
     core.setFailed(`Lens "${lensName}" — the fallback chain did not complete (${tried}); it BLOCKs on ${o.must} carried MUST FIX.`);
   }

@@ -150,6 +150,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     else if (c.class === "provider_error") console.log(`::warning::Provider unavailable for "${model}": ${r.reason}. Trying the next model in the chain, if any.`);
     else console.log(`::error::Provider unavailable for "${model}": ${r.reason}. No model can run, so the chain stops; this is NOT a review result.`);
     out("class", c.class); out("run", c.run ? "true" : "false");
+    out("status", Number.isInteger(r.status) ? String(r.status) : "");
     process.exit(0);
   }
   const key = process.env.OPENROUTER_API_KEY;

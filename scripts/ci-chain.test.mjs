@@ -325,6 +325,28 @@ describe("posting the final outcome (runChainPost)", () => {
     assert.match(core.failed, /did not complete.*1 carried MUST FIX/);
   });
 
+  test("a last model the provider check refused (404) does not advise a re-run", async () => {
+    const { core, calls } = await post([rec(1, "m/one", { probeClass: "provider_error", probeStatus: "404", env: envFor("") })], { chain: ["m/one"] });
+    assert.equal(calls.createReview.length, 0);
+    assert.match(core.failed, /unavailable to this account \(404\).*Re-running will not help/);
+    assert.doesNotMatch(core.failed, /Re-run this job to retry/);
+  });
+
+  test("the PR's files cannot be read: a carried BLOCK is still posted, every MUST FIX kept", async () => {
+    const d = tmp();
+    try {
+      writeChainAttempt(d, rec(1, "m/one", { env: envFor(schemaFail(must("src/elsewhere.js:40"))), sessionText: session() }));
+      writeChainAttempt(d, rec(2, "m/two", { env: envFor(review([])) }));
+      const core = fakeCore();
+      const { github, calls } = fakeGitHub();
+      github.rest.pulls.listFiles = async () => { throw new Error("502 from GitHub"); };
+      await runChainPost({ core, github, context, env: { LENS_NAME: LENS, LENS_HEADING: HEADING, PR_NUMBER: "7", CHAIN: "m/one,m/two", LIMIT: "2", CHAIN_DIR: d, DISMISS_SUPERSEDED: "false", CLEANUP_AGENT_COMMENTS: "false" } });
+      assert.equal(calls.createReview.length, 1, core.failed || "");
+      assert.equal(calls.createReview[0].event, "REQUEST_CHANGES");
+      assert.deepEqual(calls.createReview[0].comments, []);
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
   test("no record at all fails the job without posting", async () => {
     const { core, calls } = await post([], { chain: ["m/one"] });
     assert.equal(calls.createReview.length, 0);

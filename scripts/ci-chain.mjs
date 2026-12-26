@@ -93,7 +93,7 @@ const quiet = { info() {}, warning() {} };
  * @param {object} a.env              LENS_NAME, LENS_HEADING, AGENT_RESPONSE, AGENT_SUCCESS, FINDINGS_PATH for parseAgentReview
  * @returns {{attempt, model, class, advance: boolean, review?: {summary, findings}, carried: object[], leads: object[], why?: string, ledger: object}}
  */
-export function judgeAttempt({ attempt, limit, model, probeClass = "ok", piOutcome = "", sessionText = "", durationSeconds = "", env, core = quiet }) {
+export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeStatus = "", piOutcome = "", sessionText = "", durationSeconds = "", env, core = quiet }) {
   const usage = usageFromPiSession(sessionText);
   const raw = String(durationSeconds ?? "").trim();
   const seconds = raw ? Number(raw) : NaN;
@@ -101,7 +101,7 @@ export function judgeAttempt({ attempt, limit, model, probeClass = "ok", piOutco
   let cls, review, why, carried = [], leads = [];
   if (probeClass && probeClass !== "ok") {
     cls = FAILURE_CLASSES.includes(probeClass) ? probeClass : "unknown";
-    why = `the provider check failed (${cls}), so the agent did not run`;
+    why = `the provider check failed (${cls}${probeStatus === "404" ? ": the model is unavailable to this account (404)" : ""}), so the agent did not run`;
   } else {
     const got = parseAgentReview({ core, env });
     if (got.ok) {
@@ -229,7 +229,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       if (!model) throw new Error(`attempt ${attempt} has no model`);
       const rec = judgeAttempt({
         attempt, limit: Number.isSafeInteger(limit) ? limit : attempt, model,
-        probeClass: env.PROBE_CLASS || "unknown", piOutcome: env.PI_OUTCOME,
+        probeClass: env.PROBE_CLASS || "unknown", probeStatus: /^\d{3}$/.test(env.PROBE_STATUS || "") ? env.PROBE_STATUS : "", piOutcome: env.PI_OUTCOME,
         sessionText: readSession(env.SESSION_JSONL_PATH), durationSeconds: env.DURATION_SECONDS,
         env, core: actionsCore,
       });

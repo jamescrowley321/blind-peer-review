@@ -19,7 +19,8 @@ import {
   extractTerms,
   fence,
   findSection,
-  globToRegExp,
+  headings,
+  compileGlob,
   parseConfig,
   parseDiff,
   renderBundle,
@@ -175,13 +176,10 @@ test("extractLinks finds inline, angle-bracket, reference, autolink and bare lin
   ].join("\n");
   const links = extractLinks(text);
   const dests = links.filter((l) => l.dest).map((l) => l.dest);
-  assert.ok(dests.includes("../guide/setup.md#install"));
-  assert.ok(dests.includes("my notes.md"));
-  assert.ok(dests.includes("pic.png"));
-  assert.ok(dests.includes("./decisions/0002-queue.md"));
-  assert.ok(dests.includes("https://example.com/a"));
-  assert.ok(dests.includes("https://other.example.org/b"));
-  assert.ok(!dests.includes("nope.md"));
+  assert.deepEqual([...dests].sort(), [
+    "../guide/setup.md#install", "./decisions/0002-queue.md", "https://example.com/a",
+    "https://other.example.org/b", "my notes.md", "pic.png",
+  ]);
   const refs = links.filter((l) => l.kind === "reference_use").map((l) => l.label);
   assert.deepEqual(refs, ["ref-target", "ref-target"]);
   assert.equal(links.find((l) => l.dest === "./decisions/0002-queue.md").kind, "reference_definition");
@@ -414,14 +412,21 @@ test("parseConfig: defaults when absent, strict validation when present", () => 
   bad({ documents: { budgets: { maxPages: 3 } } }, /unknown key/);
 });
 
-test("globToRegExp: * stays in a segment, ** crosses segments, metacharacters are literal", () => {
-  assert.ok(globToRegExp("docs/*.md").test("docs/a.md"));
-  assert.ok(!globToRegExp("docs/*.md").test("docs/x/a.md"));
-  assert.ok(globToRegExp("docs/**/*.md").test("docs/a.md"));
-  assert.ok(globToRegExp("docs/**/*.md").test("docs/x/y/a.md"));
-  assert.ok(globToRegExp("docs/plans/**").test("docs/plans/q3 roadmap.md"));
-  assert.ok(globToRegExp("a+b(c).md").test("a+b(c).md"));
-  assert.ok(!globToRegExp("a?.md").test("a/.md"));
+test("compileGlob: * stays in a segment, ** crosses segments, metacharacters are literal", () => {
+  assert.ok(compileGlob("docs/*.md").test("docs/a.md"));
+  assert.ok(!compileGlob("docs/*.md").test("docs/x/a.md"));
+  assert.ok(compileGlob("docs/**/*.md").test("docs/a.md"));
+  assert.ok(compileGlob("docs/**/*.md").test("docs/x/y/a.md"));
+  assert.ok(compileGlob("docs/plans/**").test("docs/plans/q3 roadmap.md"));
+  assert.ok(compileGlob("a+b(c).md").test("a+b(c).md"));
+  assert.ok(!compileGlob("a?.md").test("a/.md"));
+  assert.ok(compileGlob("**/x.md").test("x.md"));
+  assert.ok(compileGlob("docs/**/**/*.md").test("docs/a.md"));
+  assert.ok(!compileGlob("docs/*.md").test("other/a.md"));
+  // Pathological globs stay fast: no backtracking regex is built from config text.
+  const started = performance.now();
+  assert.ok(!compileGlob("**/**/**/**/**/**/*a*a*a*a*a*a*b").test(`${"a/".repeat(40)}${"a".repeat(200)}`));
+  assert.ok(performance.now() - started < 1000);
 });
 
 test("the config is read from the base commit; a head edit to it is ignored", (t) => {
@@ -472,12 +477,21 @@ test("the index is built from the base tree by category, and head additions are 
 
 test("an index cut short by the document budget fails with class index_truncated", (t) => {
   const fx = repoFixture(t, { config: { documents: { ...CONFIG.documents, budgets: { maxDocuments: 2 } } } });
-  const bundle = buildSourceContext({ repoDir: fx.repo, base: "main", diff: "", prBody: "" });
+  const diff = change(fx, { "docs/proposal.md": "# Widget registry\n\nThe **Dispatcher** is new. [s](guide/setup.md)\n" });
+  const bundle = buildSourceContext({ repoDir: fx.repo, base: "main", diff, prBody: "" });
   assert.equal(bundle.ok, false);
   assert.equal(bundle.error.class, "index_truncated");
   assert.equal(bundle.index.complete, false);
   assert.ok(bundle.budgets.overruns.some((o) => o.budget === "maxDocuments" && o.where === "index"));
   assert.ok(bundle.index.skipped.length >= 1);
+  // Nothing is searched or followed against an index known to be incomplete,
+  // and every added term is named as not searched.
+  assert.deepEqual(bundle.prior_uses.searched, []);
+  assert.deepEqual(bundle.prior_uses.not_searched.map((s) => [s.term, s.reason]),
+    [["Widget registry", "index_truncated"], ["Dispatcher", "index_truncated"]]);
+  assert.deepEqual(bundle.documents, []);
+  assert.match(bundle.rendered, /Status: FAILED \(index_truncated\)/);
+  assert.match(bundle.rendered, /NOT SEARCHED "Widget registry": index_truncated/);
 });
 
 test("an index cut short by the byte or character budget also fails", (t) => {
@@ -686,4 +700,65 @@ test("CLI refuses option-like or unresolvable bases and bad usage", (t) => {
   assert.equal(cli(["--repo-dir", fx.repo, "--base", "main", "--diff", "-", "--bogus"], { input: "" }).status, EXIT.usage);
   const badRepo = cli(["--repo-dir", fx.repo, "--base", "main", "--diff", "-", "--repo", "not a repo", "--json"], { input: "" });
   assert.equal(badRepo.status, EXIT.usage);
+});
+
+// ---------------------------------------------------------------------------
+// Review follow-ups
+// ---------------------------------------------------------------------------
+
+test("reference definitions are scoped to their own document", (t) => {
+  const fx = repoFixture(t);
+  const diff = change(fx, {
+    "docs/a.md": "# A\n\n[shared]: glossary.md\n",
+    "docs/guide/b.md": "# B\n\nUses [x][shared] with no definition of its own.\n",
+  });
+  const bundle = buildSourceContext({ repoDir: fx.repo, base: "main", diff, prBody: "[y][shared]" });
+  const uses = bundle.links.filter((l) => l.kind === "reference_use");
+  assert.deepEqual(uses.map((l) => [l.origin.file, l.reason]), [["docs/guide/b.md", "undefined_reference"], [null, "undefined_reference"]]);
+});
+
+test("CRLF documents keep their headings, anchors and terms", () => {
+  const doc = "# Title\r\n\r\n## Part One\r\n\r\nbody\r\n\r\n## Part Two\r\n";
+  assert.deepEqual(headings(doc).map((h) => h.text), ["Title", "Part One", "Part Two"]);
+  assert.equal(findSection(doc, "part-one").found, true);
+  assert.match(findSection(doc, "part-one").text, /^## Part One\r\n\r\nbody/);
+  assert.deepEqual(extractTerms([{ path: "x.md", added: [{ line: 1, text: "## Crlf heading\r" }] }]).map((x) => x.term), ["Crlf heading"]);
+});
+
+test("a long author-controlled line is scanned in bounded time", () => {
+  const started = performance.now();
+  extractLinks(`${"[".repeat(50_000)}](x.md)`);
+  extractLinks(`#${" ".repeat(50_000)}x`);
+  headings(`#${" \t".repeat(50_000)}x`);
+  extractTerms([{ path: "x.md", added: [{ line: 1, text: `# ${"a ".repeat(50_000)}` }] }]);
+  assert.ok(performance.now() - started < 2000, `${performance.now() - started}ms`);
+});
+
+test("prior uses include upper-case Markdown extensions", (t) => {
+  const fx = repoFixture(t);
+  fx.git("checkout", "-q", "main");
+  fx.write("README.MD", "Mentions the Zebra protocol.\n");
+  fx.git("add", "-A"); fx.git("commit", "-q", "-m", "upper");
+  const base = fx.git("rev-parse", "HEAD");
+  assert.deepEqual(searchPriorUses({ repoDir: fx.repo, sha: base, term: "Zebra protocol", maxHits: 5 }).hits.map((h) => h.path), ["README.MD"]);
+});
+
+test("a document pinned to an older commit is marked when the base copy differs", (t) => {
+  const fx = repoFixture(t);
+  const url = `https://github.com/acme/widget/blob/${fx.older}/docs/decisions/0001-use-postgres.md`;
+  const diff = change(fx, { "docs/proposal.md": `# P\n\n[old](${url})\n` });
+  const bundle = buildSourceContext({ repoDir: fx.repo, base: "main", diff, prBody: "", repo: "acme/widget" });
+  const doc = followed(bundle, url);
+  assert.equal(doc.base_copy, "differs");
+  assert.match(doc.content.fenced.split("\n")[0], /OLDER VERSION/);
+});
+
+test("the rendered preamble says which text is quoted from the change", (t) => {
+  const fx = repoFixture(t);
+  const diff = change(fx, { "docs/proposal.md": "# Widget registry\n\n[web](https://example.com/x)\n" });
+  const { rendered } = buildSourceContext({ repoDir: fx.repo, base: "main", diff, prBody: "" });
+  assert.doesNotMatch(rendered, /Nothing here comes from the change/);
+  assert.match(rendered, /quoted from the change under review/);
+  assert.match(rendered, /"links not followed \(quoted from the change\)"/);
+  assert.match(rendered, /"prior uses \(terms quoted from the change; lines from the base commit\)"/);
 });

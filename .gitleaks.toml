@@ -1,5 +1,5 @@
-# Gitleaks configuration: the default ruleset, plus one narrowly-scoped
-# allowlist for the eval fixture corpus.
+# Gitleaks configuration: the default ruleset, plus two narrowly-scoped
+# allowlist entries: the eval fixture corpus and the model hash manifest.
 #
 # evals/fixtures/*/diff.patch are FROZEN inputs fed to the review lenses. They
 # are a deliberately vulnerable corpus — that is the point: a suite of only
@@ -20,6 +20,18 @@
 [extend]
 useDefault = true
 
+#
+# Second entry: local-evidence/src/local_evidence/data/models.json is a manifest
+# of PUBLIC sha256 hashes of Hugging Face model files. Keys like
+# "tokenizer.json" put the word "token" next to a 64-hex value, which the
+# generic-api-key rule reads as a credential. A schema test
+# (local-evidence/tests/test_offline_and_setup.py) fails if that file gains any
+# field outside the manifest schema or any hash that is not 64 lowercase hex,
+# so the exemption cannot hide a real secret.
+
 [allowlist]
-description = "Synthetic credentials planted in frozen eval fixtures (evals/README.md)"
-paths = ['''^evals/fixtures/[^/]+/diff\.patch$''']
+description = "Synthetic credentials planted in frozen eval fixtures (evals/README.md); public model-file hashes"
+paths = [
+  '''^evals/fixtures/[^/]+/diff\.patch$''',
+  '''^local-evidence/src/local_evidence/data/models\.json$''',
+]

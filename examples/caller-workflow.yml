@@ -58,6 +58,15 @@ jobs:
             policy         # AI-provenance policy + your own rules
             owasp_web      # OWASP Web Top 10 (2021) — self-skips without web surface
             owasp_llm      # OWASP GenAI/LLM Top 10 (2026) — self-skips without LLM surface
+          # OPTIONAL named preset — sets lens_models, default_model AND the lens
+          # job's models_config together, from a tested file in the action's
+          # presets/ (budget; docs/model-selection.md §9). To use one,
+          # uncomment it and DELETE lens_models + default_model below and
+          # models_config in the review job: anything set explicitly overrides
+          # the preset for that input, and a model left without a routing entry
+          # fails the lens.
+          # preset: budget
+          #
           # OPTIONAL per-lens models. The lenses are not the same kind of work:
           # Policy & Provenance checks whether a checkbox is ticked; Cold Read and
           # Red Team hunt defects nobody has found yet. Anything unlisted falls back
@@ -73,7 +82,10 @@ jobs:
 
   # Deterministic gate: the paid lenses (review) `needs:` this, so they never run
   # unless the cheap checks pass first. The fork/bot gate lives here and cascades.
-  # Don't spend on fork PRs (they get no secret anyway) or Dependabot. Outside
+  # Don't spend on fork PRs (they get no secret anyway) or Dependabot. "Fork PR"
+  # is tested by name — head repo != this repo — NOT `head.repo.fork`, which is
+  # true for every same-repo PR when this repository is itself a fork, and would
+  # exempt all of them from review (#178). Outside
   # contributors are gated by the repo setting "Require approval for all outside
   # collaborators" — NOT by author_association (the event reports CONTRIBUTOR for
   # org members, which would wrongly skip their PRs).
@@ -82,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     if: >-
-      github.event.pull_request.head.repo.fork == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.actor != 'dependabot[bot]'
     permissions:
       checks: read
@@ -125,9 +137,16 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           api_key: ${{ secrets.OPENROUTER_API_KEY }}
           model: ${{ matrix.model }}
-          # Enforce the ZDR floor on the request so it routes to a Zero-Data-Retention
-          # endpoint (e.g. Vertex). JSON for pi's ~/.pi/agent/models.json; omit to fall
-          # back to account settings.
+          # The config job's preset, carried on each matrix entry (empty if none).
+          preset: ${{ matrix.preset }}
+          # Privacy floor on the request: route only to endpoints that do not
+          # collect prompts for training. JSON for pi's ~/.pi/agent/models.json;
+          # omit to fall back to account settings.
+          #
+          # ZDR is OPT-IN: add "zdr": true next to "data_collection" to require a
+          # Zero-Data-Retention endpoint. Before you do, check that the model has
+          # one. google/gemini-3.8-flash (the default) had NO ZDR endpoint as of
+          # 2026-12-26: with "zdr": true every request 404s and the lens fails.
           #
           # These overrides are keyed BY MODEL ID. They apply to nothing for a model
           # that has no entry — silently: the JSON stays valid, the lens still runs,
@@ -141,10 +160,10 @@ jobs:
                 "openrouter": {
                   "modelOverrides": {
                     "google/gemini-3.8-flash": {
-                      "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } }
+                      "compat": { "openRouterRouting": { "data_collection": "deny" } }
                     },
                     "anthropic/claude-sonnet-5": {
-                      "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } }
+                      "compat": { "openRouterRouting": { "data_collection": "deny" } }
                     }
                   }
                 }
@@ -162,11 +181,11 @@ jobs:
       pull-requests: read
     steps:
       - name: Record exempt PR
-        if: github.event.pull_request.head.repo.fork == true || github.actor == 'dependabot[bot]'
+        if: github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]'
         run: echo "Blind peer review is intentionally exempt for fork and Dependabot PRs."
       - name: Fail closed when prerequisites did not succeed
         if: >-
-          github.event.pull_request.head.repo.fork == false &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
           github.actor != 'dependabot[bot]' &&
           (needs.config.result != 'success' || needs.preflight.result != 'success' || needs.review.result != 'success')
         env:
@@ -178,7 +197,7 @@ jobs:
           exit 1
       - name: Adjudicate lenses
         if: >-
-          github.event.pull_request.head.repo.fork == false &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
           github.actor != 'dependabot[bot]' &&
           needs.config.result == 'success' && needs.preflight.result == 'success' && needs.review.result == 'success'
         uses: jamescrowley321/blind-peer-review@v3

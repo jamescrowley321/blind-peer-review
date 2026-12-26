@@ -66,7 +66,22 @@ async function run({ core, github, context, env }) {
     if (!prev || new Date(r.submitted_at) > new Date(prev.submitted_at)) latestByLens.set(lens, r);
   }
   const missing = EXPECTED.filter((l) => !latestByLens.has(l));
-  const blocked = [...latestByLens.values()].filter((r) => r.state === "CHANGES_REQUESTED");
+  // A lens blocks when it requested changes, OR when it posted a plain COMMENT
+  // that still carries a MUST FIX. Only advisory_only (#203) posts the latter:
+  // without this, report-only lenses would turn every BLOCK into a green gate.
+  // A COMMENT body that cannot be parsed but shows a MUST FIX item line blocks
+  // too, so a rendering change fails closed. Dismissing a CHANGES_REQUESTED
+  // review is still a human override, as before. GitHub cannot dismiss a
+  // COMMENTED review, so an advisory MUST FIX has no such override under a
+  // gate: fix the finding, or run the pilot without mode=gate.
+  const commentHasMustFix = (r) => {
+    if (r.state !== "COMMENTED") return false;
+    const body = r.body || "";
+    try { return parseReview(body).some((f) => f.severity === "MUST FIX"); }
+    catch { return /^- \[MUST FIX\] /m.test(body); }
+  };
+  const blocks = (r) => r.state === "CHANGES_REQUESTED" || commentHasMustFix(r);
+  const blocked = [...latestByLens.values()].filter(blocks);
 
   core.info(`Lenses on ${headSha.slice(0, 12)}: ${latestByLens.size} / ${EXPECTED.length} (requesting changes: ${blocked.length})`);
   for (const [lens, r] of latestByLens) core.info(`  ${r.state.padEnd(18)} ## ${lens}`);
@@ -90,7 +105,7 @@ async function run({ core, github, context, env }) {
       let findings = [], note = "";
       try { findings = parseReview(review.body || ""); }
       catch (e) { note = `Findings display unavailable: ${e.message}. Read the original review.`; }
-      return { name, verdict: review.state === "CHANGES_REQUESTED" ? "BLOCK" : "PASS", state: review.state, note, findings };
+      return { name, verdict: blocks(review) ? "BLOCK" : "PASS", state: review.state, note, findings };
     });
     // Display verdict only: a missing lens alone reads INCOMPLETE, not BLOCK.
     // The authoritative decision is the setFailed calls below, unchanged.
@@ -109,7 +124,7 @@ async function run({ core, github, context, env }) {
   }
   if (blocked.length > 0) {
     const names = blocked.map((r) => (r.body || "").trim().split("\n")[0].replace(/^##\s*/, "")).join(", ");
-    core.setFailed(`${blocked.length} lens(es) requested changes (${names}) — resolve MUST FIX findings before merge`);
+    core.setFailed(`${blocked.length} lens(es) requested changes or reported MUST FIX (${names}) — resolve MUST FIX findings before merge`);
     return;
   }
   core.info(`All ${EXPECTED.length} lenses completed with no blocking findings. Gate passes.`);

@@ -24,7 +24,10 @@ local twin of the CI merge gate; the personas are the same markdown files.
   with the current working tree: committed branch changes, staged changes,
   unstaged changes, and all nonignored untracked files. Review outputs under
   `.blind-peer-review/out/` are excluded. The patch represents the final file
-  versions, rather than concatenating intermediate diffs.
+  versions, rather than concatenating intermediate diffs. Untracked devices,
+  FIFOs and sockets (such as the mount points a command sandbox leaves) hold no
+  reviewable content: the helper skips them, names each one in a warning and
+  in its `Scope:` line, and carries on. Repeat any skip to the user.
 - Without `--base`, the helper resolves the recorded `origin/HEAD`, then
   `origin/main`, `origin/master`, `main`, or `master`. If none is available it
   reviews working edits against `HEAD` and emits a warning that committed branch

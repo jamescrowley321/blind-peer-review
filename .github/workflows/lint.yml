@@ -32,10 +32,15 @@ jobs:
             "scripts/run-local.mjs",
             "scripts/models-config.mjs",
             "scripts/models-config.test.mjs",
+            "scripts/pi-sandbox.mjs",
+            "scripts/pi-sandbox.test.mjs",
+            "scripts/model-slots.mjs",
+            "scripts/model-slots.test.mjs",
             "scripts/lens-matrix.mjs",
             "scripts/lens-matrix.test.mjs",
             "scripts/yaml-block.mjs",
             "scripts/gate.cjs",
+            "scripts/reviewer-failure.cjs",
             "scripts/preflight.cjs",
             "scripts/resolve-context.cjs",
             "scripts/compose-prompt.cjs",
@@ -114,7 +119,9 @@ jobs:
           console.log(`Layout OK: ${LENSES.length} lenses from the registry, each with a persona; no lens table in action.yml; no templated descriptions.`);
 
       - name: Syntax-check the Node runner
-        run: node --check scripts/run-local.mjs
+        run: |
+          node --check scripts/run-local.mjs
+          node --check scripts/model-slots.mjs
 
       - name: Syntax-check the models-config module
         run: node --check scripts/models-config.mjs
@@ -293,8 +300,19 @@ jobs:
       - name: Unit-test out-of-host dispatch (reviewer, lens set, override, verdict)
         run: node --test scripts/dispatch.test.mjs
 
+      - name: Unit-test the isolated pi config for local runs (fake HOME, stub pi)
+        run: node --test scripts/pi-sandbox.test.mjs
+
+      - name: Unit-test the shared model-call slot pool (bound, held slots, fatal cancel; stub pi)
+        run: node --test scripts/model-slots.test.mjs
+
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs
+
+      # Reviewer failures are classified and reported apart from findings
+      # (#216); raw provider text never reaches a report.
+      - name: Unit-test reviewer failure classification
+        run: node --test scripts/reviewer-failure.test.mjs
 
       # Citation IDs are rendered as links from citations/, never from model
       # text; these pin the catalogues' shape and the posted-review round trip.

@@ -36,11 +36,19 @@
 // Usage:
 //   node scripts/dispatch.mjs --diff <patch> [--reviewer codex|pi|command]
 //                             [--model <id>] [--lens a,b] [--out <dir>]
-//                             [--lens-dir <dir>] [--repo <dir>]
+//                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
+//                             [--private-diagnostics]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
+// Lens processes share one pool of model-call slots: at most N run at once, N
+// from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
+//
+// A lens that fails (provider error, invalid output) is reported in a Tooling
+// lane with a failure class, never as a finding; the raw error text is printed
+// only with --private-diagnostics, to this terminal, never into a report.
+//
 // Exit codes: 0 every lens returned a valid object and none blocked;
-//             1 a lens blocked (MUST FIX) or failed;
+//             1 a lens blocked (MUST FIX: BLOCK) or failed (INCOMPLETE);
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
 import { execFile } from "node:child_process";
@@ -54,6 +62,11 @@ const { prepareOutput, writeOutput } = outputTools;
 
 import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
+
+import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
+import failureTools from "./reviewer-failure.cjs";
+const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
@@ -142,6 +155,18 @@ export function resolveReviewer({ flag = null, model = null, env = {}, repoConfi
   return resolved;
 }
 
+/**
+ * pi flags that keep a review read-only and cut off the repo's own agent setup:
+ * no session file, no context files (AGENTS.md/CLAUDE.md), skills, extensions or
+ * MCP servers, project-local .pi/ ignored (--no-approve), read-only tools. Shared
+ * with run-local.mjs so both local pi paths isolate the reviewer the same way.
+ */
+export const PI_ISOLATION_ARGS = Object.freeze([
+  "--no-session",
+  "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
+  "--tools", "read,grep,find,ls",
+]);
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
 export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg }) {
   if (reviewer === "codex") {
@@ -158,12 +183,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   if (reviewer === "pi") {
     // Read-only tools and nothing from the repo's own agent setup: no context
     // files, skills, extensions or MCP servers — the diff is the only input.
-    return ["pi", [
-      "-p", "--no-session",
-      "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
-      "--tools", "read,grep,find,ls",
-      ...(model ? ["--model", model] : []),
-    ]];
+    return ["pi", ["-p", ...PI_ISOLATION_ARGS, ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -225,12 +245,17 @@ export function reviewError(result, expectedLens) {
 export function adjudicate(results) {
   if (!results.length) throw new Error("no lenses returned results");
   const rows = [];
-  let blocked = false;
   for (const r of results) {
     const why = r.ok ? reviewError(r.result) : r.why;
     if (!r.ok || why) {
-      rows.push({ key: r.key, verdict: "FAILED", note: why, mustFix: [] });
-      blocked = true;
+      // Classified, not quoted: `why` may hold provider text (#216). It is kept
+      // as a private diagnostic for the terminal, never for a report.
+      const failure = classifyFailure(r.ok ? { kind: "invalid_output" } : { kind: r.failure?.class, text: why });
+      // A local refusal (e.g. an output symlink) is this script's own text,
+      // so the terminal note may name it; the report still never does.
+      const note = `Tooling (${failure.class}): ${r.local ? why : failure.summary}`;
+      rows.push({ key: r.key, verdict: "FAILED", note, failure, diagnostic: why,
+        mustFix: [], leads: r.ok ? salvageLeads(r.result) : (r.leads || []) });
       continue;
     }
     const mustFix = r.result.findings.filter((f) => f.severity === "MUST FIX");
@@ -240,9 +265,11 @@ export function adjudicate(results) {
       note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX`,
       mustFix,
     });
-    if (mustFix.length) blocked = true;
   }
-  return { blocked, rows };
+  // BLOCK only from a completed lens's MUST FIX; a failure alone is
+  // INCOMPLETE. Neither passes: exit 1 unless `passed`.
+  const verdict = combinedVerdict(rows);
+  return { verdict, passed: verdict === "PASS", blocked: verdict === "BLOCK", incomplete: rows.some((r) => r.verdict === "FAILED"), rows };
 }
 
 function die(msg, code = 2) {
@@ -256,11 +283,12 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, printReviewer: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model"].includes(a)) {
+  else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
     opt[({ "--lens-dir": "lensDir" })[a] || a.slice(2)] = value;
@@ -289,6 +317,10 @@ if (opt.printReviewer) {
   console.log(reviewer.reviewer);
   process.exit(0);
 }
+let slots;
+try { slots = resolveSlots({ flag: opt.slots, env: process.env }); }
+catch (e) { die(e.message); }
+
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
 }
@@ -325,6 +357,18 @@ const outDir = isAbsolute(opt.out) ? opt.out : resolve(repo, opt.out);
 try { prepareOutput(join(outDir, "review-diff.patch")); }
 catch (e) { die(e.message); }
 
+// pi runs against a private, temporary config (retries and auto-compaction off,
+// routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
+// shared by the lens processes; deleted on exit, failure or signal.
+let childEnv = process.env;
+if (reviewer.reviewer === "pi") {
+  try {
+    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, reviewer.model), cleanupOnExit: true });
+    for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
+    childEnv = sandbox.env(process.env);
+  } catch (e) { die(e.message); }
+}
+
 function prompt(key) {
   const lens = byKey.get(key);
   const persona = readFileSync(personaPath(repo, lensDir, key), "utf8").replace(/__PR_NUMBER__/g, "N/A (local)");
@@ -358,34 +402,38 @@ async function dispatch(key) {
     rmSync(join(outDir, `${key}.json`), { force: true });
     privateOut = mkdtempSync(join(outDir, ".reviewer-output-"));
     lastMsg = join(privateOut, "last.json");
-  } catch (e) { return { key, ok: false, why: e.message }; }
+  } catch (e) { return { key, ok: false, why: e.message, local: true }; }
   try {
     const [bin, args] = reviewerArgv(reviewer, { schemaPath, lastMsg });
     let stdout;
     try {
       const input = prompt(key);
-      const child = run(bin, args, { cwd: repo, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
       child.child.stdin.end(input);
       ({ stdout } = await child);
     } catch (e) {
-      return { key, ok: false, why: `${reviewer.reviewer} failed: ${failure(e)}` };
+      return { key, ok: false, why: `${reviewer.reviewer} failed: ${failure(e)}`,
+        // Classify from stderr and the structured fields only: e.message
+        // embeds the command line (paths, --output-schema), which must not
+        // pick the class.
+        failure: classifyFailure({ text: e.stderr, code: e.code, killed: e.killed, signal: e.signal }) };
     }
     // Codex writes its final message to a file; the others print it.
     let text = stdout;
     if (reviewer.reviewer === "codex") {
-      if (!existsSync(lastMsg)) return { key, ok: false, why: "codex wrote no final message" };
+      if (!existsSync(lastMsg)) return { key, ok: false, why: "codex wrote no final message", failure: { class: "invalid_output" } };
       text = readFileSync(lastMsg, "utf8");
     }
     let parsed;
     try {
       parsed = JSON.parse(unfence(text));
     } catch (e) {
-      return { key, ok: false, why: `final message is not JSON (${e.message})` };
+      return { key, ok: false, why: `final message is not JSON (${e.message})`, failure: { class: "invalid_output" } };
     }
     writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(parsed, null, 2)}\n`);
     rmSync(lastMsg, { force: true });
     const why = reviewError(parsed, byKey.get(key).name);
-    if (why) return { key, ok: false, why };
+    if (why) return { key, ok: false, why, failure: { class: "invalid_output" }, leads: salvageLeads(parsed) };
     return { key, ok: true, result: parsed };
   } finally {
     rmSync(privateOut, { recursive: true, force: true });
@@ -393,13 +441,21 @@ async function dispatch(key) {
 }
 
 const label = reviewer.model ? `${reviewer.reviewer} (${reviewer.model})` : reviewer.reviewer;
+console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 console.log(`Dispatching ${keys.length} lens(es) to ${label}, one process each: ${keys.join(", ")}`);
-const results = await Promise.all(keys.map(dispatch));
+// One slot per lens process, held until it has finished. No fatal classifier is
+// wired in yet (#216/#212): the pool's default cancels queued lenses only on an
+// error marked `fatal: true`, and dispatch() reports failures as values today.
+const pool = createSlotPool({ size: slots.slots });
+const results = await Promise.all(keys.map((key) => pool.schedule(() => dispatch(key)).catch((e) => ({
+  key, ok: false, why: e instanceof SlotsCancelledError ? e.message : `dispatch failed: ${e.message}`,
+}))));
 
-const { blocked, rows } = adjudicate(results);
+const { verdict, passed, rows } = adjudicate(results);
 try {
   const byResult = new Map(results.map((r) => [r.key, r]));
-  writeLocalReport(outDir, rows.map((r) => ({ ...r, name: byKey.get(r.key).name, findings: byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), blocked ? "BLOCK" : "PASS");
+  writeLocalReport(outDir, rows.map(({ diagnostic, ...r }) => ({ ...r, name: byKey.get(r.key).name,
+    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict);
 } catch (e) {
   console.error(`dispatch: warning: combined report could not be written: ${e.message}`);
 }
@@ -407,15 +463,18 @@ const w = Math.max(...rows.map((r) => byKey.get(r.key).name.length));
 console.log("");
 for (const r of rows) console.log(`  ${byKey.get(r.key).name.padEnd(w)}  ${r.verdict.padEnd(6)}  ${r.note}`);
 console.log("");
+if (opt.privateDiagnostics) {
+  for (const r of rows.filter((x) => x.diagnostic)) console.error(`[private diagnostics: ${byKey.get(r.key).name}]\n${r.diagnostic}\n`);
+}
 for (const r of rows) {
   for (const f of r.mustFix) {
     console.log(`MUST FIX  [${byKey.get(r.key).name}]  ${f.location}\n  ${f.detail}\n  → ${f.recommendation}\n`);
   }
 }
 
-console.log(blocked ? "Verdict: BLOCK" : "Verdict: PASS");
+console.log(`Verdict: ${verdict}`);
 console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family.`);
 console.log(`Per-lens objects and combined review-summary.md in ${outDir}/`);
-process.exit(blocked ? 1 : 0);
+process.exit(passed ? 0 : 1);
 
 }

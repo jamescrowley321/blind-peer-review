@@ -178,6 +178,17 @@ test("a heading on a list item's continuation line is a heading", () => {
   assert.deepEqual(headings(md("# A", "- item", "", "    ## Continued")), ["A", "Continued"]);
 });
 
+test("an underline indented into a list item makes a setext heading inside it", () => {
+  // CommonMark: "- Bar" then "  ---" is an h2 inside the item; "---" at the
+  // margin (above) is a thematic break.
+  const { sections } = splitSections(md("# A", "- Bar", "  ---", "  baz"));
+  assert.deepEqual(sections.map((s) => [s.level, s.heading, s.container]), [[1, "A", null], [2, "Bar", "list"]]);
+});
+
+test("a list item's continuation line joins its paragraph", () => {
+  assert.deepEqual(headings(md("- first", "  second", "  ===")), ["first second"]);
+});
+
 test("a setext heading inside a blockquote", () => {
   assert.deepEqual(headings(md("> Quoted title", "> ---")), ["Quoted title"]);
 });

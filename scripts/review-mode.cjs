@@ -56,7 +56,9 @@ function globToRegExp(glob) {
       i += slash ? 2 : 1;
     } else if (c === "*") re += "[^/]*";
     else if (c === "?") re += "[^/]";
-    else re += c.replace(/[.+^$()|]/g, "\\$&");
+    // Every regex metacharacter, backslash included: the validator above
+    // refuses several of these, but escaping must not depend on it.
+    else re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(`^${re}$`);
 }

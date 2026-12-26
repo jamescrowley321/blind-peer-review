@@ -156,8 +156,9 @@ function splitSections(text) {
         para = null;
         continue;
       }
-      // List item text is its own paragraph context: a following --- cannot underline it.
-      para = { start: lineNo, lines: [rest.trim()], ctx: `${quote}:${listCols.length}:item`, container: quote ? "blockquote" : "list" };
+      // The item's text opens a paragraph inside the item: an underline indented
+      // into the item makes it a setext heading, one at the margin does not.
+      para = { start: lineNo, lines: [rest.trim()], ctx: `${quote}:${listCols.length}`, container: quote ? "blockquote" : "list" };
       continue;
     }
 

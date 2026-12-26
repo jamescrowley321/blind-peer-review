@@ -89,7 +89,7 @@
       "mode": "documents",
       "activation": "documents",
       "default_enabled": false,
-      "summary": "Factual claims carry a source; until source context (#237) it reports cannot-check leads, not guesses."
+      "summary": "Factual claims carry a source, checked against the pinned source context when the runner supplies it; otherwise cannot-check leads, not guesses."
     },
     {
       "key": "plain_language",
@@ -105,7 +105,7 @@
       "mode": "documents",
       "activation": "documents",
       "default_enabled": false,
-      "summary": "Extends, replaces or ignores something that already exists; until repo context (#234) it reports cannot-check leads, not guesses."
+      "summary": "Extends, replaces or ignores something that already exists, checked against the existing-work index when the runner supplies it; otherwise cannot-check leads, not guesses."
     }
   ]
 }

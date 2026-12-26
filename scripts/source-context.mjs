@@ -37,21 +37,25 @@
 //
 // Markdown only: no PDF, table or binary extraction.
 //
-// Inputs: the diff must use git's default a/ and b/ prefixes (no
-// diff.noprefix or mnemonicPrefix). maxChars bounds repository text (document
+// Inputs: a unified git diff, with git's default a/ b/ prefixes, the
+// diff.mnemonicPrefix ones, or none (diff.noprefix); each file's prefix is read
+// from its `diff --git` header (doc-sections.cjs headerPaths). maxChars bounds repository text (document
 // content, index summaries, prior-use lines); quoted link targets, terms and
 // overrun details are bounded by maxLinks, MAX_LISTED and MAX_SCAN_CHARS instead:
 // past a limit, links, unsearched terms and skipped index files become counts.
 //
-// Integration: scripts/dispatch.mjs readConfig allows only reviewer, model and
-// command today, so a config that sets "documents" must be added to its
-// allowlist when document review mode (#233) wires this module in.
+// Integration: the local runners build this bundle in document review mode
+// (scripts/document-review.mjs sourceContextProvider) for the evidence and
+// existing_work lenses only.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const { headerPaths: diffHeaderPaths } = createRequire(import.meta.url)("./doc-sections.cjs");
 
 export const SCHEMA = "bpr.source-context/v1";
 export const CONFIG_PATH = ".blind-peer-review/config.json";
@@ -228,12 +232,14 @@ function unquoteCPath(s) {
   return Buffer.from(bytes).toString("utf8");
 }
 
-function headerPath(rest) {
+function headerPath(rest, prefix = "b/") {
   // git appends a TAB to ---/+++ names that contain a space.
   const raw = rest.replace(/\t$/, "");
   if (raw === "/dev/null") return null;
   const p = unquoteCPath(raw);
-  return p.replace(/^[ab]\//, "");
+  // The destination prefix this file's `diff --git` header uses: b/ by
+  // default, w/ i/ … under diff.mnemonicPrefix, none under diff.noprefix.
+  return prefix && p.startsWith(prefix) ? p.slice(prefix.length) : p;
 }
 
 /**
@@ -257,7 +263,8 @@ export function parseDiff(diff) {
     }
     return codeFence !== null;
   };
-  for (const line of String(diff || "").split("\n")) {
+  let dstPrefix = "b/";
+  for (const line of String(diff || "").replace(/^\uFEFF/, "").split("\n")) {
     if (oldLeft > 0 || newLeft > 0) {
       if (line.startsWith("+")) {
         const text = line.slice(1);
@@ -272,9 +279,9 @@ export function parseDiff(diff) {
       oldLeft = newLeft = 0; // malformed hunk: fall through to header parsing
     }
     if (line.startsWith("\\")) continue;
-    if (line.startsWith("diff --git ")) { cur = null; continue; }
+    if (line.startsWith("diff --git ")) { cur = null; dstPrefix = diffHeaderPaths(line.slice("diff --git ".length)).prefix[1]; continue; }
     if (line.startsWith("+++ ")) {
-      const p = headerPath(line.slice(4));
+      const p = headerPath(line.slice(4), dstPrefix);
       cur = p === null ? null : { path: p, added: [] };
       if (cur) files.push(cur);
       continue;

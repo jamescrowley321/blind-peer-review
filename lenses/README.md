@@ -60,9 +60,9 @@ never runs them.
 | `decision_consistency` | Decision Consistency | Contradicts or silently replaces an accepted decision? |
 | `terms` | Terms | A term used with a new meaning, or a name reused? |
 | `requirements_quality` | Requirements Quality | Each requirement testable, owned and scoped? |
-| `evidence` | Evidence | Each factual claim sourced? Diff-only until #237. |
+| `evidence` | Evidence | Each factual claim sourced? Checked against the pinned source context when the local runners supply it. |
 | `plain_language` | Plain Language | Can the intended reader act on it? |
-| `existing_work` | Existing Work | Extends, replaces or ignores existing work? Diff-only until #234. |
+| `existing_work` | Existing Work | Extends, replaces or ignores existing work? Checked against the existing-work index when the local runners supply it. |
 
 ## Tuning: append & override
 

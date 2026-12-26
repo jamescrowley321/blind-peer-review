@@ -12,20 +12,30 @@
 //
 // The pure pieces live in review-mode.cjs (mode, globs, config) and
 // doc-sections.cjs (splitting, diff mapping, context providers).
+//
+// Source context (#234): sourceContextProvider() builds the pinned
+// `bpr.source-context/v1` bundle (scripts/source-context.mjs) from the merge
+// base, the diff, the PR body and the base-commit config, once, and only when
+// the evidence or existing_work lens asks for it. Its `rendered` text goes into
+// those two prompts and no other, so it is repeated twice at most, each copy
+// bounded by the module's budgets (DEFAULT_BUDGETS, or documents.budgets at
+// the base commit).
 
 import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
+import { buildSourceContext } from "./source-context.mjs";
 
 const require = createRequire(import.meta.url);
-const { selectReviewMode, fileStats, isDocumentPath, lensesForMode, validateDocumentsConfig, templateFor, parseModeFlag, documentLensKeys } = require("./review-mode.cjs");
+const { selectReviewMode, fileStats, isDocumentPath, lensesForMode, templateFor, parseModeFlag, documentLensKeys, documentsFromConfig, readBaseDocumentsConfig, SECURITY_LENSES } = require("./review-mode.cjs");
 const { changedSections, renderSectionIndex, attachContext } = require("./doc-sections.cjs");
 const { writeOutput } = require("./safe-output.cjs");
 
-/** Lenses whose persona says they see only the diff until #234/#237 supply context. */
-const DIFF_ONLY = new Set(["evidence", "existing_work"]);
+/** The lenses that get the source-context bundle; every other lens gets null. */
+export const SOURCE_CONTEXT_LENSES = Object.freeze(["evidence", "existing_work"]);
+const DIFF_ONLY = new Set(SOURCE_CONTEXT_LENSES);
+const SOURCE_CONTEXT_FILE = "source-context.md";
 
 /**
  * Read a changed file's new text from the working tree, refusing anything that
@@ -43,42 +53,71 @@ export function repoReader(repo) {
   };
 }
 
-/** The `documents` object of a parsed repo config, validated; {} when absent. */
-export function documentsFromConfig(config, manifest, source = ".blind-peer-review/config.json") {
-  if (!config || config.documents === undefined) return {};
-  return validateDocumentsConfig(config.documents, { knownLenses: manifest.lenses.map((l) => l.key), documentLenses: documentLensKeys(manifest), source });
-}
-
-const CONFIG_PATH = ".blind-peer-review/config.json";
-const DEFAULT_BASES = ["origin/HEAD", "origin/main", "main", "origin/master", "master"];
+export { documentsFromConfig };
 
 /**
  * The validated `documents` config as it stands on the BASE side of the
- * review: the merge base of HEAD and `base` (or the first default branch that
- * resolves). A branch that edits its own config therefore cannot steer its own
- * review; its config takes effect once merged, as in CI. `--mode code` reads
- * nothing, so a code review cannot fail on it.
- *   Returns { documents, source, warning? }.
+ * review (review-mode.cjs readBaseDocumentsConfig): the merge base of HEAD and
+ * `base`, or of the first default branch that resolves. A branch that edits
+ * its own config cannot steer its own review. `--mode code` reads nothing.
+ *   Returns { documents, source, commit, warning? }; commit is the merge base.
  */
-export function baseDocumentsConfig({ repo, base = null, mergeBase = null, manifest, modeFlag }) {
-  if (parseModeFlag(modeFlag) === "code") return { documents: {}, source: null };
-  const git = (...a) => spawnSync("git", a, { cwd: repo, encoding: "utf8" });
-  let commit = mergeBase;
-  if (!commit) {
-    for (const ref of base ? [base] : DEFAULT_BASES) {
-      if (typeof ref !== "string" || ref.startsWith("-")) continue;
-      const r = git("merge-base", "HEAD", ref);
-      if (r.status === 0 && r.stdout.trim()) { commit = r.stdout.trim(); break; }
+export function baseDocumentsConfig(opts) {
+  return readBaseDocumentsConfig(opts);
+}
+
+/**
+ * The source context for a document review, built lazily and once.
+ *
+ *   repo       the repository (git objects only are read; never the working tree)
+ *   mergeBase  the commit the context is pinned to; null means no context
+ *   diff       the diff under review (its added lines' links and terms)
+ *   prBody     the PR description, when the runner has one ("" otherwise)
+ *   outDir     where source-context.md is written for inspection (optional)
+ *   build      buildSourceContext, injectable for tests
+ *
+ * Returns { sourceContextFor(lensKey), bundle(), gaps(), warnings() }.
+ * sourceContextFor is planReview's seam: `bundle.rendered` for evidence and
+ * existing_work, null for every other lens. A failed bundle (ok: false) is
+ * still returned: its text says FAILED and that it is incomplete, so the
+ * lens keeps its "cannot check" leads. gaps() is the runner's evidence-gap
+ * list for the report: a failed bundle or an incomplete index is never
+ * reported as a complete picture of existing work.
+ */
+export function sourceContextProvider({ repo, mergeBase, diff = "", prBody = "", outDir = null, build = buildSourceContext }) {
+  let bundle = null, tried = false;
+  const warnings = [];
+  const get = () => {
+    if (tried) return bundle;
+    tried = true;
+    if (!mergeBase) {
+      warnings.push("source context: no base commit found, so evidence and existing_work see only the diff");
+      return null;
     }
-  }
-  if (!commit) return { documents: {}, source: null, warning: `no base commit found, so ${CONFIG_PATH} "documents" is not applied (it is read from the base, never the branch under review)` };
-  const shown = git("show", `${commit}:${CONFIG_PATH}`);
-  if (shown.status !== 0) return { documents: {}, source: null };
-  const source = `${CONFIG_PATH} at ${commit.slice(0, 12)}`;
-  let parsed;
-  try { parsed = JSON.parse(shown.stdout); } catch (e) { throw new Error(`${source}: not valid JSON: ${e.message}`); }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${source}: must be a JSON object`);
-  return { documents: documentsFromConfig(parsed, manifest, source), source };
+    bundle = build({ repoDir: repo, base: mergeBase, diff, prBody });
+    if (!bundle.ok) warnings.push(`source context: ${bundle.error?.class ?? "failed"}: ${bundle.error?.message ?? ""} (passed on marked FAILED; the lenses must not treat it as complete)`);
+    if (outDir) writeOutput(join(outDir, SOURCE_CONTEXT_FILE), `${bundle.rendered}\n`);
+    return bundle;
+  };
+  return {
+    sourceContextFor: (key) => (SOURCE_CONTEXT_LENSES.includes(key) ? get()?.rendered ?? null : null),
+    bundle: () => bundle,
+    warnings: () => [...warnings],
+    gaps: () => {
+      if (!bundle) return [];
+      const label = !bundle.ok ? `EVIDENCE GAP: ${bundle.error?.class ?? "failed"}` : bundle.index?.complete === false ? "EVIDENCE GAP: index_truncated" : null;
+      return label ? [{ lens: "Source context", location: SOURCE_CONTEXT_FILE, label }] : [];
+    },
+    /** One line for the transcript, or null when nothing was built. */
+    describe: () => {
+      if (!bundle) return null;
+      const u = bundle.budgets?.used ?? {};
+      return `Source context: ${bundle.ok ? "ok" : `FAILED (${bundle.error?.class})`}, base ${String(bundle.base?.sha ?? mergeBase).slice(0, 12)}; ` +
+        `${bundle.documents?.length ?? 0} document(s), index ${bundle.index?.entries?.length ?? 0} entr${bundle.index?.entries?.length === 1 ? "y" : "ies"} ` +
+        `${bundle.index?.complete === false ? "INCOMPLETE" : "complete"}, ${u.chars ?? 0} of ${bundle.budgets?.limits?.maxChars ?? "?"} chars; ` +
+        `sent to ${SOURCE_CONTEXT_LENSES.join(" and ")} only`;
+    },
+  };
 }
 
 /**
@@ -105,6 +144,9 @@ export function baseDocumentsConfig({ repo, base = null, mergeBase = null, manif
 export function planReview({ diff, manifest, modeFlag, lensArg = null, chooseLenses, documents = {}, readFile, outDir, providers = [], sourceContextFor = () => null }) {
   const override = parseModeFlag(modeFlag);
   const selection = selectReviewMode({ files: fileStats(diff), override, documents });
+  // Source context from an earlier run must never be read as this diff's; a
+  // document run that needs it writes a fresh one.
+  if (outDir) rmSync(join(outDir, SOURCE_CONTEXT_FILE), { force: true });
   if (selection.mode === "code") {
     // A section index left by an earlier document run must not be read by a
     // host-run document agent as if it described this diff.
@@ -146,9 +188,22 @@ export function planReview({ diff, manifest, modeFlag, lensArg = null, chooseLen
   };
   writeOutput(sectionsPath, `${JSON.stringify(record, null, 2)}\n`);
 
+  const securityKeys = new Set(SECURITY_LENSES);
   const prefixFor = (key) => {
     // In a mixed review a code lens keeps today's prompt exactly.
     if (mode === "mixed" && !docKeys.has(key)) return "";
+    // A security lens in a documents-only review reviews the whole diff with
+    // its own persona; it is told why it is here, and nothing more.
+    if (mode === "documents" && securityKeys.has(key)) {
+      return [
+        "───── DOCUMENTS-ONLY CHANGE ─────",
+        "This diff changes documents only, and you review it as you would any change. Markdown is not inert:",
+        "it can be imported as instructions by an agent (an @-import from CLAUDE.md or AGENTS.md, a rules",
+        "directory) or executed by site and test tooling (MDX or Liquid in .md, VitePress <script setup>,",
+        "doctest globs, include_str!). If nothing in the diff reaches such a surface, say so.",
+        "───── END DOCUMENTS-ONLY CHANGE ─────",
+      ].join("\n");
+    }
     const mine = files.filter((f) => !f.lenses || f.lenses.includes(key));
     const lines = [
       "───── DOCUMENT REVIEW MODE ─────",

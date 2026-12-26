@@ -82,7 +82,10 @@ export function scopeDiff({ repo = process.cwd(), base = null, out = ".blind-pee
   }
   const basePaths = new Set(git(["ls-tree", "-r", "--name-only", "-z", mergeBase]).split("\0"));
   const recreated = untracked.filter((path) => basePaths.has(path));
-  const diffArgs = ["-c", "color.ui=false", "diff", "--no-ext-diff", "--no-textconv", "--binary", mergeBase, "--", ".", ":(exclude).blind-peer-review/out"];
+  // Explicit prefixes override diff.mnemonicPrefix and diff.noprefix, so the
+  // patch reads the same whatever the user's git config says.
+  const PREFIXES = ["--src-prefix=a/", "--dst-prefix=b/"];
+  const diffArgs = ["-c", "color.ui=false", "diff", "--no-ext-diff", "--no-textconv", "--binary", ...PREFIXES, mergeBase, "--", ".", ":(exclude).blind-peer-review/out"];
   let diff;
   if (recreated.length) {
     // A staged deletion can leave its final working file untracked. Mark those
@@ -107,7 +110,7 @@ export function scopeDiff({ repo = process.cwd(), base = null, out = ".blind-pee
   }
   // Newly created paths absent from the base are represented as additions.
   for (const path of untracked.filter((path) => !basePaths.has(path))) {
-    const result = spawnSync("git", ["-c", "color.ui=false", "diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-index", "--", "/dev/null", path], {
+    const result = spawnSync("git", ["-c", "color.ui=false", "diff", "--no-ext-diff", "--no-textconv", "--binary", ...PREFIXES, "--no-index", "--", "/dev/null", path], {
       cwd: root, encoding: "utf8", maxBuffer: LIMIT,
     });
     // --no-index exits 1 when it successfully found a difference.

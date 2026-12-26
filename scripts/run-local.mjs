@@ -17,6 +17,13 @@
 //   MODEL="z-ai/glm-5.2, google/gemini-3.8-flash" node scripts/run-local.mjs   # a fallback chain
 //   node scripts/run-local.mjs --max-attempts 2     # or BPR_MAX_ATTEMPTS; at most 2 models per lens (default 3)
 //   node scripts/run-local.mjs --mode documents    # or code; default auto (docs/document-review.md)
+//   node scripts/run-local.mjs --pr-body body.md   # the PR description, for document-mode source context
+//
+// In documents or mixed mode the evidence and existing_work lenses get the
+// pinned source context (scripts/source-context.mjs): followed links, the
+// existing-work index and prior uses, read from the merge base only, with the
+// base commit's `documents` config. It is written to
+// .blind-peer-review/out/source-context.md as well.
 //
 // Lenses run in parallel through one pool of model-call slots: at most N pi
 // processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
@@ -54,7 +61,7 @@ const { writeOutput } = outputTools;
 import reportTools from "./findings-report.cjs";
 import { chooseLenses, piIsolationArgs } from "./dispatch.mjs";
 import { parseReviewOutput } from "./review-output.mjs";
-import { planReview, baseDocumentsConfig, repoReader } from "./document-review.mjs";
+import { planReview, baseDocumentsConfig, repoReader, sourceContextProvider, SOURCE_CONTEXT_LENSES } from "./document-review.mjs";
 const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
@@ -119,6 +126,7 @@ let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
 let maxAttemptsFlag = null;
 let modeFlag; // --mode: auto (default) | code | documents
+let prBodyPath = null; // --pr-body: the PR description, for source context
 // Raw reviewer output is printed to this terminal only, never into a report.
 let privateDiagnostics = false;
 const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
@@ -165,6 +173,10 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--mode") {
     modeFlag = argv[++i];
     if (modeFlag === undefined) { console.error("error: --mode requires a value"); process.exit(2); }
+  }
+  else if (a === "--pr-body") {
+    prBodyPath = argv[++i];
+    if (prBodyPath === undefined || prBodyPath.startsWith("-")) { console.error("error: --pr-body requires a file"); process.exit(2); }
   }
   else if (a === "-h" || a === "--help") { printHelp(); process.exit(0); }
   else { console.error(`Unknown arg: ${a}`); process.exit(2); }
@@ -216,14 +228,18 @@ console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 // and no preamble, so a code review is unchanged; mixed adds the document
 // lenses and leaves every code lens's prompt as it was. The documents config
 // comes from the merge base, never from the branch under review.
-let plan;
+let plan, sourceContext = null;
 try {
+  const prBody = prBodyPath === null ? "" : readFileSync(prBodyPath, "utf8");
   const cfg = baseDocumentsConfig({ repo, mergeBase, manifest, modeFlag });
   if (cfg.warning) console.error(`warning: ${cfg.warning}`);
+  sourceContext = sourceContextProvider({ repo, mergeBase: cfg.commit ?? mergeBase, diff, prBody, outDir: OUT });
   plan = planReview({
     diff, manifest, modeFlag, lensArg: lensOverride?.join(",") ?? null, chooseLenses,
-    documents: cfg.documents, readFile: repoReader(repo), outDir: OUT,
+    documents: cfg.documents, readFile: repoReader(repo), outDir: OUT, sourceContextFor: sourceContext.sourceContextFor,
   });
+  // Built once, here, so its status is printed before any lens starts.
+  if (plan.mode !== "code" && plan.lenses.some((k) => SOURCE_CONTEXT_LENSES.includes(k))) sourceContext.sourceContextFor(SOURCE_CONTEXT_LENSES[0]);
 } catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 lenses = plan.lenses;
 for (const w of plan.warnings) console.error(`warning: ${w}`);
@@ -231,6 +247,9 @@ if (plan.mode !== "code") {
   const noModel = lenses.filter((k) => !models.chainFor(k).length);
   if (noModel.length) { console.error(`error: no model for ${noModel.join(", ")}: --model / MODEL is empty`); process.exit(2); }
   console.log(`Review mode: ${plan.mode} (${plan.selection.reason}); sections in ${plan.sectionsPath}`);
+  const described = sourceContext.describe();
+  if (described) console.log(described);
+  for (const w of sourceContext.warnings()) console.error(`warning: ${w}`);
 }
 
 // pi runs in the background now, several at once. On every way out (a signal
@@ -550,7 +569,7 @@ const blocked = verdicts.filter((v) => v.state !== "PASS");
 // A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
 const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts() });
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts(), evidenceGaps: sourceContext?.gaps() ?? [] });
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }

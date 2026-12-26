@@ -201,27 +201,60 @@ function unquote(s) {
   return Buffer.from(bytes).toString("utf8");
 }
 
-/** A path token from a ---/+++ line or a header: quoted, /dev/null, or a/… b/…. */
-function diffPath(token) {
+// The source/destination prefixes git can write. a/ b/ by default;
+// diff.mnemonicPrefix uses i/ (index), w/ (worktree), c/ (commit) and o/
+// (object), in either order with -R; --no-index uses 1/ 2/. diff.noprefix
+// writes none, which is the pair ["", ""].
+const PREFIX_PAIRS = [
+  ["a/", "b/"], ["i/", "w/"], ["c/", "w/"], ["c/", "i/"], ["o/", "w/"], ["1/", "2/"],
+  ["b/", "a/"], ["w/", "i/"], ["w/", "c/"], ["i/", "c/"], ["w/", "o/"], ["2/", "1/"],
+];
+const NO_PREFIX = ["", ""];
+
+/** A path token from a ---/+++ line: quoted or not, /dev/null, minus this file's prefix. */
+function diffPath(token, prefix = "") {
   let t = token.replace(/\t.*$/, "");
   if (t.startsWith('"') && t.endsWith('"')) t = unquote(t.slice(1, -1));
   if (t === "/dev/null") return null;
-  return t.replace(/^[ab]\//, "");
+  return prefix && t.startsWith(prefix) ? t.slice(prefix.length) : t;
 }
 
+/**
+ * The old and new paths of a `diff --git` header, and the prefix pair it uses:
+ * { paths: [old, new], prefix: [src, dst] }. A pair whose stripped paths agree
+ * wins; then equal unprefixed paths (diff.noprefix, which may itself start
+ * "a/"); then, for a rename or copy, the first pair both sides carry.
+ */
 function headerPaths(rest) {
-  if (rest.startsWith('"')) {
+  const pick = (a, b) => {
+    for (const p of PREFIX_PAIRS) if (a.startsWith(p[0]) && b.startsWith(p[1]) && a.slice(2) === b.slice(2)) return { paths: [a.slice(2), b.slice(2)], prefix: p };
+    if (a === b) return { paths: [a, b], prefix: NO_PREFIX };
+    return null;
+  };
+  if (rest.startsWith('"') || / "/.test(rest)) {
     const tokens = [...rest.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) => (m[1] != null ? unquote(m[1]) : m[2]));
-    return tokens.slice(0, 2).map((t) => t.replace(/^[ab]\//, ""));
+    const [a = "", b = a] = tokens;
+    const same = pick(a, b);
+    if (same) return same;
+    const p = PREFIX_PAIRS.find(([s, d]) => a.startsWith(s) && b.startsWith(d)) ?? NO_PREFIX;
+    return { paths: [a.slice(p[0].length), b.slice(p[1].length)], prefix: p };
   }
   // Unquoted paths may contain spaces; when old and new are the same path the
-  // header is "a/P b/P", which splits exactly in half.
+  // header is "<src>P <dst>P", which splits exactly in half.
   const half = (rest.length - 1) / 2;
-  if (Number.isInteger(half) && rest.slice(0, half).startsWith("a/") && rest.slice(half + 1).startsWith("b/") && rest.slice(2, half) === rest.slice(half + 3)) {
-    return [rest.slice(2, half), rest.slice(half + 3)];
+  if (Number.isInteger(half) && rest[half] === " ") {
+    const same = pick(rest.slice(0, half), rest.slice(half + 1));
+    if (same) return same;
   }
-  const cut = rest.indexOf(" b/");
-  return cut === -1 ? [rest, rest] : [rest.slice(0, cut).replace(/^a\//, ""), rest.slice(cut + 3)];
+  for (const p of PREFIX_PAIRS) {
+    if (!rest.startsWith(p[0])) continue;
+    const cut = rest.indexOf(` ${p[1]}`, p[0].length);
+    if (cut !== -1) return { paths: [rest.slice(p[0].length, cut), rest.slice(cut + 1 + p[1].length)], prefix: p };
+  }
+  // No prefix and different paths: a noprefix rename. The rename lines that
+  // follow carry the exact paths.
+  const cut = rest.indexOf(" ");
+  return { paths: cut === -1 ? [rest, rest] : [rest.slice(0, cut), rest.slice(cut + 1)], prefix: NO_PREFIX };
 }
 
 /**
@@ -236,7 +269,8 @@ function parseDiffFiles(diff) {
   const files = [];
   let f = null, oldLeft = 0, newLeft = 0, newNo = 0;
   const finish = () => { if (f) { f.removedAt = [...new Set(f.removedAt)]; files.push(f); } };
-  for (const line of String(diff ?? "").split("\n")) {
+  // A diff saved by an editor or shell that writes a byte-order mark.
+  for (const line of String(diff ?? "").replace(/^\uFEFF/, "").split("\n")) {
     if (oldLeft > 0 || newLeft > 0) {
       // Inside a hunk body: the counts, not the prefix, say where it ends — an
       // added line whose text begins "++" renders as "+++…" and is content.
@@ -250,8 +284,8 @@ function parseDiffFiles(diff) {
     }
     if (line.startsWith("diff --git ")) {
       finish();
-      const [a, b] = headerPaths(line.slice("diff --git ".length));
-      f = { path: b, oldPath: a, status: "modified", binary: false, added: [], removedAt: [], addedCount: 0, removedCount: 0, newLines: new Map() };
+      const { paths: [a, b], prefix } = headerPaths(line.slice("diff --git ".length));
+      f = { path: b, oldPath: a, prefix, status: "modified", binary: false, added: [], removedAt: [], addedCount: 0, removedCount: 0, newLines: new Map() };
       continue;
     }
     if (!f) continue;
@@ -267,8 +301,8 @@ function parseDiffFiles(diff) {
     else if (line.startsWith("deleted file mode")) f.status = "deleted";
     else if (line.startsWith("rename from ")) { f.status = "renamed"; f.oldPath = diffPath(line.slice(12)); }
     else if (line.startsWith("rename to ")) { f.status = "renamed"; f.path = diffPath(line.slice(10)); }
-    else if (line.startsWith("--- ")) { const p = diffPath(line.slice(4)); if (p) f.oldPath = p; }
-    else if (line.startsWith("+++ ")) { const p = diffPath(line.slice(4)); if (p) f.path = p; else f.path = f.oldPath; }
+    else if (line.startsWith("--- ")) { const p = diffPath(line.slice(4), f.prefix[0]); if (p) f.oldPath = p; }
+    else if (line.startsWith("+++ ")) { const p = diffPath(line.slice(4), f.prefix[1]); if (p) f.path = p; else f.path = f.oldPath; }
     else if (line.startsWith("Binary files ") || line === "GIT binary patch") f.binary = true;
   }
   finish();
@@ -279,8 +313,10 @@ function parseDiffFiles(diff) {
 
 /** Does the text on disk agree with every new-side line the diff shows? */
 function agrees(lines, newLines) {
+  // toLines drops a leading BOM from the file; drop it from the diff's line 1 too.
+  const norm = (n, t) => (n === 1 ? t.replace(/^\uFEFF/, "") : t).replace(/\r$/, "");
   for (const [n, text] of newLines) {
-    if (n < 1 || n > lines.length || lines[n - 1].replace(/\r$/, "") !== text.replace(/\r$/, "")) return false;
+    if (n < 1 || n > lines.length || norm(n, lines[n - 1]) !== norm(n, text)) return false;
   }
   return true;
 }
@@ -410,4 +446,4 @@ function attachContext(files, providers) {
   return files;
 }
 
-module.exports = { splitSections, parseDiffFiles, changedSections, renderSectionIndex, attachContext };
+module.exports = { splitSections, parseDiffFiles, headerPaths, diffPath, changedSections, renderSectionIndex, attachContext };

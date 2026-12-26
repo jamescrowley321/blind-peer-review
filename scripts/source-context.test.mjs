@@ -162,6 +162,12 @@ test("parseDiff handles spaces (git's trailing tab) and C-quoted paths", () => {
   assert.deepEqual(files.map((f) => f.path), ["d d/new f.md", "café.md"]);
 });
 
+test("parseDiff reads diff.mnemonicPrefix and diff.noprefix paths, and a leading BOM", () => {
+  const file = (src, dst, path) => [`diff --git ${src}${path} ${dst}${path}`, `--- ${src}${path}`, `+++ ${dst}${path}`, "@@ -1 +1 @@", "-x", "+y"];
+  const diff = "\uFEFF" + [...file("i/", "w/", "docs/a.md"), ...file("c/", "i/", "docs/b.md"), ...file("", "", "a/notes.md"), ...file("a/", "b/", "w/c.md")].join("\n");
+  assert.deepEqual(parseDiff(diff).map((f) => f.path), ["docs/a.md", "docs/b.md", "a/notes.md", "w/c.md"]);
+});
+
 // ---------------------------------------------------------------------------
 // Link extraction and resolution
 // ---------------------------------------------------------------------------

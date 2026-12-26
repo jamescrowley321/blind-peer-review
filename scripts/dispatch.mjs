@@ -48,6 +48,7 @@
 //                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
 //                             [--max-attempts <n>] [--private-diagnostics]
 //                             [--mode auto|code|documents] [--base <ref>]
+//                             [--pr-body <file>]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
 // Lens processes share one pool of model-call slots: at most N run at once, N
@@ -88,7 +89,7 @@ import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolv
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
-import { planReview, baseDocumentsConfig, repoReader } from "./document-review.mjs";
+import { planReview, baseDocumentsConfig, repoReader, sourceContextProvider, SOURCE_CONTEXT_LENSES } from "./document-review.mjs";
 
 import ledgerTools from "./attempt-ledger.cjs";
 const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
@@ -349,15 +350,15 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, prBody: null, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts", "--mode", "--base"].includes(a)) {
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts", "--mode", "--base", "--pr-body"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
-    opt[({ "--lens-dir": "lensDir", "--max-attempts": "maxAttempts" })[a] || a.slice(2)] = value;
+    opt[({ "--lens-dir": "lensDir", "--max-attempts": "maxAttempts", "--pr-body": "prBody" })[a] || a.slice(2)] = value;
   }
   else if (a === "-h" || a === "--help") {
     console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n")
@@ -446,18 +447,29 @@ catch (e) { die(e.message); }
 // and adds nothing to any prompt; mixed adds the document lenses and leaves
 // every code lens's prompt as it was. The documents config is read from the
 // merge base with --base (default: the default branch), never the branch.
-let plan;
+// In documents or mixed mode, evidence and existing_work also get the pinned
+// source context (#234), built from that merge base, the diff and --pr-body.
+let plan, sourceContext = null;
 try {
+  const diffText = readFileSync(diffPath, "utf8");
+  const prBody = opt.prBody === null ? "" : readFileSync(isAbsolute(opt.prBody) ? opt.prBody : resolve(repo, opt.prBody), "utf8");
   const cfg = baseDocumentsConfig({ repo, base: opt.base, manifest, modeFlag: opt.mode });
   if (cfg.warning) console.error(`dispatch: warning: ${cfg.warning}`);
+  sourceContext = sourceContextProvider({ repo, mergeBase: cfg.commit, diff: diffText, prBody, outDir });
   plan = planReview({
-    diff: readFileSync(diffPath, "utf8"), manifest, modeFlag: opt.mode, lensArg: opt.lens, chooseLenses,
-    documents: cfg.documents, readFile: repoReader(repo), outDir,
+    diff: diffText, manifest, modeFlag: opt.mode, lensArg: opt.lens, chooseLenses,
+    documents: cfg.documents, readFile: repoReader(repo), outDir, sourceContextFor: sourceContext.sourceContextFor,
   });
+  if (plan.mode !== "code" && plan.lenses.some((k) => SOURCE_CONTEXT_LENSES.includes(k))) sourceContext.sourceContextFor(SOURCE_CONTEXT_LENSES[0]);
 } catch (e) { die(e.message); }
 keys = plan.lenses;
 for (const w of plan.warnings) console.error(`dispatch: warning: ${w}`);
-if (plan.mode !== "code") console.log(`Review mode: ${plan.mode} (${plan.selection.reason}); sections in ${plan.sectionsPath}`);
+if (plan.mode !== "code") {
+  console.log(`Review mode: ${plan.mode} (${plan.selection.reason}); sections in ${plan.sectionsPath}`);
+  const described = sourceContext.describe();
+  if (described) console.log(described);
+  for (const w of sourceContext.warnings()) console.error(`dispatch: warning: ${w}`);
+}
 
 // The reviewer processes run in the background, several at once. On every way
 // out (SIGINT/SIGTERM/SIGHUP to dispatch alone, an uncaught error,
@@ -669,7 +681,7 @@ for (const r of rows) {
 try {
   const byResult = new Map(results.map((r) => [r.key, r]));
   writeLocalReport(outDir, rows.map(({ diagnostic, ...r }) => ({ ...r, name: byKey.get(r.key).name,
-    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts() });
+    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts(), evidenceGaps: sourceContext?.gaps() ?? [] });
 } catch (e) {
   console.error(`dispatch: warning: combined report could not be written: ${e.message}`);
 }

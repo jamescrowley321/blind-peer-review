@@ -216,13 +216,22 @@ export function ciOutcome(result, changed, { root } = {}) {
   // Then the carried findings that survive (after the review's own) are
   // marked when outside the change. The review's own findings follow CI's
   // rule: the post step checks their repository location (#206).
+  const ownFindings = o.findings.slice(0, own);
   const extra = o.findings.slice(own);
   const m = changed ? markOutsideDiff(extra, changed, { root }) : { findings: extra, outside: [] };
-  const findings = [...o.findings.slice(0, own), ...m.findings];
-  // The identities of the carried findings marked here, so the post step does
-  // not mark them a second time (see postReview's `premarked`).
-  const marked = m.outside.map((x) => findingIdentity(m.findings[x.index]));
-  return { ...o, findings, result, marked };
+  // A marked carried finding that now reads exactly like one of the review's
+  // own (the model copied the mark) is the same finding: the review's copy is
+  // kept, and the post step checks its location as it does any other.
+  const ownIds = new Set(ownFindings.map(findingIdentity));
+  const markedIdx = new Set(m.outside.map((x) => x.index));
+  const kept = m.findings.map((f, i) => ({ f, marked: markedIdx.has(i) })).filter(({ f, marked }) => !(marked && ownIds.has(findingIdentity(f))));
+  const findings = [...ownFindings, ...kept.map((k) => k.f)];
+  // The positions in `findings` of the carried findings marked here, so the
+  // post step does not mark them a second time (postReview's `premarked`).
+  // Positions, never text: the text is the model's.
+  const markedAt = kept.flatMap((k, i) => (k.marked ? [own + i] : []));
+  const must = findings.filter((f) => f && f.severity === "MUST FIX").length;
+  return { ...o, findings, must, result, markedAt };
 }
 
 /** A finding's identity over its four contract fields (lensOutcome's dedup key). */

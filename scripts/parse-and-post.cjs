@@ -566,13 +566,17 @@ async function runChainPost({ core, github, context, env }) {
     // A last attempt the provider check refused for a standing reason (a 404:
     // the model is not available to this account; a routing floor it could
     // not verify: a configuration error) will not change on a re-run either.
+    // An attempt with no record: a step of it failed before it was judged,
+    // which a re-run repeats when that step failed on a configuration error.
+    const unrecorded = /was not recorded/.test(String(last.why || ""));
     const permanent = Boolean(last.permanent) ||
       (/provider check/.test(String(last.why || "")) && /unavailable to this account/.test(String(last.why || "")));
     const reason = chain.stoppedFatally(result)
       ? `the chain stopped on ${cls}: ${describeFailure(cls)} No other model can fix it, so re-running will not help until that is fixed.`
       : `no model in the chain produced a valid review (${tried || "no attempt ran"}). ${describeFailure(cls)}` +
         (last.why ? ` Last attempt: ${String(last.why).replace(/\s*Re-run this job to retry\.?\s*$/, "").replace(/\.$/, "")}.` : "") +
-        (permanent ? " Re-running will not help: change the model, its routing floor in models_config, or the account's provider settings." : " Re-run this job to retry.");
+        (permanent ? " Re-running will not help: change the model, its routing floor in models_config, or the account's provider settings."
+          : unrecorded ? " See that step's error; a configuration error fails the same way on a re-run." : " Re-run this job to retry.");
     core.setFailed(`Lens "${lensName}" — ${reason}`);
     return null;
   }
@@ -595,8 +599,7 @@ async function runChainPost({ core, github, context, env }) {
   // With carried findings, a listFiles failure must not throw again inside
   // postReview, or the carried BLOCK would never be posted. Without, postReview
   // fetches the files itself and fails loudly, as before.
-  const marked = new Set(o.marked || []);
-  const premarked = new Set(o.findings.flatMap((f, i) => (marked.has(chain.findingIdentity(f)) ? [i] : [])));
+  const premarked = new Set(o.markedAt || []);
   const posted = await postReview({ core, github, context, env, summary, findings: o.findings,
     files: files ?? (o.carried.length ? [] : null), marker, premarked });
   if (o.incomplete) {

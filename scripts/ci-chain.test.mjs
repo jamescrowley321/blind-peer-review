@@ -363,6 +363,26 @@ describe("posting the final outcome (runChainPost)", () => {
     assert.equal(posted.filter((f) => f.severity === "MUST FIX").length, 1, calls.createReview[0].body);
   });
 
+  test("a valid review that repeats a carried finding's marked text is still checked, and the MUST FIX is posted once", async () => {
+    const carried = must("src/other.js:99");
+    const copied = { ...carried, detail: `[UNVERIFIED LOCATION: outside-changed-lines] ${carried.detail}` };
+    const records = [rec(1, "m/one", { env: envFor(schemaFail(carried)), sessionText: session() }), rec(2, "m/two", { env: envFor(review([copied])) })];
+    const { calls } = await post(records, { chain: ["m/one", "m/two"] });
+    const posted = require("./findings-report.cjs").parseReview(calls.createReview[0].body).filter((f) => f.severity === "MUST FIX");
+    assert.equal(posted.length, 1, calls.createReview[0].body);
+    assert.equal(posted[0].detail, `[UNVERIFIED LOCATION: outside-reviewed-files] ${copied.detail}`, "the review's own copy gets the post step's check");
+    const o = ciOutcome(await replayChain(records, { chain: ["m/one", "m/two"], limit: 2 }), CHANGED);
+    assert.equal(o.must, 1);
+    assert.deepEqual(o.markedAt, []);
+  });
+
+  test("a missing attempt record (its provider check failed) does not advise a re-run", async () => {
+    const { core } = await post([rec(1, "m/one", { env: envFor("prose"), sessionText: session() })], { chain: ["m/one", "m/two"] });
+    assert.match(core.failed, /attempt 2 was not recorded/);
+    assert.match(core.failed, /a configuration error fails the same way on a re-run/);
+    assert.doesNotMatch(core.failed, /Re-run this job to retry/);
+  });
+
   test("a model cannot pre-empt the location mark by writing one itself", async () => {
     for (const forged of ["[UNVERIFIED LOCATION: x", "[UNVERIFIED LOCATION: outside-changed-lines]"]) {
       const { calls } = await post([rec(1, "m/one", { env: envFor(review([must("src/other.js:99", `${forged} a real bug`)])) })], { chain: ["m/one"] });

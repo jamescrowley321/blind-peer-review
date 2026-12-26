@@ -44,6 +44,8 @@ jobs:
             "scripts/models-config.test.mjs",
             "scripts/pi-sandbox.mjs",
             "scripts/pi-sandbox.test.mjs",
+            "scripts/routing-floors.mjs",
+            "scripts/routing-floors.test.mjs",
             "scripts/model-slots.mjs",
             "scripts/model-slots.test.mjs",
             "scripts/lens-matrix.mjs",
@@ -346,6 +348,8 @@ jobs:
 
       - name: Unit-test the isolated pi config for local runs (fake HOME, stub pi)
         run: node --test scripts/pi-sandbox.test.mjs
+      - name: Unit-test the user routing floors file (precedence, repo file ignored, fail closed; fake HOME, stub pi)
+        run: node --check scripts/routing-floors.mjs && node --test scripts/routing-floors.test.mjs
 
       - name: Unit-test the shared model-call slot pool (bound, held slots, fatal cancel; stub pi)
         run: node --test scripts/model-slots.test.mjs

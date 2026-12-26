@@ -267,3 +267,109 @@ test("single-pass canonical escaping keeps original backslashes distinct from ge
   const body = renderReview("Security Review", "", [finding({ detail: "\\_" })]);
   assert.match(body, /&#92;\\_/);
 });
+
+// ── reviewer failures are reported apart from findings (#216) ──
+
+const RAW = "RAW_PROVIDER_SENTINEL_7f3a: 402 insufficient credits for key sk-or-v1-abc";
+const { classifyFailure, combinedVerdict } = require("./reviewer-failure.cjs");
+
+test("summary separates Tooling failures and Evidence gaps from findings", () => {
+  const report = buildReport([
+    entry("Security Review", [finding({ severity: "MUST FIX", detail: "real bug" })], "BLOCK"),
+    entry("Acceptance Criteria", [finding({ severity: "NITPICK", location: "README.md:1", detail: "AC-3 [UNVERIFIED]: file not in the diff" })]),
+    { name: "Red Team", verdict: "FAILED", note: RAW, failure: classifyFailure({ text: RAW }) },
+    { name: "Cold Read", verdict: "FAILED", state: "MISSING", note: "No expected bot review at this head" },
+  ], { verdict: "BLOCK" });
+  assert.deepEqual(report.tooling.map((t) => [t.name, t.class]), [["Red Team", "quota"], ["Cold Read", "unknown"]]);
+  assert.deepEqual(report.evidenceGaps, [{ lens: "Acceptance Criteria", location: "README.md:1", label: "UNVERIFIED" }]);
+  const md = renderReport(report);
+  const tooling = md.indexOf("## Tooling"), gap = md.indexOf("## Evidence gap"), findings = md.indexOf("## Findings");
+  // Findings come before evidence gaps, so gap notes never spend the budget first.
+  assert.ok(tooling > 0 && findings > tooling && gap > findings, md);
+  assert.match(md.slice(tooling, findings), /Red Team \| quota/);
+  assert.match(md.slice(tooling, findings), /Cold Read \| unknown/);
+  assert.doesNotMatch(md.slice(tooling, findings), /real bug/);
+  assert.match(md.slice(gap), /Acceptance Criteria/);
+  assert.match(md.slice(findings, gap), /real bug/);
+});
+
+test("evidence-gap notes cannot crowd findings out of the bounded report", () => {
+  const big = "x".repeat(1800);
+  // Large gap notes, then small ones, so gap notes alone could fill the budget to the byte.
+  const gaps = [
+    ...Array.from({ length: 150 }, (_, i) => finding({ severity: "NITPICK", location: `gap/${i}/${big}`, detail: `[UNVERIFIED] ${i}` })),
+    ...Array.from({ length: 3000 }, (_, i) => finding({ severity: "NITPICK", location: `g${i}`, detail: `[UNVERIFIED] small ${i}` })),
+  ];
+  const report = buildReport([
+    entry("Acceptance Criteria", gaps),
+    entry("Security Review", [finding({ severity: "MUST FIX", location: "a.js:1", detail: "the real must fix" })], "BLOCK"),
+  ], { verdict: "BLOCK" });
+  const md = renderReport(report);
+  assert.match(md, /## Findings/);
+  assert.match(md, /the real must fix/);
+  assert.match(md, /evidence-gap note\(s\) omitted/);
+});
+
+test("a failed lane alone cannot produce a blocking verdict or a MUST FIX finding", () => {
+  const lead = finding({ severity: "MUST FIX", detail: "claimed by a failed attempt" });
+  const rows = [
+    entry("Security Review", []),
+    // Even a failed row that carries findings has them demoted to leads.
+    { name: "Red Team", verdict: "FAILED", note: "invalid", failure: classifyFailure({ kind: "invalid_output" }), findings: [lead], leads: [lead] },
+  ];
+  const verdict = combinedVerdict(rows);
+  assert.equal(verdict, "INCOMPLETE");
+  const report = buildReport(rows, { verdict });
+  assert.equal(report.groups.length, 0, "a failed attempt contributes no adjudicated finding");
+  assert.equal(report.leads.length, 1);
+  const md = renderReport(report);
+  assert.match(md, /Verdict: \*\*INCOMPLETE\*\*/);
+  assert.doesNotMatch(md, /BLOCK/);
+  assert.doesNotMatch(md, /\*\*MUST FIX\*\*/);
+  assert.match(md, /## Leads from failed reviews/);
+  assert.match(md, /non&#45;blocking|non-blocking/);
+  assert.match(md, /claimed by a failed attempt/);
+});
+
+test("raw provider text never reaches posted output, even through a note", () => {
+  const report = buildReport([
+    { name: "Red Team", verdict: "FAILED", note: RAW },
+    { name: "Cold Read", verdict: "FAILED", note: RAW, failure: classifyFailure({ text: RAW }) },
+  ], { verdict: "INCOMPLETE" });
+  for (const text of [JSON.stringify(report), renderReport(report)]) {
+    assert.ok(!text.includes("RAW_PROVIDER_SENTINEL"), text);
+    assert.ok(!text.includes("sk-or-v1"), text);
+  }
+});
+
+test("gate: a missing lens alone is INCOMPLETE in the summary and the gate still fails closed", async () => {
+  const review = botReview({ lens: "Security Review", body: renderReview("Security Review", "s", []) });
+  const { core, summary } = await driveGate(["Security Review", "Red Team"], [review]);
+  assert.match(core.failed, /Missing well-formed review/, "a failed lens must never let the gate pass");
+  assert.match(summary, /Verdict: \*\*INCOMPLETE\*\*/);
+  assert.doesNotMatch(summary, /BLOCK/);
+  assert.match(summary, /## Tooling/);
+  assert.match(summary, /Red Team \| unknown/);
+});
+
+test("local runner: provider stderr stays out of report files; --private-diagnostics prints it to the terminal only", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "bpr-report-diag-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+  git("init", "--initial-branch", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.invalid");
+  writeFileSync(join(repo, "source.js"), "before\n"); git("add", "."); git("commit", "-m", "base");
+  writeFileSync(join(repo, "source.js"), "after\n");
+  const runner = fileURLToPath(new URL("./run-local.mjs", import.meta.url));
+  const stub = join(repo, "stub-pi");
+  writeFileSync(stub, `#!/usr/bin/env node\nprocess.stdin.resume();process.stdin.on("end",()=>{process.stderr.write(${JSON.stringify(RAW)});process.exit(1);});\n`, { mode: 0o755 });
+  for (const diag of [false, true]) {
+    const run = spawnSync(process.execPath, [runner, "--lens", "security", ...(diag ? ["--private-diagnostics"] : [])], { cwd: repo, encoding: "utf8", env: { ...process.env, PI_BIN: stub }, timeout: 10_000 });
+    assert.equal(run.status, 1, run.stderr);
+    const dir = join(repo, ".blind-peer-review/out");
+    const json = readFileSync(join(dir, "review-summary.json"), "utf8"), md = readFileSync(join(dir, "review-summary.md"), "utf8");
+    assert.ok(!json.includes("RAW_PROVIDER_SENTINEL") && !md.includes("RAW_PROVIDER_SENTINEL"));
+    assert.equal(JSON.parse(json).verdict, "INCOMPLETE");
+    assert.equal(JSON.parse(json).tooling[0].class, "quota");
+    assert.equal((run.stdout + run.stderr).includes("RAW_PROVIDER_SENTINEL"), diag);
+  }
+});

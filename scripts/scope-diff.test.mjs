@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, renameSync, symlinkSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, renameSync, symlinkSync, existsSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { scopeDiff } from "./scope-diff.mjs";
+import { scopeDiff, describeScope } from "./scope-diff.mjs";
 
 function fixture(t, branch = "main") {
   const repo = mkdtempSync(join(tmpdir(), "bpr-scope-"));
@@ -228,4 +228,88 @@ test("scope CLI accepts deliberate regular --out paths and rejects direct Git me
   assert.equal(rejected.status, 2);
   assert.match(rejected.stderr, /Git metadata/);
   assert.deepEqual(readFileSync(metadata), before);
+});
+
+// Claude Code's Linux Bash sandbox masks shell dotfiles at the checkout root by
+// bind-mounting /dev/null over them. readdir still reports the mount point as a
+// regular file, so `git ls-files --others` lists it, but lstat inside the
+// sandbox sees a character device and `git diff --no-index` refuses to hash it
+// (run 52018926753). Git itself never lists a real FIFO or socket, so these
+// tests list a regular file and report a non-regular lstat for it, which is
+// exactly what the sandbox produces, without needing root to make a device.
+function lstatAs(repo, overrides) {
+  return (path) => {
+    for (const [name, target] of Object.entries(overrides)) if (path === join(repo, name)) return lstatSync(target);
+    return lstatSync(path);
+  };
+}
+
+test("an untracked character device (the sandbox's /dev/null mask) is skipped with a warning, regular files still diffed", (t) => {
+  const { repo, write } = fixture(t);
+  write(".bash_profile", "");
+  write("new.js", "still reviewed\n");
+  const scoped = scopeDiff({ repo, lstat: lstatAs(repo, { ".bash_profile": "/dev/null" }) });
+  assert.match(scoped.diff, /\+still reviewed/);
+  assert.doesNotMatch(scoped.diff, /bash_profile/);
+  assert.deepEqual(scoped.skipped, [{ path: ".bash_profile", kind: "char device" }]);
+  assert.ok(scoped.warnings.includes("skipped untracked non-regular file .bash_profile (char device)"), scoped.warnings.join("\n"));
+  assert.ok(scoped.untracked.includes("new.js"));
+  assert.ok(!scoped.untracked.includes(".bash_profile"));
+});
+
+test("an untracked FIFO is skipped with a warning instead of failing the whole scope", (t) => {
+  const { repo, write } = fixture(t);
+  const elsewhere = mkdtempSync(join(tmpdir(), "bpr-scope-fifo-"));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const fifo = join(elsewhere, "pipe");
+  const made = spawnSync("mkfifo", [fifo]);
+  if (made.status !== 0) { t.skip("mkfifo unavailable"); return; }
+  write("pipe", "");
+  write("new.js", "still reviewed\n");
+  const scoped = scopeDiff({ repo, lstat: lstatAs(repo, { pipe: fifo }) });
+  assert.match(scoped.diff, /\+still reviewed/);
+  assert.deepEqual(scoped.skipped, [{ path: "pipe", kind: "FIFO" }]);
+  assert.ok(scoped.warnings.includes("skipped untracked non-regular file pipe (FIFO)"));
+});
+
+test("a skip is reported in the CLI scope line, and the run still succeeds", (t) => {
+  const { repo, write } = fixture(t);
+  write("new.js", "reviewed\n");
+  // The CLI has no lstat hook, so it pins the no-skip wording; the skip
+  // wording is checked through describeScope, which the CLI prints verbatim.
+  const cli = fileURLToPath(new URL("./scope-diff.mjs", import.meta.url));
+  const run = spawnSync(process.execPath, [cli, "--repo", repo], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /^Scope: merge base with main through working tree, including 1 untracked file\(s\)\.$/m);
+  const line = describeScope({ base: "main", untracked: ["new.js"], skipped: [{ path: ".bash_profile", kind: "char device" }, { path: ".bashrc", kind: "char device" }] });
+  assert.equal(line, "Scope: merge base with main through working tree, including 1 untracked file(s); skipped 2 untracked non-regular file(s) with no reviewable content: .bash_profile (char device), .bashrc (char device).");
+});
+
+test("an untracked symlink keeps git's own symlink diff (mode 120000, target as content)", (t) => {
+  const { repo } = fixture(t);
+  symlinkSync("source.txt", join(repo, "link"));
+  const scoped = scopeDiff({ repo });
+  assert.match(scoped.diff, /new file mode 120000/);
+  assert.match(scoped.diff, /\+source\.txt\n\\ No newline at end of file/);
+  assert.deepEqual(scoped.skipped, []);
+});
+
+test("an untracked path that vanishes before lstat still fails closed", (t) => {
+  const { repo, write } = fixture(t);
+  write("gone.js", "x\n");
+  const lstat = (path) => { if (path === join(repo, "gone.js")) throw Object.assign(new Error("ENOENT: gone"), { code: "ENOENT" }); return lstatSync(path); };
+  assert.throws(() => scopeDiff({ repo, lstat }), /gone\.js/);
+});
+
+test("untracked block devices and sockets are skipped with their kind named", (t) => {
+  const { repo, write } = fixture(t);
+  write("blk", ""); write("sock", ""); write("new.js", "still reviewed\n");
+  const fake = (kind) => ({ isCharacterDevice: () => false, isBlockDevice: () => kind === "block", isFIFO: () => false, isSocket: () => kind === "socket" });
+  const lstat = (path) => path === join(repo, "blk") ? fake("block") : path === join(repo, "sock") ? fake("socket") : lstatSync(path);
+  const scoped = scopeDiff({ repo, lstat });
+  assert.deepEqual(scoped.skipped, [{ path: "blk", kind: "block device" }, { path: "sock", kind: "socket" }]);
+  assert.ok(scoped.warnings.includes("skipped untracked non-regular file blk (block device)"));
+  assert.ok(scoped.warnings.includes("skipped untracked non-regular file sock (socket)"));
+  assert.match(scoped.diff, /\+still reviewed/);
+  assert.doesNotMatch(scoped.diff, /b\/(blk|sock)\b/);
 });

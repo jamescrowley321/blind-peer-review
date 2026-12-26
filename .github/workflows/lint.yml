@@ -38,6 +38,9 @@ jobs:
             "scripts/model-slots.test.mjs",
             "scripts/lens-matrix.mjs",
             "scripts/lens-matrix.test.mjs",
+            "scripts/presets.mjs",
+            "scripts/presets.test.mjs",
+            "presets/budget.json",
             "scripts/yaml-block.mjs",
             "scripts/gate.cjs",
             "scripts/reviewer-failure.cjs",
@@ -274,6 +277,13 @@ jobs:
 
       - name: Unit-test the lens matrix resolver (mode=config)
         run: node --test scripts/lens-matrix.test.mjs
+
+      # Every presets/*.json: allowlist, coverage of every model it can emit,
+      # pi catalogue membership, and eval evidence per lens. Offline.
+      - name: Unit-test model presets (validation, coverage, evidence, precedence)
+        run: |
+          node --check scripts/presets.mjs
+          node --test scripts/presets.test.mjs
 
       # The lens-name matcher decides whether a lens's JSON came from the persona
       # it dispatched. It is part exact-match, part hand-maintained alias map,

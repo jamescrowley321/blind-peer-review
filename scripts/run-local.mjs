@@ -18,6 +18,15 @@
 //   node scripts/run-local.mjs --max-attempts 2     # or BPR_MAX_ATTEMPTS; at most 2 models per lens (default 3)
 //   node scripts/run-local.mjs --mode documents    # or code; default auto (docs/document-review.md)
 //   node scripts/run-local.mjs --pr-body body.md   # the PR description, for document-mode source context
+//   node scripts/run-local.mjs --family-policy require   # or BPR_FAMILY_POLICY: off | warn (default) | require
+//   node scripts/run-local.mjs --author-model claude-opus-5-5   # or BPR_AUTHOR_MODEL; `human`, or model ids
+//
+// Model-family independence (#218): the author is --author-model (trusted)
+// plus the Co-Authored-By trailers and provenance in the commits on
+// base..HEAD, which can only add families. Under warn a reviewer of the
+// author's family is reported as "same family as the author"; under require
+// it is skipped in favour of the next independent chain entry, and a lens
+// with none fails closed. See docs/model-selection.md.
 //
 // In documents or mixed mode the evidence and existing_work lenses get the
 // pinned source context (scripts/source-context.mjs): followed links, the
@@ -74,6 +83,8 @@ const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 import { isFatalChainError, LensChainError, lensOutcome, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
+import familyTools from "./model-family.cjs";
+const { applyFamilyPolicy, commitMessages, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 import ledgerTools from "./attempt-ledger.cjs";
 const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
@@ -125,6 +136,8 @@ if (process.env.BPR_PRESET !== undefined && process.env.BPR_PRESET !== "" && !PR
 let THINKING = process.env.THINKING || "medium";
 let slotsFlag = null;
 let maxAttemptsFlag = null;
+let familyPolicyFlag = null;
+let authorModelFlag = null;
 let modeFlag; // --mode: auto (default) | code | documents
 let prBodyPath = null; // --pr-body: the PR description, for source context
 // Raw reviewer output is printed to this terminal only, never into a report.
@@ -169,6 +182,11 @@ for (let i = 0; i < argv.length; i++) {
     maxAttemptsFlag = argv[++i];
     if (maxAttemptsFlag === undefined) { console.error("error: --max-attempts requires a value"); process.exit(2); }
   }
+  else if (a === "--family-policy" || a === "--author-model") {
+    const v = argv[++i];
+    if (v === undefined || v.startsWith("--")) { console.error(`error: ${a} requires a value`); process.exit(2); }
+    if (a === "--family-policy") familyPolicyFlag = v; else authorModelFlag = v;
+  }
   else if (a === "--private-diagnostics") privateDiagnostics = true;
   else if (a === "--mode") {
     modeFlag = argv[++i];
@@ -188,6 +206,10 @@ catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 let maxAttempts;
 try { ({ maxAttempts } = resolveMaxAttempts({ flag: maxAttemptsFlag, env: process.env })); }
+catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
+// Model-family independence (#218): flags and env only, never the repo's files.
+let familySettings;
+try { familySettings = localFamilySettings({ policyFlag: familyPolicyFlag, authorFlag: authorModelFlag, env: process.env }); }
 catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 
 // A preset picks each lens's chain; an explicit --model / MODEL overrides it.
@@ -223,6 +245,20 @@ try {
 }
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
+// The commits' trailers are the change's own text: they can only add families.
+let commitText = "";
+if (familySettings.policy !== "off") {
+  commitText = commitMessages(repo, base);
+  if (commitText === null) {
+    // The trailers can only add families: without them, require could pass
+    // when it should not. Fail closed, as the CI author step does.
+    if (familySettings.policy === "require") { console.error(`error: family_policy require: could not read the commit messages on ${base}..HEAD`); process.exit(1); }
+    console.error(`warning: could not read the commit messages on ${base}..HEAD; the author is taken from --author-model alone`);
+    commitText = "";
+  }
+}
+const author = resolveAuthor({ declared: familySettings.declared, untrustedText: commitText });
+if (familySettings.policy !== "off") console.log(`Model independence: ${familySettings.policy} (${familySettings.sources.policy}); author ${describeAuthor(author)}`);
 
 // Code or document review (#233). Code mode returns the lens set chosen above
 // and no preamble, so a code review is unchanged; mixed adds the document
@@ -393,7 +429,15 @@ async function reviewLens(key, log, signal) {
   ].join("\n");
 
   log(`── ${name} ──`);
-  const chain = models.chainFor(key);
+  // Under require, entries of the author's family are skipped (#218); with
+  // none left the lens fails closed and no model is called.
+  const fam = applyFamilyPolicy(models.chainFor(key), author, { policy: familySettings.policy });
+  for (const w of fam.warnings) log(`  ! ${w}`);
+  if (fam.blocked) {
+    log(`  ! family_policy require: ${fam.blocked.reason}`);
+    return { key, name, state: "FAILED", must: 0, note: `family_policy require: ${fam.blocked.class}`, independence: fam.blocked };
+  }
+  const chain = fam.run;
   const planned = Math.min(chain.length, maxAttempts);
   if (chain.length > maxAttempts) log(`  (chain of ${chain.length}, at most ${maxAttempts} attempt(s): ${chain.slice(maxAttempts).join(", ")} will not run)`);
   const tried = [];
@@ -480,7 +524,8 @@ async function reviewLens(key, log, signal) {
   };
 
   const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push(a) });
-  return lensVerdict(key, name, r, log);
+  // The model of the final successful attempt, for model-family coverage (#218).
+  return { ...lensVerdict(key, name, r, log), model: r.ok ? r.model : null, completed: Boolean(r.ok) };
 }
 
 /** A chain's result as the lens's verdict row. */
@@ -568,8 +613,17 @@ for (const line of ledgerLines(ledger.attempts())) console.log(line);
 const blocked = verdicts.filter((v) => v.state !== "PASS");
 // A failed lens alone is INCOMPLETE, not BLOCK — and still not a pass.
 const overall = verdicts.length ? combinedVerdict(verdicts.map((v) => ({ verdict: v.state }))) : "PASS";
+// Model-family coverage (#218): distinct independent families among the
+// lenses that completed. A gap is reported, never enforced.
+const independence = familySettings.policy === "off" ? null : {
+  policy: familySettings.policy, author,
+  coverage: coverage(verdicts.filter((v) => !v.independence).map((v) => ({ lens: v.name, model: v.model ?? null, completed: Boolean(v.completed) })), author),
+  blocked: verdicts.filter((v) => v.independence).map((v) => ({ lens: v.name, class: v.independence.class })),
+};
+if (independence) for (const line of renderIndependence(independence)) console.log(line);
+if (independence?.coverage.gap) console.error(`warning: ${gapMessage(independence)} (reported, not enforced)`);
 try {
-  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts(), evidenceGaps: sourceContext?.gaps() ?? [] });
+  writeLocalReport(OUT, verdicts.map((v) => ({ ...v, verdict: v.state })), overall, { ledger: ledger.attempts(), independence, evidenceGaps: sourceContext?.gaps() ?? [] });
 } catch (e) {
   console.error(`warning: combined report could not be written: ${e.message}`);
 }
@@ -582,4 +636,5 @@ if (blocked.length) {
   console.log(`\n${overall} — ${blocked.length} lens(es) blocked or failed.`);
   process.exit(1);
 }
+
 console.log("\nPASS — no MUST FIX findings.");

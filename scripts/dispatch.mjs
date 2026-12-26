@@ -78,7 +78,7 @@ import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
-import { createReaper } from "./child-reaper.mjs";
+import { createReaper, graceFromEnv } from "./child-reaper.mjs";
 import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
@@ -96,11 +96,19 @@ const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usage
  * reaper can stop the processes it starts too. The ChildProcess is `.child`.
  */
 function run(bin, args, { cwd, env, timeout = 0, maxBuffer = 1024 * 1024, detached = false } = {}) {
-  const child = spawn(bin, args, { cwd, env, detached, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(bin, args, { cwd, env, detached, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   const p = new Promise((resolveRun, rejectRun) => {
     const out = { stdout: [], stderr: [], bytes: { stdout: 0, stderr: 0 } };
-    let killed = false, overflow = null, timer = null;
-    const stop = () => { killed = true; try { process.kill(detached ? -child.pid : child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); } };
+    let killed = false, overflow = null, timer = null, hard = null;
+    const signal = (sig) => { try { process.kill(detached ? -child.pid : child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } } };
+    // SIGTERM, then SIGKILL after the reaper's grace period: a reviewer that
+    // ignores SIGTERM must not hold its slot past its time limit.
+    const stop = () => {
+      if (killed) return;
+      killed = true;
+      signal("SIGTERM");
+      hard = setTimeout(() => signal("SIGKILL"), graceFromEnv());
+    };
     if (timeout > 0) timer = setTimeout(stop, timeout);
     for (const stream of ["stdout", "stderr"]) {
       child[stream].on("data", (d) => {
@@ -114,9 +122,10 @@ function run(bin, args, { cwd, env, timeout = 0, maxBuffer = 1024 * 1024, detach
       });
     }
     const text = (k) => Buffer.concat(out[k]).toString("utf8");
-    child.on("error", (e) => { clearTimeout(timer); rejectRun(Object.assign(e, { stdout: text("stdout"), stderr: text("stderr") })); });
+    child.on("error", (e) => { clearTimeout(timer); clearTimeout(hard); rejectRun(Object.assign(e, { stdout: text("stdout"), stderr: text("stderr") })); });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
+      clearTimeout(hard);
       const stdout = text("stdout"), stderr = text("stderr");
       if (overflow) return rejectRun(Object.assign(overflow, { stdout, stderr, killed: true, signal }));
       if (code === 0 && !signal) return resolveRun({ stdout, stderr });
@@ -520,7 +529,7 @@ async function dispatch(key, model, meta = {}) {
       started = performance.now();
       // detached: its own process group, so the reaper's signal reaches the
       // reviewer's own subprocesses too. dispatch forwards a terminal's Ctrl-C.
-      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024, detached: true });
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024, detached: process.platform !== "win32" });
       reaper.track(child.child);
       child.child.stdin.on("error", () => {});
       child.child.stdin.end(input);
@@ -624,6 +633,10 @@ const results = await Promise.all(keys.map((key) => pool.schedule(({ signal }) =
   }
   return { key, ok: false, why: `dispatch failed: ${e.message}` };
 })));
+// Stopped by a signal: the lenses above were cut short, so no verdict, report
+// or ledger is written for this run. The reaper finishes and exits with the
+// signal.
+if (reaper.stopping) await new Promise(() => {});
 
 const { verdict, passed, rows } = adjudicate(results);
 const ledger = createLedger();

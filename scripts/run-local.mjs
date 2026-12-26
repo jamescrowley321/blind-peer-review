@@ -277,7 +277,7 @@ function runPi(input, model, sessionDir) {
     // detached: its own process group, so the reaper reaches pi's own
     // subprocesses too. A terminal's Ctrl-C is forwarded by the reaper.
     const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...piIsolationArgs(sessionDir)], {
-      cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"], detached: true,
+      cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
     });
     reaper.track(child);
     const out = { stdout: [], stderr: [], bytes: { stdout: 0, stderr: 0 } };
@@ -353,6 +353,9 @@ async function reviewLens(key, log, signal) {
   // One model. Returns the chain's attempt shape: ok with the review, or a
   // failure class (and, for a failure no model can fix, stop/fatal).
   const attempt = async (model, n) => {
+    // Stopping on a signal: a slot freed by a dying pi must not start a new
+    // attempt (or overwrite this lens's output).
+    if (reaper.stopping) return { ok: false, class: "unknown", stop: true, note: "stopping" };
     const label = planned > 1 ? `attempt ${n}/${planned} ${model}` : model;
     // A private 0700 session dir outside the repo, read for the attempt ledger
     // and then removed: pi's session holds the served model and the cost
@@ -492,6 +495,9 @@ const outcomes = await Promise.all(lenses.map((key, i) => {
     })
     .then((v) => { finished[i] = true; flush(); return v; });
 }));
+// Stopped by a signal: no verdict or report for a run that was cut short. The
+// reaper finishes and exits with the signal.
+if (reaper.stopping) await new Promise(() => {});
 const verdicts = outcomes.filter(Boolean);
 // Every lens is done and no pi process is left: the default signal and exit
 // behaviour applies from here.

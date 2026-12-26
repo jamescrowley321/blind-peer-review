@@ -32,7 +32,7 @@ outputs:
     description: "mode=config: {\"include\":[{lens,name,model}]} for the caller's review job `strategy.matrix`, and for this action's `lenses` input in mode=gate."
     value: ${{ steps.lens_matrix.outputs.matrix }}
   review_mode:
-    description: "mode=config: the review mode the matrix was built for, code or documents (see the review_mode input)."
+    description: "mode=config: the review mode the matrix was built for: code, documents, or mixed (`enabled` plus the document lenses; see the review_mode input)."
     value: ${{ steps.review_mode.outputs.review_mode || 'code' }}
 
 inputs:

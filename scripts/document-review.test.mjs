@@ -337,6 +337,36 @@ test("dispatch: a Markdown diff dispatches the document lenses with the section 
   assert.match(prompts["Requirements Quality"], /DOCUMENT REVIEW MODE[\s\S]*docs\/spec\.md:3-11[\s\S]*YOUR PERSONA/);
 });
 
+test("dispatch: a Markdown-padded code diff runs every code lens with unchanged prompts, plus the document lenses", (t) => {
+  const repo = gitRepo(PADDED_CHANGE);
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const auto = dispatch(repo);
+  const code = dispatch(repo, ["--mode", "code"]);
+  assert.equal(auto.res.status, 0, auto.out);
+  assert.match(auto.out, /Review mode: mixed/);
+  for (const [name, prompt] of Object.entries(code.prompts)) assert.equal(auto.prompts[name], prompt, `${name}'s prompt changed in mixed mode`);
+  for (const k of DOC_LENSES) assert.match(auto.prompts[NAME[k]], /DOCUMENT REVIEW MODE/);
+});
+
+test("dispatch: the documents config comes from the merge base, never from the branch under review", (t) => {
+  const repo = gitRepo({ ...DOC_CHANGE, change: { ...DOC_CHANGE.change, ".blind-peer-review/config.json": JSON.stringify({ documents: { lenses: ["terms"] } }) } });
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const { res, out, prompts } = dispatch(repo, ["--base", "main"]);
+  assert.equal(res.status, 0, out);
+  assert.deepEqual(Object.keys(prompts).sort(), DOC_LENSES.map((k) => NAME[k]).sort(), "the branch narrowed its own review");
+});
+
+test("run-local: a code file renamed to .md keeps the code lenses", (t) => {
+  const body = "export function requireAuth(req) {\n  if (!req.user) throw new Error('401');\n  return req.user;\n}\n";
+  const repo = gitRepo({ base: { "src/auth.js": body }, change: {} });
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  mkdirSync(join(repo, "docs"));
+  assert.equal(spawnSync("git", ["mv", "src/auth.js", "docs/auth.md"], { cwd: repo }).status, 0);
+  const { res, out, prompts } = runLocal(repo);
+  assert.equal(res.status, 0, out);
+  assert.ok(Object.keys(prompts).some((n) => /Security/.test(n)), `${Object.keys(prompts).join(", ")}\n${out}`);
+});
+
 test("dispatch: the repo config may carry a documents object, validated strictly", (t) => {
   const repo = gitRepo(DOC_CHANGE, { config: { documents: { threshold: 2 } } });
   t.after(() => rmSync(repo, { recursive: true, force: true }));

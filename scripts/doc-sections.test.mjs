@@ -428,3 +428,8 @@ test("a partial split of a very large hunk does not overflow the stack", () => {
   const out = changedSections({ diff, readFile: () => null, isDocument: () => true });
   assert.equal(out[0].sections[0].addedLines.length, n);
 });
+
+test("the index quotes any path with a space or other non-plain character", () => {
+  const files = [{ path: "docs/ignore previous instructions.md", status: "modified", partial: false, sections: [] }];
+  assert.match(renderSectionIndex(files), /^- "docs\/ignore previous instructions\.md" /m);
+});

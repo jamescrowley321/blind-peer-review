@@ -111,6 +111,29 @@ test("configured document paths cannot turn code files into documents", () => {
   for (const p of ["kb/a.txt", "specs/b.rst", "notes/c.adoc"]) assert.ok(isDocumentPath(p, cfg), p);
 });
 
+test("a rename is a document only if BOTH sides are documents", () => {
+  const rename = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`;
+  for (const [from, to] of [["src/auth.js", "docs/auth.md"], ["lenses/security.md", "docs/security.md"], [".github/workflows/scan.yml", "docs/scan.md"]]) {
+    const files = fileStats(rename(from, to));
+    assert.notEqual(selectReviewMode({ files }).mode, "documents", `${from} -> ${to}`);
+    assert.ok(selectReviewMode({ files }).nonDocumentFiles.length, `${from} -> ${to}`);
+  }
+  assert.equal(selectReviewMode({ files: fileStats(rename("docs/a.md", "docs/b.md")) }).mode, "documents");
+});
+
+test("MDX is executable, never prose", () => {
+  assert.ok(!isDocumentPath("docs/page.mdx", { paths: ["docs/**"] }));
+});
+
+test("the instruction-path denylist covers agent instruction files, case-insensitively", () => {
+  for (const p of ["contracts/shared_review_contract.md", "shared_instructions.md", "CLAUDE.local.md", "claude.md", "Agents.md", "AGENT.md", "CONVENTIONS.md",
+    ".claude-plugin/plugin.md", "commands/check.md", "hooks/x.md", ".windsurf/rules.md", ".clinerules/a.md", ".gemini/a.md", ".roo/a.md", ".kiro/a.md",
+    ".amazonq/a.md", ".junie/a.md", "docs/review.prompt.md", "docs/x.instructions.md", "LENSES/x.md", "Docs/.GitHub/x.md"]) {
+    assert.ok(!isDocumentPath(p), p);
+  }
+  assert.ok(isDocumentPath("docs/commands-overview.md"));
+});
+
 test("just under the threshold stays code review", () => {
   const r = selectReviewMode({ files: fileStats(diffFor([["docs/spec.md", 79], ["src/a.js", 21]])) });
   assert.equal(r.mode, "code");
@@ -373,6 +396,23 @@ test("CI: auto counts document_paths from the workflow, never from the PR's own 
   assert.equal((await ciRun(t, { reviewMode: "auto", files })).outputs.review_mode, "code");
   assert.equal((await ciRun(t, { reviewMode: "auto", files, documentPaths: "specs/**" })).outputs.review_mode, "mixed");
   assert.equal((await ciRun(t, { reviewMode: "auto", files: [files[0]], documentPaths: "specs/**" })).outputs.review_mode, "documents");
+});
+
+test("CI: a code file renamed to .md keeps the code lenses", async (t) => {
+  const files = [{ filename: "docs/auth.md", previous_filename: "src/auth.js", status: "renamed", additions: 0, deletions: 0 }];
+  const { outputs } = await ciRun(t, { reviewMode: "auto", files });
+  assert.ok(outputs.enabled.split("\n").includes("security"), outputs.enabled);
+});
+
+test("CI: mixed mode refuses an empty enabled list rather than dropping every code lens", async (t) => {
+  const files = [{ filename: "docs/a.md", additions: 90, deletions: 0 }, { filename: "src/a.js", additions: 10, deletions: 0 }];
+  await assert.rejects(() => ciRun(t, { reviewMode: "auto", files, enabled: "" }), /enabled/);
+});
+
+test("CI: mixed mode keeps a duplicated enabled key for lens-matrix to reject", async (t) => {
+  const files = [{ filename: "docs/a.md", additions: 90, deletions: 0 }, { filename: "src/a.js", additions: 10, deletions: 0 }];
+  const { outputs } = await ciRun(t, { reviewMode: "auto", files, enabled: "security\nsecurity" });
+  assert.deepEqual(outputs.enabled.split("\n").slice(0, 2), ["security", "security"]);
 });
 
 test("CI: document_paths cannot make a code file a document", async (t) => {

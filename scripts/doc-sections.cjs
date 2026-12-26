@@ -357,7 +357,9 @@ const ranges = (nums) => {
 
 // File names come from the diff, so they are untrusted too: anything outside a
 // conservative character set is rendered JSON-quoted rather than raw.
-const safePath = (p) => (/^[A-Za-z0-9._\/ -]{1,300}$/.test(p) ? p : JSON.stringify(p));
+// Bare only when plainly a path; anything else (spaces included) is quoted, so
+// an instruction-shaped file name reads as one string literal.
+const safePath = (p) => (/^[A-Za-z0-9._\/-]{1,300}$/.test(p) ? p : JSON.stringify(p));
 
 /**
  * A compact index of the changed sections for a lens prompt: location, level

@@ -34,12 +34,17 @@ const MODES = ["auto", "code", "documents"];
 const DEFAULT_THRESHOLD = 0.8;
 const DOCUMENT_EXTENSIONS = /\.(md|markdown)$/i;
 // The only extensions a configured `paths` glob can add: prose formats.
-const PROSE_EXTENSIONS = /\.(txt|text|rst|adoc|asciidoc|asc|org|textile|wiki|mdx)$/i;
+// Not .mdx: MDX runs imports, exports and JSX.
+const PROSE_EXTENSIONS = /\.(txt|text|rst|adoc|asciidoc|asc|org|textile|wiki)$/i;
 // Markdown that agents read as instructions is code surface, not a document.
+// Matched case-insensitively (lower-cased path against these lower-case globs).
 const INSTRUCTION_PATHS = [
-  "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", "**/SKILL.md", "**/.cursorrules",
-  "**/.github/**", "**/.claude/**", "**/.cursor/**", "**/.codex/**", "**/.blind-peer-review/**",
-  "**/agents/**", "**/lenses/**", "**/prompts/**", "**/skills/**",
+  "**/claude.md", "**/claude.local.md", "**/agents.md", "**/agent.md", "**/gemini.md", "**/skill.md",
+  "**/conventions.md", "**/shared_instructions.md", "**/.cursorrules", "**/.windsurfrules",
+  "**/*.prompt.md", "**/*.instructions.md", "**/*.chatmode.md",
+  "**/.github/**", "**/.claude/**", "**/.claude-plugin/**", "**/.cursor/**", "**/.codex/**", "**/.blind-peer-review/**",
+  "**/.windsurf/**", "**/.clinerules/**", "**/.gemini/**", "**/.roo/**", "**/.kiro/**", "**/.amazonq/**", "**/.junie/**",
+  "**/agents/**", "**/lenses/**", "**/prompts/**", "**/skills/**", "**/commands/**", "**/hooks/**", "**/contracts/**",
 ];
 
 /** "documents" | "code" | "auto"; undefined means auto. Anything else is an error. */
@@ -85,7 +90,8 @@ const matchesAny = (p, globs = []) => globs.some((g) => globToRegExp(g).test(p))
  * configured paths, minus exclude — and never instruction Markdown.
  */
 function isDocumentPath(p, documents = {}) {
-  if (matchesAny(p, INSTRUCTION_PATHS) || matchesAny(p, documents.exclude)) return false;
+  if (typeof p !== "string" || !p) return false;
+  if (matchesAny(p.toLowerCase(), INSTRUCTION_PATHS) || matchesAny(p, documents.exclude)) return false;
   return DOCUMENT_EXTENSIONS.test(p) || (PROSE_EXTENSIONS.test(p) && matchesAny(p, documents.paths));
 }
 
@@ -93,7 +99,7 @@ function isDocumentPath(p, documents = {}) {
 
 /** Per-file changed-line counts from a unified diff. */
 function fileStats(diff) {
-  return parseDiffFiles(diff).map((f) => ({ path: f.path || f.oldPath, added: f.addedCount, removed: f.removedCount, binary: f.binary }));
+  return parseDiffFiles(diff).map((f) => ({ path: f.path || f.oldPath, oldPath: f.oldPath && f.oldPath !== f.path ? f.oldPath : null, added: f.addedCount, removed: f.removedCount, binary: f.binary }));
 }
 
 /**
@@ -112,8 +118,10 @@ function selectReviewMode({ files, override = "auto", documents = {} }) {
   for (const f of files) {
     const lines = f.binary ? 0 : (f.added || 0) + (f.removed || 0);
     totalLines += lines;
-    if (isDocumentPath(f.path, documents)) { documentLines += lines; documentFiles.push(f.path); }
-    else nonDocumentFiles.push(f.path);
+    // A rename or copy is a document only if BOTH sides are: moving code (or
+    // an instruction file) to docs/x.md removes it from the code tree.
+    if (isDocumentPath(f.path, documents) && (!f.oldPath || isDocumentPath(f.oldPath, documents))) { documentLines += lines; documentFiles.push(f.path); }
+    else nonDocumentFiles.push(f.oldPath ? `${f.oldPath} -> ${f.path}` : f.path);
   }
   const share = totalLines ? documentLines / totalLines : 0;
   const base = { share, documentLines, totalLines, threshold, documentFiles, nonDocumentFiles };
@@ -150,7 +158,8 @@ function lensesForMode({ manifest, mode, documents = {}, codeLenses = null }) {
   const docs = documents.lenses ? [...documents.lenses] : documentLensKeys(manifest);
   if (!docs.length) return [...code];
   if (mode === "documents") return docs;
-  return [...new Set([...code, ...docs])];
+  // The code list goes through as given (lens-matrix rejects duplicates in it).
+  return [...code, ...docs.filter((k) => !code.includes(k))];
 }
 
 // ───────────────────────────── config ─────────────────────────────
@@ -302,7 +311,10 @@ async function run({ core, github, context, env }) {
   const havePr = /^[1-9][0-9]*$/.test(pr);
   const listFiles = async () => {
     const listed = await github.paginate(github.rest.pulls.listFiles, { owner: context.repo.owner, repo: context.repo.repo, pull_number: Number(pr), per_page: 100 });
-    return { files: listed.map((f) => ({ path: f.filename, added: f.additions || 0, removed: f.deletions || 0 })), capped: listed.length >= LIST_FILES_CAP };
+    return {
+      files: listed.map((f) => ({ path: f.filename, oldPath: f.previous_filename && f.previous_filename !== f.filename ? f.previous_filename : null, added: f.additions || 0, removed: f.deletions || 0 })),
+      capped: listed.length >= LIST_FILES_CAP,
+    };
   };
   const list = (paths) => `${paths.slice(0, 20).join(", ")}${paths.length > 20 ? ", …" : ""}`;
 
@@ -332,6 +344,7 @@ async function run({ core, github, context, env }) {
   core.setOutput("review_mode", mode);
   if (mode === "code") { core.setOutput("enabled", env.ENABLED ?? ""); return; }
   const codeLenses = parseList(env.ENABLED);
+  if (mode === "mixed" && !codeLenses.length) throw new Error("review_mode auto: the diff changes code, but `enabled` lists no lenses; refusing to drop every code lens");
   core.setOutput("enabled", lensesForMode({ manifest, mode, documents, codeLenses }).join("\n"));
 }
 

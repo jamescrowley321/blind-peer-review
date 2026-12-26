@@ -49,15 +49,22 @@ change and the extra lenses are not worth their cost.
 
 **What is a document.** A `.md` or `.markdown` file, or a file under a
 configured `paths` glob with a prose extension (`.txt`, `.rst`, `.adoc`,
-`.org`, …), minus any configured `exclude`. Never a document, whatever the
-config says:
+`.org`, …; not `.mdx`, which runs code), minus any configured `exclude`. A
+rename or copy is a document only if **both** its old and new paths are, so
+moving `src/auth.js` to `docs/auth.md` keeps the code lenses. Never a
+document, whatever the config says:
 
 - a file with any other extension, so `paths: ["**"]` cannot make `.js`,
   `.yml` or an extensionless script a document;
-- Markdown that agents read as instructions: `CLAUDE.md`, `AGENTS.md`,
-  `GEMINI.md`, `SKILL.md`, and anything under `.github/`, `.claude/`,
-  `.cursor/`, `.codex/`, `.blind-peer-review/`, `agents/`, `lenses/`,
-  `prompts/` or `skills/`. These are code surface and get the code lenses.
+- Markdown that agents read as instructions, matched case-insensitively:
+  `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`, `GEMINI.md`,
+  `SKILL.md`, `CONVENTIONS.md`, `shared_instructions.md`, `*.prompt.md`,
+  `*.instructions.md`, and anything under `.github/`, `.claude/`,
+  `.claude-plugin/`, `.cursor/`, `.codex/`, `.windsurf/`, `.clinerules/`,
+  `.gemini/`, `.roo/`, `.kiro/`, `.amazonq/`, `.junie/`,
+  `.blind-peer-review/`, `agents/`, `lenses/`, `prompts/`, `skills/`,
+  `commands/`, `hooks/` or `contracts/`. These are code surface and get the
+  code lenses.
 
 **A code diff is reviewed exactly as before.** When the mode is code, the
 lens set is the manifest's default set, no prompt gains a single byte, no

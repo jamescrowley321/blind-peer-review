@@ -155,6 +155,8 @@ environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
 and compliance-floor check as the action's `models_config` input
 (`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). A floor with no
 model pinned also fails, since pi's default model can't be known to be covered.
+The floor is checked for every model the chosen lenses run (several under
+`--preset`), and only for those.
 pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
 context files, skills, extensions, MCP servers or project-local `.pi/`. The same
 applies to `dispatch.mjs --reviewer pi`.

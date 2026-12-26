@@ -144,10 +144,6 @@ catch (e) { console.error(`error: ${e.message}`); process.exit(2); }
 if (models.preset && modelExplicit) {
   const how = process.argv.includes("--model") ? `--model ${MODEL}` : `MODEL=${MODEL}`;
   console.error(`${how} overrides preset '${models.preset.name}': every lens runs ${MODEL}, not the preset's per-lens models.`);
-} else if (models.preset) {
-  console.error(`preset '${models.preset.name}': per-lens models from presets/${models.preset.name}.json. ` +
-    "Its routing floors (models_config) are not applied to local runs yet (#239); " +
-    "set MODELS_CONFIG to floor them.");
 }
 
 let slots;
@@ -193,9 +189,21 @@ process.on("exit", () => { for (const child of live) child.kill("SIGTERM"); });
 
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
+const usedModels = [...new Set(lenses.map((k) => models.modelFor(k)))];
+if (models.preset && !modelExplicit) {
+  const each = lenses.map((k) => `${k} → ${models.modelFor(k)}`).join(", ");
+  const floors = (process.env.MODELS_CONFIG || "").trim()
+    ? `routing floors from MODELS_CONFIG, checked for ${usedModels.join(", ")}`
+    : "no MODELS_CONFIG: these requests carry no routing floor. The preset's own " +
+      "models_config is not applied locally; pass it (or your own) as MODELS_CONFIG";
+  console.error(`preset '${models.preset.name}': ${each}. ${floors}.`);
+}
+
 let sandbox;
 try {
-  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, MODEL), cleanupOnExit: true });
+  // The floor is checked for every model a chosen lens runs (one per lens under
+  // a preset), and only those: the fallback MODEL is not checked unless used.
+  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, ""), models: usedModels, cleanupOnExit: true });
 } catch (e) {
   console.error(`error: ${e.message}`);
   process.exit(1);

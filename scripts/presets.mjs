@@ -332,6 +332,22 @@ export function lensModeNote({ preset = "", lens, model, actionPath }) {
     "the config job overrode lens_models or default_model on purpose.";
 }
 
+/**
+ * mode=lens: the config job puts `preset` on every matrix entry. A lens job
+ * that does not pass it on runs with no preset models_config, so with no
+ * models_config of its own the diff goes out with no routing floor. Returns a
+ * warning when the matrix entry's preset and the lens job's differ, or null.
+ */
+export function lensPresetWiringNote({ preset = "", matrixPreset = "" }) {
+  const mine = String(preset || "").trim();
+  const theirs = String(matrixPreset || "").trim();
+  if (!theirs || mine === theirs) return null;
+  return mine
+    ? `This matrix entry carries preset '${theirs}' but this lens job was given '${mine}'. The lens runs with '${mine}'.`
+    : `This matrix entry carries preset '${theirs}' but this lens job was given no \`preset\`, so the preset's ` +
+      "models_config (its routing floors) does not apply here. Add `preset: ${{ matrix.preset }}` to the lens job.";
+}
+
 /** GITHUB_ENV text for {NAME: value}, each heredoc-delimited with a random token. */
 export function envFileEntries(vars) {
   let out = "";
@@ -360,6 +376,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       EFFECTIVE_MODELS_CONFIG: r.modelsConfig,
     }));
     if (process.env.MODE === "lens") {
+      const wiring = lensPresetWiringNote({ preset: process.env.PRESET, matrixPreset: process.env.MATRIX_PRESET });
+      if (wiring) console.log(`::warning::${wiring}`);
       const note = lensModeNote({ preset: r.preset ?? "", lens: process.env.LENS, model: process.env.MODEL, actionPath: process.env.ACTION_PATH || "." });
       if (note) console.log(`::warning::${note}`);
     }

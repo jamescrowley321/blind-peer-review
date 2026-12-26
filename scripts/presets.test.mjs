@@ -24,6 +24,7 @@ import {
   envFileEntries,
   localModelChooser,
   lensModeNote,
+  lensPresetWiringNote,
 } from "./presets.mjs";
 import { readRegistry, buildMatrix } from "./lens-matrix.mjs";
 import { validateModelsConfig, complianceFloorGap, floorModelIds } from "./models-config.mjs";
@@ -514,8 +515,10 @@ function runLocal(args, env = {}) {
   const fakePi = join(repo, "fake-pi.mjs");
   writeFileSync(fakePi, `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from "node:fs";
-readFileSync(0, "utf8");
-appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");
+const prompt = readFileSync(0, "utf8");
+// The persona's title line names the lens: "# Cold Read — ...".
+const lens = ((prompt.match(/^# (.+?) —/m) || [])[1] || "?").replace(/ /g, "_");
+appendFileSync(${JSON.stringify(log)}, "lens=" + lens + " " + process.argv.slice(2).join(" ") + "\\n");
 process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findings: [] }));
 `);
   spawnSync("chmod", ["+x", fakePi]);
@@ -526,19 +529,64 @@ process.stdout.write(JSON.stringify({ lens: process.env.FAKE_LENS || "x", findin
   return { res, argv, out: res.stdout + res.stderr };
 }
 
+// Lenses run in parallel, so the log is in completion order: key it by lens.
+const KEY_BY_NAME = Object.fromEntries(Object.entries(NAMES).map(([k, n]) => [n.replace(/ /g, "_"), k]));
+const lensModels = (argv) => Object.fromEntries(argv.map((l) => [KEY_BY_NAME[l.match(/^lens=(\S+)/)[1]] ?? l, l.match(/--model (\S+)/)[1]]));
+
+const DENY = { compat: { openRouterRouting: { data_collection: "deny" } } };
+const cfg = (...ids) => JSON.stringify({ providers: { openrouter: { modelOverrides: Object.fromEntries(ids.map((i) => [i, DENY])) } } });
+
+test("run-local --preset: a MODELS_CONFIG that floors only glm-5.2 stops the run before pi when a lens uses gemini", () => {
+  const { res, argv, out } = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"], { MODELS_CONFIG: cfg("z-ai/glm-5.2") });
+  assert.notEqual(res.status, 0, out);
+  assert.match(out, /runs 'google\/gemini-3\.8-flash', which has no entry/);
+  assert.equal(argv.length, 0, "pi must not run");
+});
+
+test("run-local --preset: a MODELS_CONFIG covering every model the lenses use passes", () => {
+  const { res, argv, out } = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"], { MODELS_CONFIG: cfg("z-ai/glm-5.2", "google/gemini-3.8-flash") });
+  // The fake pi's output is not a contract object, so the run itself ends
+  // INCOMPLETE; what matters is that the floor check let pi start.
+  assert.doesNotMatch(out, /^error:/m, out);
+  assert.deepEqual(lensModels(argv), { cold_read: "z-ai/glm-5.2", security: "google/gemini-3.8-flash" });
+});
+
+test("run-local --preset: a model no lens uses is not checked (the fallback MODEL is not a false failure)", () => {
+  // security alone runs gemini-3.8-flash; the runner's fallback (glm-5.2) is unused.
+  const { res, argv, out } = runLocal(["--preset", "budget", "--lens", "security"], { MODELS_CONFIG: cfg("google/gemini-3.8-flash") });
+  // The fake pi's output is not a contract object, so the run itself ends
+  // INCOMPLETE; what matters is that the floor check let pi start.
+  assert.doesNotMatch(out, /^error:/m, out);
+  assert.deepEqual(lensModels(argv), { security: "google/gemini-3.8-flash" });
+});
+
+test("run-local --preset: ALLOW_UNFLOORED_MODEL=true runs past a gap, with a warning naming it", () => {
+  const { res, argv, out } = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"], { MODELS_CONFIG: cfg("z-ai/glm-5.2"), ALLOW_UNFLOORED_MODEL: "true" });
+  // The fake pi's output is not a contract object, so the run itself ends
+  // INCOMPLETE; what matters is that the floor check let pi start.
+  assert.doesNotMatch(out, /^error:/m, out);
+  assert.equal(argv.length, 2);
+  assert.match(out, /warning: .*'google\/gemini-3\.8-flash'/);
+});
+
+test("run-local --preset banner: names each lens's model and where the floors come from", () => {
+  const none = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"]);
+  assert.match(none.out, /preset 'budget': cold_read → z-ai\/glm-5\.2, security → google\/gemini-3\.8-flash/);
+  assert.match(none.out, /no MODELS_CONFIG: these requests carry no routing floor/);
+  assert.doesNotMatch(none.out, /#239/);
+  const some = runLocal(["--preset", "budget", "--lens", "cold_read"], { MODELS_CONFIG: cfg("z-ai/glm-5.2") });
+  assert.match(some.out, /routing floors from MODELS_CONFIG, checked for z-ai\/glm-5\.2/);
+});
+
 test("run-local --preset runs each lens on the preset's model", () => {
   const { argv, out } = runLocal(["--preset", "budget", "--lens", "cold_read", "--lens", "security"]);
-  assert.equal(argv.length, 2, out);
-  assert.match(argv[0], /--model z-ai\/glm-5\.2/);
-  assert.match(argv[1], /--model google\/gemini-3\.8-flash/);
+  assert.deepEqual(lensModels(argv), { cold_read: "z-ai/glm-5.2", security: "google/gemini-3.8-flash" }, out);
   assert.match(out, /preset 'budget'/);
 });
 
 test("run-local BPR_PRESET runs each lens on the preset's model", () => {
   const { argv, out } = runLocal(["--lens", "cold_read", "--lens", "security"], { BPR_PRESET: "budget" });
-  assert.equal(argv.length, 2, out);
-  assert.match(argv[0], /--model z-ai\/glm-5\.2/);
-  assert.match(argv[1], /--model google\/gemini-3\.8-flash/);
+  assert.deepEqual(lensModels(argv), { cold_read: "z-ai/glm-5.2", security: "google/gemini-3.8-flash" }, out);
   assert.match(out, /preset 'budget'/);
 });
 
@@ -582,6 +630,7 @@ test("run-local --model with no value is an error, not 'every lens runs undefine
 test("run-local: an exported MODEL overriding a preset says so, and names the model every lens runs", () => {
   const { argv, out } = runLocal(["--lens", "cold_read", "--lens", "security"], { BPR_PRESET: "budget", MODEL: "anthropic/claude-sonnet-5" });
   assert.equal(argv.length, 2, out);
+  assert.doesNotMatch(out, /cold_read →/);
   for (const a of argv) assert.match(a, /--model anthropic\/claude-sonnet-5/);
   assert.match(out, /MODEL=anthropic\/claude-sonnet-5 overrides preset 'budget'/);
   assert.doesNotMatch(out, /per-lens models from presets/);
@@ -610,6 +659,37 @@ test("lens mode: a model other than the preset's for that lens is named, not sil
   const note = lensModeNote({ preset: "budget", lens: "cold_read", model: "google/gemini-3.8-flash", actionPath: ROOT });
   assert.match(note, /cold_read runs google\/gemini-3\.8-flash.*preset 'budget' gives it z-ai\/glm-5\.2/);
   assert.match(note, /matrix\.model/);
+});
+
+test("lens mode: a matrix entry carrying a preset the lens job was not given is named", () => {
+  assert.match(lensPresetWiringNote({ preset: "", matrixPreset: "budget" }), /matrix entry carries preset 'budget' but this lens job was given no `preset`.*preset: \$\{\{ matrix\.preset \}\}/);
+  assert.match(lensPresetWiringNote({ preset: "other", matrixPreset: "budget" }), /carries preset 'budget' but this lens job was given 'other'/);
+  assert.equal(lensPresetWiringNote({ preset: "budget", matrixPreset: "budget" }), null);
+  assert.equal(lensPresetWiringNote({ preset: "", matrixPreset: "" }), null);
+  assert.equal(lensPresetWiringNote({ preset: "budget", matrixPreset: "" }), null);
+});
+
+test("CLI, mode=lens: warns when the matrix carries a preset the lens job was not given", () => {
+  const dir = mkdtempSync(join(tmpdir(), "preset-env-"));
+  const envFile = join(dir, "env");
+  writeFileSync(envFile, "");
+  const r = spawnSync(process.execPath, [join(ROOT, "scripts", "presets.mjs")], {
+    env: { PATH: process.env.PATH, ACTION_PATH: ROOT, GITHUB_ENV: envFile, PRESET: "", MATRIX_PRESET: "budget", MODE: "lens", LENS: "cold_read", MODEL: "z-ai/glm-5.2" },
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /::warning::.*matrix entry carries preset 'budget'/);
+  const cfgMode = spawnSync(process.execPath, [join(ROOT, "scripts", "presets.mjs")], {
+    env: { PATH: process.env.PATH, ACTION_PATH: ROOT, GITHUB_ENV: envFile, PRESET: "", MATRIX_PRESET: "budget", MODE: "config" },
+    encoding: "utf8",
+  });
+  assert.doesNotMatch(cfgMode.stdout, /::warning::/);
+});
+
+test("action.yml passes the matrix entry's preset to the resolve step", () => {
+  const y = readFileSync(join(ROOT, "action.yml"), "utf8");
+  const step = y.slice(y.indexOf("- name: Resolve the model preset"), y.indexOf("- name: Resolve the lens matrix"));
+  assert.match(step, /MATRIX_PRESET: \$\{\{ matrix\.preset \}\}/);
 });
 
 test("CLI, mode=lens: warns when the lens's model differs from the preset's, and still succeeds", () => {

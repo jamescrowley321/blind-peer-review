@@ -71,6 +71,8 @@ inputs:
       the `model` input (pass the matrix entry's model), because `model` has
       a non-empty default and the lens job cannot see a config-job override.
       The job warns when `model` differs from the preset's model for the lens.
+      It also warns when the matrix entry carries a preset this lens job was
+      not given.
       An unknown name fails the job.
     required: false
     default: ''
@@ -230,6 +232,9 @@ runs:
         MODE: ${{ inputs.mode }}
         LENS: ${{ inputs.lens }}
         MODEL: ${{ inputs.model }}
+        # mode=lens only: the config job's preset on this matrix entry (empty
+        # outside a matrix), to warn when the lens job was not given it.
+        MATRIX_PRESET: ${{ matrix.preset }}
       run: node "${{ github.action_path }}/scripts/presets.mjs"
 
     - name: Resolve the lens matrix

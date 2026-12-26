@@ -640,6 +640,8 @@ because `model` has a non-empty default, so "unset" and "set to the default"
 look the same. It also never sees a config-job override of `lens_models`. When
 `model` differs from the preset's model for that lens, the job prints a warning
 and runs `model`. If `model` has no routing entry, the floor check fails the job.
+If the matrix entry carries a preset but the lens job was not given `preset`,
+the job warns: without it the preset's floors don't apply in that lens.
 
 **What every shipped preset is tested for** (`scripts/presets.test.mjs`, offline):
 
@@ -737,9 +739,13 @@ current catalogue price. This document does not record `gpt-6.1-sol`'s price.
 **Local runs.** `--preset` (or `BPR_PRESET`; `--preset` wins) picks each
 lens's model. `--model` / `MODEL` overrides it for every lens, and the runner
 says so. `--preset` or `--model` with no value, or a blank `BPR_PRESET`, is
-an error. The preset's routing floors are not yet applied locally: pi runs in a
-private config (#228) whose floors come from `MODELS_CONFIG` only. Writing the
-preset's `models_config` into that config is #239.
+an error. The runner prints each lens's model. Locally, routing floors come
+from `MODELS_CONFIG` only; the preset's own `models_config` is not written into
+the private pi config (#228). Pass it, or your own, as `MODELS_CONFIG`. The
+floor is checked for every model a chosen lens runs, so one lens on an uncovered
+model stops the run before pi starts (unless `ALLOW_UNFLOORED_MODEL=true`). A
+model no lens uses is not checked. With no `MODELS_CONFIG` the runner says the
+requests carry no routing floor.
 
 **Format** (for #212 and new presets): `{ name, summary, default_model,
 lens_models: { <lens>: <slug> }, models_config, evidence: { <slug>: { results:

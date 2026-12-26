@@ -23,9 +23,13 @@
 // Trust. The PR's text (its body, its commit trailers) is written by the
 // author, so it is untrusted. It may only make the check STRICTER: a family it
 // names is added to the author's families, and nothing it says removes one or
-// turns an undeclared author into a known one. "Author-Model: human" in a PR
-// body therefore changes nothing. Only the trusted declaration can say
-// `human`. An undeclared author is `unknown`, which is never assumed
+// turns an undeclared author into a known one. The author's status comes from
+// the trusted declaration alone: an undeclared author stays `unknown` whatever
+// the PR says. Families the PR names still count against reviewers of those
+// families (same_family), but they never make a reviewer independent, so a
+// forged trailer naming another family cannot pick the reviewers.
+// "Author-Model: human" in a PR body changes nothing. Only the trusted
+// declaration can say `human`. An `unknown` author is never assumed
 // independent.
 //
 // Policy (family_policy / --family-policy / BPR_FAMILY_POLICY):
@@ -61,7 +65,10 @@ const POLICIES = Object.freeze(["off", "warn", "require"]);
 const DEFAULT_POLICY = "warn";
 const MIN_FAMILIES = 2;
 const STATUSES = Object.freeze(["independent", "same_family", "unverified"]);
-const AUTHOR_STATUSES = Object.freeze(["declared", "detected", "human", "unknown"]);
+// declared: the trusted declaration names families (or names human, and the
+// PR's provenance adds some). human: declared human, nothing detected.
+// unknown: not declared; may still carry families detected in the PR text.
+const AUTHOR_STATUSES = Object.freeze(["declared", "human", "unknown"]);
 
 /** Why a lens failed closed under `require`. Fixed sentences, safe to post. */
 const INDEPENDENCE_CLASSES = Object.freeze({
@@ -164,7 +171,7 @@ function parseAuthorDeclaration(raw, where = "author_model") {
 const WORDS = [
   [/\b(?:claude|anthropic)\b/i, "anthropic"],
   [/\b(?:gpt-?\d|chatgpt|openai|codex)/i, "openai"],
-  [/\b(?:gemini|gemma)\b/i, "google"],
+  [/\bgemini\b|\bgemma[- ]?\d/i, "google"],
   [/\b(?:glm-?\d|zhipu|z\.ai)/i, "zhipu"],
   [/\bdeepseek/i, "deepseek"],
   [/\bllama/i, "meta"],
@@ -173,8 +180,9 @@ const WORDS = [
   [/\b(?:grok|x\.ai)\b/i, "xai"],
   [/\b(?:kimi|moonshot)\b/i, "moonshot"],
   [/\bminimax\b/i, "minimax"],
-  // Tools that can run any family: an AI author of unknown family.
-  [/\b(?:copilot|cursor|devin|windsurf|aider)\b/i, UNKNOWN],
+  // Tools that can run any family: an AI author of unknown family. Names
+  // that are also common first names (Devin) are left out.
+  [/\b(?:copilot|cursor ?agent|windsurf|aider)\b/i, UNKNOWN],
 ];
 const SLUG_IN_TEXT = /\b[a-z0-9][a-z0-9.-]*\/[a-z0-9][a-z0-9._:-]*/gi;
 // Past this the text is cut: a cap on work, far above a PR body plus 250 commits.
@@ -196,7 +204,9 @@ function provenanceSections(text) {
   const out = [];
   for (let i = 0; i < lines.length; i++) {
     const h = lines[i].match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-    if (h && /provenance/i.test(h[2])) {
+    // "## AI provenance" or "## Provenance", not any heading that mentions it
+    // ("## Policy & Provenance lens changes").
+    if (h && /^[^A-Za-z0-9]*(?:ai[ -]?)?provenance\b/i.test(h[2])) {
       const level = h[1].length;
       const body = [h[2]];
       for (let j = i + 1; j < lines.length; j++) {
@@ -207,7 +217,7 @@ function provenanceSections(text) {
       out.push(body.join("\n"));
       continue;
     }
-    const label = lines[i].match(/^\s*(?:[-*]\s*)?(?:\*\*|__)?[^:\n]{0,40}provenance[^:\n]{0,20}:(?:\*\*|__)?\s*(.*)$/i);
+    const label = lines[i].match(/^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:ai[ -]?)?provenance(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.*)$/i);
     if (label) out.push(label[1]);
   }
   return out;
@@ -228,9 +238,13 @@ function detectAuthorFamilies(text) {
   }
   for (const m of t.matchAll(/^[ \t>*_-]*author[- ]model(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+)$/gim)) {
     for (const item of m[1].split(",").map((x) => x.trim().replace(/[`*_]/g, "")).filter(Boolean)) {
-      if (item.toLowerCase() === "human") continue;
       const lower = item.toLowerCase();
-      out.push(FAMILIES.includes(lower) ? lower : familyOf(item));
+      if (["human", "none", "n/a", "na", "-"].includes(lower)) continue;
+      if (FAMILIES.includes(lower)) { out.push(lower); continue; }
+      const id = familyOf(item);
+      // A display name ("Claude Opus 5.5") by its words; nothing recognisable is unknown.
+      const named = id === UNKNOWN ? familiesInText(item).filter((f) => f !== UNKNOWN) : [id];
+      out.push(...(named.length ? named : [UNKNOWN]));
     }
   }
   if (/generated (?:with|by) \[?claude code\b/i.test(t)) out.push("anthropic");
@@ -241,14 +255,16 @@ function detectAuthorFamilies(text) {
 /**
  * Who wrote the change.
  * @param {{declared?: string, untrustedText?: string}} o
- * @returns {{status: "declared"|"detected"|"human"|"unknown", families: string[], human: boolean,
+ * The status comes from the trusted declaration alone; detected families only
+ * widen `families`.
+ * @returns {{status: "declared"|"human"|"unknown", families: string[], human: boolean,
  *            declared: string[], detected: string[]}}
  */
 function resolveAuthor({ declared = "", untrustedText = "" } = {}) {
   const d = typeof declared === "object" && declared ? declared : parseAuthorDeclaration(declared);
   const detected = detectAuthorFamilies(untrustedText);
   const families = uniqSorted([...d.families, ...detected]);
-  const status = d.families.length ? "declared" : families.length ? "detected" : d.human ? "human" : "unknown";
+  const status = d.families.length || (d.human && families.length) ? "declared" : d.human ? "human" : "unknown";
   return { status, families, human: status === "human", declared: [...d.families], detected };
 }
 
@@ -273,7 +289,8 @@ function authorFromJson(raw) {
     if (!v || !AUTHOR_STATUSES.includes(v.status) || !Array.isArray(v.families)) throw new Error("shape");
     if (!v.families.every((f) => f === UNKNOWN || FAMILIES.includes(f))) throw new Error("family");
     const families = uniqSorted(v.families);
-    if ((v.status === "declared" || v.status === "detected") !== families.length > 0) throw new Error("status");
+    if (v.status === "declared" && !families.length) throw new Error("status");
+    if (v.status === "human" && families.length) throw new Error("status");
     return { status: v.status, families, human: v.status === "human", declared: [], detected: [] };
   } catch {
     return resolveAuthor({});
@@ -283,9 +300,12 @@ const authorToJson = (a) => JSON.stringify({ status: a.status, families: a.famil
 
 /** One line naming the author, for a report. */
 function describeAuthor(a) {
-  if (!a || a.status === "unknown") return "unknown (undeclared; not assumed independent)";
+  if (!a || a.status === "unknown") {
+    return "unknown (undeclared; not assumed independent)" +
+      (a?.families?.length ? `; the PR's provenance names ${a.families.join(", ")}, which counts only against reviewers of that family` : "");
+  }
   if (a.status === "human") return "human (declared)";
-  return `${a.families.join(", ")} (${a.status === "declared" ? "declared" : "detected from the PR's AI provenance"})`;
+  return `${a.families.join(", ")} (declared, with any family the PR's provenance adds)`;
 }
 
 const label = (model, reviewer) => (model ? model : `the ${reviewer || "reviewer"}'s default model`);
@@ -440,14 +460,14 @@ function localFamilySettings({ policyFlag = null, authorFlag = null, env = {}, u
   };
 }
 
-/** The commit messages on base..HEAD: untrusted provenance text, additive only. Empty on any error. */
+/** The commit messages on base..HEAD: untrusted provenance text, additive only. Null when git cannot read them. */
 function commitMessages(repo, base) {
-  if (!base || typeof base !== "string" || base.startsWith("-")) return "";
+  if (!base || typeof base !== "string" || base.startsWith("-")) return null;
   try {
     return require("node:child_process").execFileSync("git", ["-C", repo, "log", "--format=%B", `${base}..HEAD`, "--"], {
       encoding: "utf8", maxBuffer: MAX_TEXT, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"],
     });
-  } catch { return ""; }
+  } catch { return null; }
 }
 
 /**
@@ -468,6 +488,12 @@ function gateIndependence({ policy, author, expected, reviews }) {
     return { lens, model: m ? m.model : null, completed: m ? m.completed : true };
   });
   return { policy: p, author: a, coverage: coverage(lanes, a) };
+}
+
+/** Under require, the completed lanes that are not shown independent: the gate's backstop. */
+function notIndependent(ind) {
+  if (!ind || ind.policy !== "require") return [];
+  return ind.coverage.lanes.filter((l) => l.completed && l.status !== "independent");
 }
 
 /** One sentence for a gap, for a log line or a failure. */
@@ -499,6 +525,7 @@ async function run({ core, github, context, env }) {
     const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
     const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: prNumber, per_page: 100 });
     text = [pr.data?.body || "", ...commits.map((c) => c?.commit?.message || "")].join("\n\n");
+    if (commits.length >= 250) core.warning("the PR has 250 or more commits; GitHub lists only the first 250, so trailers on later commits were not read.");
   } catch (e) {
     // The PR text can only add families. Without it the check would be less
     // strict than it should be, so require fails closed; warn says so.
@@ -517,6 +544,6 @@ module.exports = {
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   authorFromJson, authorToJson, describeAuthor, addFamilies,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker, renderIndependence,
-  gateIndependence, gapMessage, localFamilySettings, commitMessages,
+  gateIndependence, gapMessage, notIndependent, localFamilySettings, commitMessages,
   run,
 };

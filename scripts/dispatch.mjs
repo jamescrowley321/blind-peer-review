@@ -472,7 +472,8 @@ const reaper = createReaper({ warn: (m) => console.error(`dispatch: warning: ${m
 // exit, failure or signal, after the reviewer processes are stopped (the
 // reaper's cleanups run last-in, first-out and after every child is gone).
 let childEnv = process.env;
-if (reviewer.reviewer === "pi") {
+// A require block runs no reviewer, so there is no chain to sandbox (#218).
+if (reviewer.reviewer === "pi" && !family.blocked) {
   try {
     // Every model of the chain is checked against the floors (#212).
     const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, chain.filter(Boolean), { floors }));
@@ -699,7 +700,9 @@ for (const line of ledgerLines(ledger.attempts())) console.log(line);
 if (independence) for (const line of renderIndependence(independence)) console.log(line);
 if (independence?.coverage.gap) console.error(`dispatch: warning: ${gapMessage(independence)} (reported, not enforced)`);
 console.log(`Verdict: ${verdict}`);
-console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family.`);
+console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). ` + (familySettings.policy === "off"
+  ? "Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family (family_policy off)."
+  : `Reviewer independence from the author: see the Model independence section above (family_policy ${familySettings.policy}).`));
 console.log(`Per-lens objects and combined review-summary.md in ${outDir}/`);
 process.exit(passed ? 0 : 1);
 

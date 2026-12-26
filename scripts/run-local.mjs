@@ -226,8 +226,18 @@ try {
 if (!diff.trim()) { console.log(`No changes vs ${base} — nothing to review.`); process.exit(0); }
 console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 // The commits' trailers are the change's own text: they can only add families.
-const author = familySettings.policy === "off" ? resolveAuthor({ declared: familySettings.declared })
-  : resolveAuthor({ declared: familySettings.declared, untrustedText: commitMessages(repo, base) });
+let commitText = "";
+if (familySettings.policy !== "off") {
+  commitText = commitMessages(repo, base);
+  if (commitText === null) {
+    // The trailers can only add families: without them, require could pass
+    // when it should not. Fail closed, as the CI author step does.
+    if (familySettings.policy === "require") { console.error(`error: family_policy require: could not read the commit messages on ${base}..HEAD`); process.exit(1); }
+    console.error(`warning: could not read the commit messages on ${base}..HEAD; the author is taken from --author-model alone`);
+    commitText = "";
+  }
+}
+const author = resolveAuthor({ declared: familySettings.declared, untrustedText: commitText });
 if (familySettings.policy !== "off") console.log(`Model independence: ${familySettings.policy} (${familySettings.sources.policy}); author ${describeAuthor(author)}`);
 
 // pi runs in the background now, several at once. On every way out (a signal

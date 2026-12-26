@@ -18,7 +18,7 @@ const { buildReport, renderReport, parseReview } = require(__dirname + "/finding
 const { headSha: resolveHeadSha } = require(__dirname + "/head-sha.cjs");
 const { combinedVerdict } = require(__dirname + "/reviewer-failure.cjs");
 const { readLedgerDir, lensKeysFor } = require(__dirname + "/attempt-ledger.cjs");
-const { gateIndependence, gapMessage } = require(__dirname + "/model-family.cjs");
+const { gateIndependence, gapMessage, notIndependent } = require(__dirname + "/model-family.cjs");
 
 async function run({ core, github, context, env }) {
   // Validated here, not assumed. action.yml always sets both, but a module that
@@ -133,6 +133,13 @@ async function run({ core, github, context, env }) {
   if (blocked.length > 0) {
     const names = blocked.map((r) => (r.body || "").trim().split("\n")[0].replace(/^##\s*/, "")).join(", ");
     core.setFailed(`${blocked.length} lens(es) requested changes or reported MUST FIX (${names}) — resolve MUST FIX findings before merge`);
+    return;
+  }
+  // Backstop under require: a completed review not shown independent (a lens
+  // job run with another policy, or a review with no marker) fails the gate.
+  const dependent = notIndependent(independence);
+  if (dependent.length) {
+    core.setFailed(`family_policy require: ${dependent.map((l) => `${l.lens} (${l.status === "same_family" ? "same family as the author" : "unverified"})`).join(", ")} — not reviewed independently of the author (${independence.coverage.lanes.length} lens(es) checked).`);
     return;
   }
   // A coverage gap is reported, never enforced: require is enforced per lens,

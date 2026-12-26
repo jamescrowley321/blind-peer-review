@@ -138,7 +138,7 @@ test("PR text can only make the check stricter, never relax it", () => {
   const b = resolveAuthor({ declared: "human", untrustedText: "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" });
   assert.deepEqual(b.families, ["anthropic"]);
   assert.equal(b.human, false);
-  assert.equal(b.status, "detected");
+  assert.equal(b.status, "declared");
   // Untrusted "human" alone does not make an undeclared author known.
   const c = resolveAuthor({ declared: "", untrustedText: "Author-Model: human" });
   assert.equal(c.status, "unknown");
@@ -147,15 +147,39 @@ test("PR text can only make the check stricter, never relax it", () => {
   const d = resolveAuthor({ declared: "human", untrustedText: "" });
   assert.equal(d.status, "human");
   assert.deepEqual(d.families, []);
-  // Trailers alone make the author known.
+  // Trailers alone never make the author known: they only widen its families.
   const e = resolveAuthor({ untrustedText: "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" });
-  assert.equal(e.status, "detected");
+  assert.equal(e.status, "unknown");
   assert.deepEqual(e.families, ["anthropic"]);
+  assert.equal(independenceOf("anthropic/claude-sonnet-5", e).status, "same_family");
+  assert.equal(independenceOf("google/gemini-3.8-flash", e).status, "unverified");
   // A family set is only ever a superset of the declared one.
   for (const text of ["", "Author-Model: human", "Co-authored-by: Codex <c@openai.com>", "## AI provenance\nGemini"]) {
     const r = resolveAuthor({ declared: "z-ai/glm-5.3", untrustedText: text });
     assert.ok(r.families.includes("zhipu"), text);
   }
+});
+
+test("a forged provenance line cannot pick the reviewers of an undeclared author (review of #259)", () => {
+  // A Claude-written PR drops its trailer and claims another family.
+  for (const text of ["Author-Model: google", "Co-authored-by: Gemini <x@google.com>", "Author-Model: google/gemini-3.8-flash"]) {
+    const author = resolveAuthor({ declared: "", untrustedText: text });
+    assert.equal(author.status, "unknown", text);
+    const r = applyFamilyPolicy(["anthropic/claude-sonnet-5"], author, { policy: "require" });
+    assert.deepEqual(r.run, [], text);
+    assert.equal(r.blocked.class, "family_unverified", text);
+    // The named family still counts against its own reviewers.
+    assert.equal(applyFamilyPolicy(["google/gemini-3.8-flash"], author, { policy: "require" }).blocked.class, "same_family", text);
+  }
+});
+
+test("provenance detection skips headings that only mention the word, human first names and placeholders", () => {
+  assert.deepEqual(detectAuthorFamilies("## Policy & Provenance lens changes\nTuned for gemini and cursor handling."), []);
+  assert.deepEqual(detectAuthorFamilies("Co-authored-by: Devin Smith <devin@example.com>\nCo-authored-by: Gemma Lee <g@example.com>"), []);
+  assert.deepEqual(detectAuthorFamilies("Author-Model: Claude Opus 5.5"), ["anthropic"]);
+  assert.deepEqual(detectAuthorFamilies("Author-Model: none\nAuthor-Model: n/a"), []);
+  assert.deepEqual(detectAuthorFamilies("Author-Model: Some Bot 9"), [UNKNOWN]);
+  assert.deepEqual(detectAuthorFamilies("### Provenance\n- gemma-4 assisted"), ["google"]);
 });
 
 test("independenceOf: same family, independent, or unverified", () => {
@@ -192,7 +216,7 @@ test("applyFamilyPolicy off and warn run the whole chain; warn says same family 
 });
 
 test("applyFamilyPolicy require skips same-family entries in favour of an independent one", () => {
-  const author = resolveAuthor({ untrustedText: "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" });
+  const author = resolveAuthor({ declared: "human", untrustedText: "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" });
   const r = applyFamilyPolicy(["anthropic/claude-sonnet-5", "acme/widget", "z-ai/glm-5.3", "google/gemini-3.8-flash"], author, { policy: "require" });
   assert.deepEqual(r.run, ["z-ai/glm-5.3", "google/gemini-3.8-flash"]);
   assert.deepEqual(r.skipped.map((s) => [s.model, s.status]), [["anthropic/claude-sonnet-5", "same_family"], ["acme/widget", "unverified"]]);
@@ -274,7 +298,7 @@ test("renderIndependence says same family as the author, and the coverage gap, i
   const md = renderIndependence({ policy: "warn", author, coverage: c }).join("\n");
   assert.match(md, /^## Model independence/m);
   assert.match(md, /Policy: `warn`/);
-  assert.match(md, /Author: anthropic \(declared\)/);
+  assert.match(md, /Author: anthropic \(declared/);
   assert.match(md, /Cold Read.*same family as the author/);
   assert.match(md, /\*\*Coverage gap\*\*: 1 independent reviewer family \(google\); at least 2 are needed \(reported, not enforced\)/);
   assert.match(md, /<!-- bpr-models:v1 author=anthropic reviewers=anthropic,google -->/);

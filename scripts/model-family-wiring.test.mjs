@@ -29,7 +29,8 @@ const authorJson = (o) => fam.authorToJson(fam.resolveAuthor(o));
 // ── CI lens job: the chain under the policy ──────────────────────────────────
 
 describe("the CI chain under family_policy", () => {
-  const anthropic = authorJson({ untrustedText: CLAUDE_TRAILER });
+  // A workflow that declares a human author; the PR's trailer adds anthropic.
+  const anthropic = authorJson({ declared: "human", untrustedText: CLAUDE_TRAILER });
 
   test("require skips the author's family and runs the next independent entry", () => {
     const r = applyCiFamilyPolicy(resolveCiChain({ model: "anthropic/claude-sonnet-5", models: '["anthropic/claude-sonnet-5","google/gemini-3.8-flash","z-ai/glm-5.3"]' }),
@@ -48,6 +49,11 @@ describe("the CI chain under family_policy", () => {
     // An undeclared author is never assumed independent.
     const unknown = applyCiFamilyPolicy(resolveCiChain({ model: "google/gemini-3.8-flash" }), { policy: "require", author: "" });
     assert.equal(unknown.blocked.class, "family_unverified");
+    // A forged trailer naming another family does not make the author known (review of #259).
+    const forged = applyCiFamilyPolicy(resolveCiChain({ model: "anthropic/claude-sonnet-5" }),
+      { policy: "require", author: authorJson({ untrustedText: "Co-authored-by: Gemini <x@google.com>" }) });
+    assert.equal(forged.blocked.class, "family_unverified");
+    assert.deepEqual(forged.attempted, []);
   });
 
   test("warn runs the whole chain and says same family as the author", () => {
@@ -137,7 +143,7 @@ describe("the posted lens review", () => {
   });
 
   test("the review carries the model marker, and says same family as the author under warn", async () => {
-    const { core, calls } = await post([okRecord("anthropic/claude-sonnet-5")], { CHAIN: "anthropic/claude-sonnet-5", LIMIT: "1", FAMILY_POLICY: "warn", AUTHOR: authorJson({ untrustedText: CLAUDE_TRAILER }) });
+    const { core, calls } = await post([okRecord("anthropic/claude-sonnet-5")], { CHAIN: "anthropic/claude-sonnet-5", LIMIT: "1", FAMILY_POLICY: "warn", AUTHOR: authorJson({ declared: "human", untrustedText: CLAUDE_TRAILER }) });
     assert.equal(core.failed, null);
     const body = calls.createReview[0].body;
     assert.match(body, /^<!-- bpr-model:v1 model=anthropic\/claude-sonnet-5 family=anthropic independence=same_family complete=true -->$/m);
@@ -147,7 +153,7 @@ describe("the posted lens review", () => {
   });
 
   test("an independent reviewer has the marker and no note", async () => {
-    const { calls } = await post([okRecord("google/gemini-3.8-flash")], { CHAIN: "google/gemini-3.8-flash", LIMIT: "1", FAMILY_POLICY: "warn", AUTHOR: authorJson({ untrustedText: CLAUDE_TRAILER }) });
+    const { calls } = await post([okRecord("google/gemini-3.8-flash")], { CHAIN: "google/gemini-3.8-flash", LIMIT: "1", FAMILY_POLICY: "warn", AUTHOR: authorJson({ declared: "human", untrustedText: CLAUDE_TRAILER }) });
     const body = calls.createReview[0].body;
     assert.match(body, /independence=independent/);
     assert.doesNotMatch(body, /same family as the author/);
@@ -169,7 +175,7 @@ async function driveGate(reviews, env) {
 }
 
 describe("the gate", () => {
-  const author = fam.resolveAuthor({ untrustedText: CLAUDE_TRAILER });
+  const author = fam.resolveAuthor({ declared: "human", untrustedText: CLAUDE_TRAILER });
   const AUTHOR = fam.authorToJson(author);
 
   test("records the families and reports a coverage gap under warn without failing", async () => {
@@ -180,6 +186,13 @@ describe("the gate", () => {
     assert.match(core.summaryText, /\*\*Coverage gap\*\*/);
     assert.match(core.summaryText, /<!-- bpr-models:v1 author=anthropic reviewers=anthropic,google -->/);
     assert.ok(core.warnings.some((w) => /coverage gap/i.test(w)));
+  });
+
+  test("under require, a completed review of the author's family, or with no marker, fails the gate (backstop)", async () => {
+    const same = await driveGate([bot("Cold Read", "anthropic/claude-sonnet-5", { author }), bot("Edge Cases", "z-ai/glm-5.3", { author })], { FAMILY_POLICY: "require", AUTHOR });
+    assert.match(same.failed || "", /require: Cold Read \(same family as the author\)/);
+    const unmarked = await driveGate([bot("Cold Read", null), bot("Edge Cases", "z-ai/glm-5.3", { author })], { FAMILY_POLICY: "require", AUTHOR });
+    assert.match(unmarked.failed || "", /Cold Read \(unverified\)/);
   });
 
   test("a coverage gap is reported under require too, never enforced; two independent families close it", async () => {
@@ -216,12 +229,15 @@ describe("the gate", () => {
 // ── the CI author step ───────────────────────────────────────────────────────
 
 describe("resolving the author in CI", () => {
-  test("trailers in the PR's commits and its provenance section make the author known", async () => {
+  test("trailers and the provenance section add families; without a declaration the author stays unknown", async () => {
     const core = fakeCore();
     const { github } = fakeGitHub({ body: "## AI provenance\nClaude Code, Claude Opus 5.5", commits: ["fix: x\n\n" + CLAUDE_TRAILER] });
     await fam.run({ core, github, context, env: { FAMILY_POLICY: "", AUTHOR_MODEL: "", PR_NUMBER: "7" } });
     assert.equal(core.outputs.policy, "warn");
-    assert.deepEqual(JSON.parse(core.outputs.author), { status: "detected", families: ["anthropic"] });
+    assert.deepEqual(JSON.parse(core.outputs.author), { status: "unknown", families: ["anthropic"] });
+    const declared = fakeCore();
+    await fam.run({ core: declared, github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.deepEqual(JSON.parse(declared.outputs.author), { status: "declared", families: ["anthropic"] });
   });
 
   test("a PR body claiming a human author cannot clear the trusted declaration", async () => {
@@ -359,7 +375,7 @@ function runLocal(t, { args, env = {}, message }) {
 describe("run-local.mjs", () => {
   test("require skips the author's family detected from the commit trailers", (t) => {
     const r = runLocal(t, { message: `feat: x\n\n${CLAUDE_TRAILER}`,
-      args: ["--lens", "security", "--family-policy", "require", "--model", "anthropic/claude-sonnet-5, google/gemini-3.8-flash"] });
+      args: ["--lens", "security", "--family-policy", "require", "--author-model", "human", "--model", "anthropic/claude-sonnet-5, google/gemini-3.8-flash"] });
     assert.deepEqual(r.calls, ["google/gemini-3.8-flash"], r.stdout + r.stderr);
     assert.match(r.stdout + r.stderr, /anthropic\/claude-sonnet-5 is the same family as the author \(anthropic\): skipped/);
   });
@@ -413,6 +429,8 @@ describe("dispatch.mjs", () => {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.deepEqual(r.calls, ["google/gemini-3.8-flash"]);
     assert.match(r.md, /## Model independence/);
+    assert.match(r.stderr, /anthropic\/claude-sonnet-5 is the same family as the author \(anthropic\): skipped \(family_policy require\)/);
+    assert.match(r.stderr, /warning: the repo config's "familyPolicy" is ignored/);
   });
 
   test("require with no independent entry fails closed", (t) => {
@@ -420,6 +438,11 @@ describe("dispatch.mjs", () => {
     assert.equal(r.status, 1);
     assert.deepEqual(r.calls, []);
     assert.match(r.stdout, /Tooling \(same_family\)/);
+    // Routing floors set: a blocked run starts no sandbox, so it still reports the class.
+    const floored = dispatch(t, ["--model", "anthropic/claude-sonnet-5"], { BPR_AUTHOR_MODEL: "claude-opus-5-5", BPR_FAMILY_POLICY: "require",
+      MODELS_CONFIG: JSON.stringify({ providers: { openrouter: { modelOverrides: { "google/gemini-3.8-flash": { compat: { openRouterRouting: { data_collection: "deny" } } } } } } }) });
+    assert.equal(floored.status, 1, floored.stdout + floored.stderr);
+    assert.match(floored.stdout, /Tooling \(same_family\)/);
   });
 });
 

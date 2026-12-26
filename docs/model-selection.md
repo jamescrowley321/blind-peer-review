@@ -956,11 +956,23 @@ version or size of the same family is the same family: `gemini-3.8-flash` and
 
 The PR's text is written by the author, so it is untrusted, and **it can only
 make the check stricter**. A family it names is added to the author's. Nothing
-it says removes a family. `Author-Model: human` in a PR body changes nothing.
-Only the trusted declaration can say `human`. Tools that can run any family
-(Copilot, Cursor and similar) add `unknown`. An author that is neither
-declared nor detected is **unknown**, and an unknown author is never assumed
-independent.
+it says removes a family, and **nothing it says makes an undeclared author
+known**. The author's status comes from the trusted declaration alone:
+
+- `declared`: the declaration names model ids or families, or names `human`
+  and the PR's provenance adds a family;
+- `human`: declared `human`, and nothing detected;
+- `unknown`: not declared. An unknown author is never assumed independent.
+  Families found in the PR still count against reviewers of those families
+  (`same_family`), but they never make a reviewer independent. A forged
+  `Co-Authored-By: Gemini` on a PR Claude wrote cannot make a Claude reviewer
+  count as independent.
+
+`Author-Model: human` in a PR body changes nothing. Only the trusted
+declaration can say `human`. Tools that can run any family (Copilot, Cursor
+Agent, Windsurf, Aider) add `unknown`. A provenance heading must be
+`## AI provenance` or `## Provenance`. A heading that only mentions the word
+does not count.
 
 **Policy.** `family_policy` (locally `--family-policy` / `BPR_FAMILY_POLICY` /
 the user config's `familyPolicy`):
@@ -969,11 +981,10 @@ the user config's `familyPolicy`):
 |---|---|---|
 | `off` | runs its chain as configured | nothing |
 | `warn` (default) | runs its chain as configured. A review by the author's family says "same family as the author" | a **Model independence** section: the author, each lens's model, family and status, and the coverage line |
-| `require` | **skips** every chain entry (#239, #252) that is the author's family or whose independence cannot be shown, and runs the next entry that is independent. With no such entry, the lens **fails closed** with class `same_family` or `family_unverified` and calls no model | as `warn`. A failed-closed lens is missing, so the gate fails |
+| `require` | **skips** every chain entry (#239, #252) that is the author's family or whose independence cannot be shown, and runs the next entry that is independent. With no such entry, the lens **fails closed** with class `same_family` or `family_unverified` and calls no model | as `warn`. A failed-closed lens is missing, so the gate fails. As a backstop, the gate also fails on any completed review that is not shown independent, for example from a lens job given another policy, or a review with no marker |
 
 A chain entry is *independent* when its family is known, is not one of the
-author's families, and the author is known (declared, detected, or declared
-`human`). Under `require`, an undeclared author therefore fails every lens
+author's families, and the author is known (`declared` or `human`). Under `require`, an undeclared author therefore fails every lens
 closed (`family_unverified`). Declare the author in the workflow, or use
 `warn`.
 

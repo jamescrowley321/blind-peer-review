@@ -240,8 +240,9 @@ inputs:
       enforced). require: as warn, and a chain entry of the author's family
       (or one whose family is unknown) is skipped in favour of the next entry
       that is independent; a chain with none fails the lens closed
-      (same_family / family_unverified). Pass the same value to every lens
-      job and the gate.
+      (same_family / family_unverified), and the gate fails on any completed
+      review not shown independent. Pass the same value to every lens job
+      and the gate.
       A workflow setting, like every input: never derive it from PR content.
       See docs/model-selection.md, "Model-family independence".
     required: false
@@ -254,8 +255,11 @@ inputs:
       provenance (Co-Authored-By trailers on its commits, the body's
       provenance section, an `Author-Model:` line) is read too, but it can
       only ADD families to the author: it never removes one, and it never
-      makes an undeclared author known as human. An author that is neither
-      declared nor detected is `unknown`, which is never assumed independent.
+      makes an undeclared author known. An undeclared author is `unknown`
+      whatever the PR says: families the PR names still mark reviewers of
+      those families as same-family, but no reviewer is assumed independent
+      of an unknown author, so under require every lens fails closed
+      (family_unverified) until the workflow declares the author.
     required: false
     default: ''
   preflight_timeout_seconds:
@@ -778,8 +782,9 @@ runs:
         EXPECTED: ${{ steps.ctx.outputs.expected }}
         PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         LEDGER_DIR: ${{ runner.temp }}/bpr-attempt-ledger
-        # Model-family independence (#218): the coverage section and marker;
-        # under require a coverage gap fails the gate.
+        # Model-family independence (#218): the coverage section and marker
+        # (a gap is reported, never enforced); under require, a completed
+        # review not shown independent of the author fails the gate.
         FAMILY_POLICY: ${{ steps.family.outputs.policy }}
         AUTHOR: ${{ steps.family.outputs.author }}
       with:

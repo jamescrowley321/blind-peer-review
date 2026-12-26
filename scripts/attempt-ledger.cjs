@@ -331,6 +331,38 @@ function lensKeysFor(names) {
   return map;
 }
 
+// ── CI fallback-chain records (#240) ──
+// Each "Validate lens output (N)" step writes <CHAIN_DIR>/attempt-N.json: the
+// attempt's class, its validated review (when valid), carried MUST FIX
+// findings, and the inputs for its ledger row. They stay on the runner, under
+// runner.temp; only the ledger's allowlisted rows are uploaded.
+const CHAIN_FILE = /^attempt-([1-9])\.json$/;
+
+function writeChainAttempt(dir, record) {
+  if (!Number.isSafeInteger(record?.attempt) || record.attempt < 1 || record.attempt > 9) throw new Error("a chain record needs an attempt number 1..9");
+  writeOutput(path.join(dir, `attempt-${record.attempt}.json`), JSON.stringify(record) + "\n");
+}
+
+/** The chain records in a directory, in attempt order. Unreadable files are skipped. */
+function readChainAttempts(dir) {
+  const out = [];
+  if (!dir) return out;
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return out; }
+  for (const name of names) {
+    const m = name.match(CHAIN_FILE);
+    if (!m) continue;
+    try {
+      const file = path.join(dir, name);
+      const st = fs.lstatSync(file);
+      if (!st.isFile() || st.size > MAX_SESSION_BYTES) continue;
+      const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (rec && rec.attempt === Number(m[1])) out.push(rec);
+    } catch { /* skipped */ }
+  }
+  return out.sort((a, b) => a.attempt - b.attempt);
+}
+
 /**
  * CI lens job step (action.yml "Record attempt ledger"). Writes
  * <LEDGER_DIR>/<lens>.json for the gate and a collapsed table to this job's
@@ -340,8 +372,18 @@ async function run({ core, env }) {
   try {
     const lens = KEY.test(env.LENS_KEY || "") ? env.LENS_KEY : null;
     if (!lens) { core.warning("attempt ledger: no valid LENS_KEY; nothing recorded"); return; }
+    const ledger = createLedger();
+    const records = readChainAttempts(env.CHAIN_DIR);
+    // One row per attempt the chain made (#240), in order; a job with no
+    // chain records (an older caller, or a step that failed before the first
+    // attempt) records the single attempt as before.
+    for (const r of records) {
+      const l = r.ledger || {};
+      ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: l.requestedModel ?? r.model,
+        usage: l.usage, elapsedMs: l.elapsedMs, outcome: l.outcome ?? r.class });
+    }
     let text = "";
-    if (env.SESSION_JSONL_PATH) {
+    if (!records.length && env.SESSION_JSONL_PATH) {
       try {
         const st = fs.lstatSync(env.SESSION_JSONL_PATH);
         if (st.isFile() && st.size <= MAX_SESSION_BYTES) text = fs.readFileSync(env.SESSION_JSONL_PATH, "utf8");
@@ -357,9 +399,10 @@ async function run({ core, env }) {
     // Blank when pi's step did not run or did not report it: unknown, not 0.
     const raw = String(env.DURATION_SECONDS ?? "").trim();
     const seconds = raw ? Number(raw) : NaN;
-    const ledger = createLedger();
-    ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: env.MODEL, usage,
-      elapsedMs: Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined, outcome });
+    if (!records.length) {
+      ledger.record({ lens, lensName: env.LENS_NAME, reviewer: "pi", requestedModel: env.MODEL, usage,
+        elapsedMs: Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined, outcome });
+    }
     const headSha = SHA.test(env.HEAD_SHA || "") ? env.HEAD_SHA : null;
     const attempts = ledger.attempts();
     if (env.LEDGER_DIR) writeOutput(path.join(env.LEDGER_DIR, `${lens}.json`), JSON.stringify({ version: LEDGER_VERSION, headSha, attempts }, null, 2) + "\n");
@@ -374,4 +417,5 @@ module.exports = {
   LEDGER_VERSION, OUTCOMES, COST_SOURCES,
   usageFromPiSession, outcomeFromPiSession, readPiSessionDir, privateSessionDir, removeSessionDir,
   normalizeAttempt, createLedger, summarizeLedger, ledgerLines, readLedgerDir, lensKeysFor, run,
+  writeChainAttempt, readChainAttempts,
 };

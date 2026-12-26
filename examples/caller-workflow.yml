@@ -134,6 +134,10 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           api_key: ${{ secrets.OPENROUTER_API_KEY }}
           model: ${{ matrix.model }}
+          # The entry's fallback chain (#240), when lens_models or default_model
+          # names one: the job falls back along it, up to 3 attempts, and posts
+          # only the final review. `null` for an entry with no chain.
+          models: ${{ toJSON(matrix.models) }}
           # The config job's preset, carried on each matrix entry (empty if none).
           preset: ${{ matrix.preset }}
           # Privacy floor on the request: route only to endpoints that do not

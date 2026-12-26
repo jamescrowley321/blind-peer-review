@@ -5,8 +5,10 @@
 #                 agent emits findings as JSON (its final message); the action
 #                 parses it, renders the `## <Lens>` review body, and posts the
 #                 PR review DETERMINISTICALLY via Octokit (the agent never calls
-#                 the GitHub write API). No automatic retry — a flaky/empty model
-#                 output fails THIS lens job so a human re-runs it.
+#                 the GitHub write API). With a fallback chain (`models`) a
+#                 failed attempt moves to the next model, at most 3; without
+#                 one, or once the chain is spent, a flaky/empty model output
+#                 fails THIS lens job so a human re-runs it.
 #   mode: gate  — aggregate the lens reviews on the head commit and fail closed
 #                 (blocking merge) if any lens requested changes or is missing.
 #
@@ -47,10 +49,11 @@ inputs:
     description: |
       mode=config: optional per-lens model, `<lens> = <model>` ONE PER LINE.
       A model may be an ordered fallback chain, `<lens> = <model>, <model>` (at
-      most 5; #212). The matrix entry's `model` is the chain's first model, which
-      is what the lens job runs in CI today; `models` carries the whole chain,
-      and local reviews (scripts/run-local.mjs, scripts/dispatch.mjs) fall back
-      along it. See docs/model-selection.md, "Fallback chains".
+      most 5; #212). The matrix entry's `model` is the chain's first model and
+      `models` carries the whole chain. Pass both to mode=lens and the lens job
+      falls back along the chain (up to 3 attempts, #240), as the local reviews
+      (scripts/run-local.mjs, scripts/dispatch.mjs) do. See
+      docs/model-selection.md, "Fallback chains".
       Lenses are not the same kind of work — a policy lens checking a checkbox
       does not need the model a red-team lens needs — and the review job's matrix
       already carries a model per entry, so each lens can run on its own. Any lens
@@ -112,6 +115,22 @@ inputs:
     description: "Model id for the provider. Default is google/gemini-3.8-flash — chosen by measurement, not impression: it is the only model of eleven to score zero violations, at 0% false positives on every lens, 100% JSON validity and 100% verdict stability (docs/model-selection.md §5). It replaces google/gemini-2.5-pro, whose 50% cold_read false-positive rate reproduced in every round at both ceilings — a training cutoff predating 2026 makes it read current dates and identifiers in a diff as fabricated, and it has issued a MUST FIX against a real CVE on that basis. It is also half the cost per push. Override to any model both pi's catalog and your provider account serve, and pair with models_config to enforce routing floors; see docs/model-selection.md for how to measure a candidate before adopting it, and docs/evals.md for the process."
     required: false
     default: 'google/gemini-3.8-flash'
+  models:
+    description: |
+      mode=lens: this lens's fallback chain (#240) — the matrix entry's `models`,
+      passed as `toJSON(matrix.models)` (see examples/caller-workflow.yml), or a
+      comma-separated list of model slugs. Empty, or `null` for an entry with no
+      chain, runs `model` alone. When set, the job tries the chain in order: a
+      provider error, timeout, rate limit, invalid output or unclassified failure
+      moves to the next model; a quota or auth failure stops the chain; the
+      first valid review is posted, and only it. Every attempt is a row in the
+      attempt ledger. See docs/model-selection.md, "Fallback chains".
+    required: false
+    default: ''
+  max_attempts:
+    description: "mode=lens: the most attempts the fallback chain makes, 1 to 3 (a CI lens job unrolls three). Empty means 3. A chain longer than this tries its first max_attempts models."
+    required: false
+    default: ''
   models_config:
     description: |
       Optional JSON for pi's `~/.pi/agent/models.json`, written before the lens runs
@@ -333,6 +352,21 @@ runs:
         SUBMIT_TOOL: ${{ inputs.submit_findings_tool }}
       run: node "${{ github.action_path }}/scripts/compose-prompt.cjs"
 
+    # ── Fallback chain (#240): the models this lens job may try, in order,
+    #    from `models` (the matrix entry's chain) or else `model`. Every entry
+    #    passes the chain's slug allowlist (scripts/lens-chain.mjs) here, and
+    #    every later step takes its model from this step's outputs, never from
+    #    an input or matrix value interpolated into a script. ──
+    - name: Resolve the fallback chain
+      id: chain
+      if: inputs.mode == 'lens'
+      shell: bash
+      env:
+        MODEL: ${{ inputs.model }}
+        MODELS: ${{ inputs.models }}
+        MAX_ATTEMPTS: ${{ inputs.max_attempts }}
+      run: node "${{ github.action_path }}/scripts/ci-chain.mjs" resolve
+
     # ── Write pi's models.json so per-model OpenRouter routing guardrails (ZDR,
     #    price-sort, precision, maker-ignore) are enforced on the provider request,
     #    not just at the account level. Validation + filesystem logic lives in
@@ -354,69 +388,206 @@ runs:
         # The routing overrides are keyed by model id, so the step needs to know
         # which model this lens actually runs to tell whether they apply at all.
         MODEL: ${{ inputs.model }}
+        # Every model the fallback chain may run (#240), from the chain step's
+        # validated output: each one is checked against the floors, once, before
+        # any attempt. models.json is written once and covers them all.
+        CHAIN: ${{ steps.chain.outputs.chain }}
         # Opt out of the hard failure when a compliance floor applies to no model
         # this lens runs. Explicit, and spelled in the caller workflow where a
         # reviewer sees it.
         ALLOW_UNFLOORED_MODEL: ${{ inputs.allow_unfloored_model }}
       run: node "${{ github.action_path }}/scripts/models-config.mjs"
 
-    # One minimal provider call before the agent spends anything. Out of credit,
-    # a revoked key or an unavailable model id all produce the same symptom
-    # otherwise — an empty agent response and "re-run this job to retry", advice
-    # that cannot work for any of them. The key is already in scope for this job,
-    # so this adds no exposure; it turns a two-minute misleading failure into a
-    # two-second accurate one, on all eight lenses at once.
-    - name: Check the provider can be reached
-      if: inputs.mode == 'lens'
+    # ── Attempts (#240). shaftoe/pi-coding-agent-action is a SHA-pinned `uses:`
+    #    step, and a composite action cannot loop over one, so the chain is
+    #    unrolled: three copies of {provider check, agent, validate}. Attempt N+1
+    #    runs only when attempt N's validate step says `advance == 'true'`: its
+    #    class is one that moves the chain on (provider_error, timeout,
+    #    rate_limit, invalid_output, unknown) and attempts remain. A valid
+    #    review, quota or auth stops it. The validate steps post nothing; "Post
+    #    the lens review" posts the final outcome once. Each attempt has its own
+    #    findings file, so one attempt's review can never be read as another's.
+    #    The agent step is continue-on-error: a failed attempt is judged by its
+    #    validate step, and the post step fails the job if the chain ends
+    #    without a review. ──
+    #
+    #    The provider check is one minimal call before the agent spends
+    #    anything. Out of credit, a revoked key or an unavailable model id all
+    #    produce the same symptom otherwise — an empty agent response. In a
+    #    chain a 402/401/403 stops it (quota/auth: every model fails the same
+    #    way) and a 404 moves to the next model. The key is already in scope
+    #    for this job, so this adds no exposure.
+    - name: Check the provider can be reached (attempt 1)
+      id: probe_1
+      if: inputs.mode == 'lens' && steps.chain.outputs.model_1 != ''
       shell: bash
       env:
         OPENROUTER_API_KEY: ${{ inputs.api_key }}
-        LENS_MODEL: ${{ inputs.model }}
+        LENS_MODEL: ${{ steps.chain.outputs.model_1 }}
+        PROBE_CHAIN: 'true'
       run: node "${{ github.action_path }}/scripts/provider-check.mjs"
 
-    - name: Run adversarial lens
-      id: pi
-      if: inputs.mode == 'lens'
+    - name: Run adversarial lens (attempt 1)
+      id: pi_1
+      if: inputs.mode == 'lens' && steps.probe_1.outputs.run == 'true'
+      continue-on-error: true
       uses: shaftoe/pi-coding-agent-action@f7496a9aea9798c5d52d39096d98d5c5b16559b3 # v2.30.0
       with:
         github_token: ${{ inputs.github_token }}
         provider: ${{ inputs.provider }}
-        model: ${{ inputs.model }}
+        model: ${{ steps.chain.outputs.model_1 }}
         token: ${{ inputs.api_key }}
         thinking_level: ${{ inputs.thinking_level }}
-        # The VALIDATED caps from the compose step, not the raw inputs: the
-        # prompt states these numbers as fact, so the tool must be given the
-        # same ones. See the compose step for the floor and why it exists.
         diff_max_lines: ${{ env.EFFECTIVE_MAX_LINES }}
         diff_max_bytes: ${{ env.EFFECTIVE_MAX_BYTES }}
         diff_ignore_patterns: ${{ inputs.diff_ignore_patterns }}
         loaded_tools: ${{ env.EFFECTIVE_LOADED_TOOLS }}
         extensions: ${{ inputs.submit_findings_tool == 'true' && format('{0}/extensions/submit-findings.ts', github.action_path) || '' }}
         export_session_html: true
-        # The session JSONL is read by "Record attempt ledger" for the served
-        # model and cost (#213). It stays on the runner: only the ledger's
-        # allowlisted fields are uploaded.
         export_session_jsonl: true
         prompt: ${{ env.COMPOSED_PROMPT }}
       env:
-        # Where submit_findings writes the review. Set from runner.temp by this
-        # action and never from pull request content, so the tool has no
-        # attacker-reachable write target. One file, one job, one runner.
-        ADVERSARIAL_FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings.json
+        ADVERSARIAL_FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-1.json
 
-    # ── Parse the agent's findings, render the `## <Lens>` review body, and POST
-    #    it via Octokit. The agent never touches the GitHub write API.
+    - name: Validate lens output (attempt 1)
+      id: validate_1
+      if: inputs.mode == 'lens' && !cancelled() && steps.probe_1.outcome == 'success'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ATTEMPT: '1'
+        LIMIT: ${{ steps.chain.outputs.limit }}
+        MODEL: ${{ steps.chain.outputs.model_1 }}
+        PROBE_CLASS: ${{ steps.probe_1.outputs.class }}
+        PI_OUTCOME: ${{ steps.pi_1.outcome }}
+        LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
+        LENS_HEADING: ${{ env.LENS_HEADING }}
+        AGENT_RESPONSE: ${{ steps.pi_1.outputs.response }}
+        AGENT_SUCCESS: ${{ steps.pi_1.outputs.success }}
+        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-1.json
+        SESSION_JSONL_PATH: ${{ steps.pi_1.outputs.session_jsonl_path }}
+        DURATION_SECONDS: ${{ steps.pi_1.outputs.duration_seconds }}
+        CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+      run: node "${{ github.action_path }}/scripts/ci-chain.mjs" validate
+
+    - name: Check the provider can be reached (attempt 2)
+      id: probe_2
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_1.outputs.advance == 'true'
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.api_key }}
+        LENS_MODEL: ${{ steps.chain.outputs.model_2 }}
+        PROBE_CHAIN: 'true'
+      run: node "${{ github.action_path }}/scripts/provider-check.mjs"
+
+    - name: Run adversarial lens (attempt 2)
+      id: pi_2
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_1.outputs.advance == 'true' && steps.probe_2.outputs.run == 'true'
+      continue-on-error: true
+      uses: shaftoe/pi-coding-agent-action@f7496a9aea9798c5d52d39096d98d5c5b16559b3 # v2.30.0
+      with:
+        github_token: ${{ inputs.github_token }}
+        provider: ${{ inputs.provider }}
+        model: ${{ steps.chain.outputs.model_2 }}
+        token: ${{ inputs.api_key }}
+        thinking_level: ${{ inputs.thinking_level }}
+        diff_max_lines: ${{ env.EFFECTIVE_MAX_LINES }}
+        diff_max_bytes: ${{ env.EFFECTIVE_MAX_BYTES }}
+        diff_ignore_patterns: ${{ inputs.diff_ignore_patterns }}
+        loaded_tools: ${{ env.EFFECTIVE_LOADED_TOOLS }}
+        extensions: ${{ inputs.submit_findings_tool == 'true' && format('{0}/extensions/submit-findings.ts', github.action_path) || '' }}
+        export_session_html: true
+        export_session_jsonl: true
+        prompt: ${{ env.COMPOSED_PROMPT }}
+      env:
+        ADVERSARIAL_FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-2.json
+
+    - name: Validate lens output (attempt 2)
+      id: validate_2
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_1.outputs.advance == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ATTEMPT: '2'
+        LIMIT: ${{ steps.chain.outputs.limit }}
+        MODEL: ${{ steps.chain.outputs.model_2 }}
+        PROBE_CLASS: ${{ steps.probe_2.outputs.class }}
+        PI_OUTCOME: ${{ steps.pi_2.outcome }}
+        LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
+        LENS_HEADING: ${{ env.LENS_HEADING }}
+        AGENT_RESPONSE: ${{ steps.pi_2.outputs.response }}
+        AGENT_SUCCESS: ${{ steps.pi_2.outputs.success }}
+        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-2.json
+        SESSION_JSONL_PATH: ${{ steps.pi_2.outputs.session_jsonl_path }}
+        DURATION_SECONDS: ${{ steps.pi_2.outputs.duration_seconds }}
+        CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+      run: node "${{ github.action_path }}/scripts/ci-chain.mjs" validate
+
+    - name: Check the provider can be reached (attempt 3)
+      id: probe_3
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_2.outputs.advance == 'true'
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.api_key }}
+        LENS_MODEL: ${{ steps.chain.outputs.model_3 }}
+        PROBE_CHAIN: 'true'
+      run: node "${{ github.action_path }}/scripts/provider-check.mjs"
+
+    - name: Run adversarial lens (attempt 3)
+      id: pi_3
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_2.outputs.advance == 'true' && steps.probe_3.outputs.run == 'true'
+      continue-on-error: true
+      uses: shaftoe/pi-coding-agent-action@f7496a9aea9798c5d52d39096d98d5c5b16559b3 # v2.30.0
+      with:
+        github_token: ${{ inputs.github_token }}
+        provider: ${{ inputs.provider }}
+        model: ${{ steps.chain.outputs.model_3 }}
+        token: ${{ inputs.api_key }}
+        thinking_level: ${{ inputs.thinking_level }}
+        diff_max_lines: ${{ env.EFFECTIVE_MAX_LINES }}
+        diff_max_bytes: ${{ env.EFFECTIVE_MAX_BYTES }}
+        diff_ignore_patterns: ${{ inputs.diff_ignore_patterns }}
+        loaded_tools: ${{ env.EFFECTIVE_LOADED_TOOLS }}
+        extensions: ${{ inputs.submit_findings_tool == 'true' && format('{0}/extensions/submit-findings.ts', github.action_path) || '' }}
+        export_session_html: true
+        export_session_jsonl: true
+        prompt: ${{ env.COMPOSED_PROMPT }}
+      env:
+        ADVERSARIAL_FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-3.json
+
+    - name: Validate lens output (attempt 3)
+      id: validate_3
+      if: inputs.mode == 'lens' && !cancelled() && steps.validate_2.outputs.advance == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ATTEMPT: '3'
+        LIMIT: ${{ steps.chain.outputs.limit }}
+        MODEL: ${{ steps.chain.outputs.model_3 }}
+        PROBE_CLASS: ${{ steps.probe_3.outputs.class }}
+        PI_OUTCOME: ${{ steps.pi_3.outcome }}
+        LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
+        LENS_HEADING: ${{ env.LENS_HEADING }}
+        AGENT_RESPONSE: ${{ steps.pi_3.outputs.response }}
+        AGENT_SUCCESS: ${{ steps.pi_3.outputs.success }}
+        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings-3.json
+        SESSION_JSONL_PATH: ${{ steps.pi_3.outputs.session_jsonl_path }}
+        DURATION_SECONDS: ${{ steps.pi_3.outputs.duration_seconds }}
+        CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+      run: node "${{ github.action_path }}/scripts/ci-chain.mjs" validate
+
+    # ── Post the lens review: ONE review, for the chain's final outcome. The
+    #    validate steps judged each attempt; this replays their records through
+    #    the local runners' chain rules (scripts/lens-chain.mjs runLensChain and
+    #    lensOutcome, via scripts/ci-chain.mjs), renders the `## <Lens>` body
+    #    and posts it via Octokit. The agent never touches the GitHub write API.
     #
-    #    Two channels, in order. The lens normally delivers its review by calling
-    #    `submit_findings`, whose arguments the provider validated against the
-    #    schema before the call was made — so that file cannot contain prose.
-    #    Failing that, the review is read out of the agent's final message
-    #    (steps.pi.outputs.response), which is the older contract and the one an
-    #    unconstrained model can and does get wrong.
-    #
-    #    This step is deterministic: a flaky/empty model output fails THIS lens
-    #    job loudly (attributably) so a human re-runs it. No automatic retry. ──
-    - name: Parse findings + post review
+    #    The review is read from the file `submit_findings` wrote (arguments the
+    #    provider validated against the schema), else from the agent's final
+    #    message. A MUST FIX inside the change from a failed attempt is carried:
+    #    a later PASS cannot clear it. A chain with no valid review and nothing
+    #    carried fails THIS lens job loudly, naming each attempt. ──
+    - name: Post the lens review
       id: post
       if: always() && inputs.mode == 'lens'
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -424,30 +595,32 @@ runs:
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
         LENS_HEADING: ${{ env.LENS_HEADING }}
         PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
-        AGENT_RESPONSE: ${{ steps.pi.outputs.response }}
-        AGENT_SUCCESS: ${{ steps.pi.outputs.success }}
+        CHAIN: ${{ steps.chain.outputs.chain }}
+        LIMIT: ${{ steps.chain.outputs.limit }}
+        CHAIN_DIR: ${{ runner.temp }}/bpr-chain
         DISMISS_SUPERSEDED: ${{ inputs.dismiss_superseded }}
         CLEANUP_AGENT_COMMENTS: ${{ inputs.cleanup_agent_comments }}
-        FINDINGS_PATH: ${{ runner.temp }}/adversarial-findings.json
       with:
         script: |
-          const { run } = require("${{ github.action_path }}/scripts/parse-and-post.cjs");
-          await run({ core, github, context, env: process.env });
+          const { runChainPost } = require("${{ github.action_path }}/scripts/parse-and-post.cjs");
+          await runChainPost({ core, github, context, env: process.env });
 
     # ── Attempt ledger (#213): requested vs served model, elapsed, cost and
-    #    outcome for this lens, from the pi session. Writes the lens job's
-    #    summary and one JSON file the gate reads to say why a lens failed.
-    #    Display only, and never fails the job. ──
+    #    outcome for EVERY attempt of this lens's chain (#240), from each
+    #    attempt's pi session. Writes the lens job's summary and one JSON file
+    #    the gate reads to say why a lens failed or fell back. Display only,
+    #    and never fails the job. ──
     - name: Record attempt ledger
       if: always() && inputs.mode == 'lens'
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         LENS_KEY: ${{ inputs.lens }}
         LENS_NAME: ${{ steps.ctx.outputs.lens_name }}
-        MODEL: ${{ inputs.model }}
-        SESSION_JSONL_PATH: ${{ steps.pi.outputs.session_jsonl_path }}
-        DURATION_SECONDS: ${{ steps.pi.outputs.duration_seconds }}
-        PI_OUTCOME: ${{ steps.pi.outcome }}
+        MODEL: ${{ steps.chain.outputs.model_1 }}
+        CHAIN_DIR: ${{ runner.temp }}/bpr-chain
+        SESSION_JSONL_PATH: ${{ steps.pi_1.outputs.session_jsonl_path }}
+        DURATION_SECONDS: ${{ steps.pi_1.outputs.duration_seconds }}
+        PI_OUTCOME: ${{ steps.pi_1.outcome }}
         POST_OUTCOME: ${{ steps.post.outcome }}
         HEAD_SHA: ${{ steps.head.outputs.sha }}
         LEDGER_DIR: ${{ runner.temp }}/bpr-attempt-ledger
@@ -467,11 +640,14 @@ runs:
         retention-days: 30
 
     - name: Upload review session
-      if: always() && inputs.mode == 'lens' && steps.pi.outputs.session_html_path
+      if: always() && inputs.mode == 'lens' && (steps.pi_1.outputs.session_html_path || steps.pi_2.outputs.session_html_path || steps.pi_3.outputs.session_html_path)
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: pi-review-session-${{ inputs.lens }}
-        path: ${{ steps.pi.outputs.session_html_path }}
+        path: |
+          ${{ steps.pi_1.outputs.session_html_path }}
+          ${{ steps.pi_2.outputs.session_html_path }}
+          ${{ steps.pi_3.outputs.session_html_path }}
         retention-days: 30
 
     # ── Merge gate (mode=gate): adjudicate the lenses on the head commit, fail closed. ──

@@ -344,19 +344,25 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     else console.log(`No models_config supplied; no ${p} to remove.`);
     if (action === "wrote") {
       const config = validateModelsConfig(raw);
-      const model = process.env.MODEL;
-      // A dropped compliance floor fails the step; a merely-inapplicable override
-      // set stays a warning. Opt-out is explicit and has to be spelled in the
-      // caller workflow, where it is reviewable, not inferred from the config.
-      if (process.env.ALLOW_UNFLOORED_MODEL !== "true") {
-        const gap = complianceFloorGap(config, model);
-        if (gap) {
-          console.log(`::error::${gap}`);
-          process.exit(1);
+      // CHAIN: every model this lens job's fallback chain may run (#240),
+      // comma-separated, from the "Resolve the fallback chain" step. Each
+      // entry gets the same floor check as a single MODEL.
+      const chain = String(process.env.CHAIN || "").split(",").map((m) => m.trim()).filter(Boolean);
+      const models = chain.length ? chain : [process.env.MODEL];
+      for (const model of models) {
+        // A dropped compliance floor fails the step; a merely-inapplicable override
+        // set stays a warning. Opt-out is explicit and has to be spelled in the
+        // caller workflow, where it is reviewable, not inferred from the config.
+        if (process.env.ALLOW_UNFLOORED_MODEL !== "true") {
+          const gap = complianceFloorGap(config, model);
+          if (gap) {
+            console.log(`::error::${gap}`);
+            process.exit(1);
+          }
         }
+        const warning = modelKeyMismatch(config, model);
+        if (warning) console.log(`::warning::${warning}`);
       }
-      const warning = modelKeyMismatch(config, model);
-      if (warning) console.log(`::warning::${warning}`);
     }
   } catch (e) {
     console.log(`::error::${e.message}`);

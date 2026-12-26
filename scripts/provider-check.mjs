@@ -111,8 +111,46 @@ export async function probe({ model, key, fetchImpl = fetch, timeoutMs = 20_000 
   }
 }
 
+/**
+ * A probe result as an attempt of a fallback chain (#240): the reviewer-failure
+ * class, and whether the agent should run. A fatal 402/401/403 would fail the
+ * same way on every model, so it is quota/auth and stops the chain. A 404 is
+ * this model being unavailable to the account (ZDR, allowed providers), which
+ * another model may well not be: provider_error, and the chain moves on.
+ * Anything else non-fatal lets the agent try, as before.
+ */
+export function probeClass(r) {
+  if (r?.ok) return { class: "ok", run: true };
+  if (!r?.fatal) return { class: "ok", run: true };
+  if (r.status === 402) return { class: "quota", run: false };
+  if (r.status === 401 || r.status === 403) return { class: "auth", run: false };
+  if (r.status === 404) return { class: "provider_error", run: false };
+  return { class: "provider_error", run: false };
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const model = process.env.LENS_MODEL;
+  // In a fallback-chain attempt the result is an output, not an exit code:
+  // the "Validate lens output" step classifies the attempt and the chain
+  // decides whether the next model runs. The step never fails the job.
+  if (process.env.PROBE_CHAIN === "true") {
+    const { appendFileSync } = await import("node:fs");
+    const out = (name, value) => { if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`); };
+    const key = process.env.OPENROUTER_API_KEY;
+    if (!key || !model) {
+      console.log(`::error::provider-check: ${!key ? "OPENROUTER_API_KEY" : "LENS_MODEL"} is not set`);
+      out("class", !key ? "auth" : "unknown"); out("run", "false");
+      process.exit(0);
+    }
+    const r = await probe({ model, key });
+    const c = probeClass(r);
+    if (r.ok) console.log(`provider-check: ${model} reachable`);
+    else if (c.run) console.log(`provider-check: ${r.reason || "non-fatal provider response"}${r.status ? ` (${r.status})` : ""} — continuing; the agent tries.`);
+    else if (c.class === "provider_error") console.log(`::warning::Provider unavailable for "${model}": ${r.reason}. Trying the next model in the chain, if any.`);
+    else console.log(`::error::Provider unavailable for "${model}": ${r.reason}. No model can run, so the chain stops; this is NOT a review result.`);
+    out("class", c.class); out("run", c.run ? "true" : "false");
+    process.exit(0);
+  }
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) { console.error("provider-check: OPENROUTER_API_KEY is not set"); process.exit(1); }
   if (!model) { console.error("provider-check: LENS_MODEL is not set"); process.exit(1); }

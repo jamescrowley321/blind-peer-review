@@ -34,6 +34,8 @@ jobs:
             "scripts/review-output.test.mjs",
             "scripts/lens-chain.mjs",
             "scripts/lens-chain.test.mjs",
+            "scripts/ci-chain.mjs",
+            "scripts/ci-chain.test.mjs",
             "scripts/models-config.mjs",
             "scripts/models-config.test.mjs",
             "scripts/pi-sandbox.mjs",
@@ -326,6 +328,14 @@ jobs:
       # per chain entry; fake attempts and a stub pi, no model calls.
       - name: Unit-test the per-lens fallback chain (stub pi)
         run: node --check scripts/lens-chain.mjs && node --test scripts/lens-chain.test.mjs
+
+      # The CI fallback chain (#240): chain resolution, per-attempt judging,
+      # the replayed final outcome and the single post, the per-attempt
+      # ledger, and action.yml's unrolled attempt steps with their if:
+      # expressions evaluated as shipped. Canned output, a fake GitHub client;
+      # no model calls.
+      - name: Unit-test the CI fallback chain and its gating (offline)
+        run: node --check scripts/ci-chain.mjs && node --test scripts/ci-chain.test.mjs
 
       - name: Unit-test the isolated pi config for local runs (fake HOME, stub pi)
         run: node --test scripts/pi-sandbox.test.mjs

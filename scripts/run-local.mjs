@@ -36,8 +36,11 @@
 // pi runs against a private, temporary config, never your ~/.pi/agent: its
 // built-in retries and auto-compaction are off, and the key is read from the
 // environment only. Routing floors come from MODELS_CONFIG (the same JSON and
-// allowlist as the action's `models_config` input); ALLOW_UNFLOORED_MODEL=true
-// is the same escape hatch as `allow_unfloored_model`.
+// allowlist as the action's `models_config` input), else the preset's
+// models_config, else your own $XDG_CONFIG_HOME/blind-peer-review/models.json
+// (default ~/.config), and never from the repo under review. Which one applies
+// is printed at start-up. ALLOW_UNFLOORED_MODEL=true is the same escape hatch
+// as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -54,6 +57,7 @@ const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
@@ -234,15 +238,21 @@ const changed = changedLines(diff);
 // Every model any selected lens may run, each chain entry included (#212), and
 // only those: the fallback MODEL is not checked unless a lens uses it.
 const usedModels = [...new Set(lenses.flatMap((k) => models.chainFor(k)))];
-// A preset's own routing floors apply locally too, unless MODELS_CONFIG is set:
-// then MODELS_CONFIG wins, as an explicit models_config does in the action.
-const presetConfig = models.preset?.models_config ? JSON.stringify(models.preset.models_config) : "";
-const floorSource = (process.env.MODELS_CONFIG || "").trim()
-  ? (models.preset ? `MODELS_CONFIG (in place of preset '${models.preset.name}' floors)` : "MODELS_CONFIG")
-  : presetConfig ? `preset '${models.preset.name}' models_config` : "";
+// The floors come from MODELS_CONFIG, else the preset's own models_config, else
+// the user's own file, never from the repo under review (#238). The first that
+// is set wins whole, as an explicit models_config does in the action.
+let floors;
+try { floors = resolveFloors({ env: process.env, preset: models.preset, repo }); }
+catch (e) { console.error(`error: ${e.message}`); process.exit(1); }
+for (const w of floors.warnings) console.error(`warning: ${w}`);
+const floorSource = {
+  env: models.preset ? `MODELS_CONFIG (in place of preset '${models.preset.name}' floors)` : "MODELS_CONFIG",
+  preset: models.preset ? `preset '${models.preset.name}' models_config` : "",
+  user: floors.label,
+}[floors.source] || "";
 const floorNote = floorSource
   ? `routing floors from ${floorSource}, checked for ${usedModels.join(", ")}`
-  : "no routing floors: these requests carry none (set MODELS_CONFIG to add them)";
+  : "no routing floors: these requests carry none (set MODELS_CONFIG or write the user floors file to add them)";
 if (models.preset && !modelExplicit) {
   const show = (c) => (c.length > 1 ? `[${c.join(", ")}]` : c[0]);
   const each = lenses.map((k) => `${k} → ${show(models.chainFor(k))}`).join(", ");
@@ -254,11 +264,12 @@ if (models.preset && !modelExplicit) {
 let sandbox;
 try {
   // The floor is checked for every model in usedModels, before pi starts.
-  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, usedModels, { fallbackConfig: presetConfig }), cleanupOnExit: true });
+  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, usedModels, { floors }), cleanupOnExit: true });
 } catch (e) {
   console.error(`error: ${e.message}`);
   process.exit(1);
 }
+console.log(describeFloors(floors));
 for (const w of sandbox.warnings) console.error(`warning: ${w}`);
 const piEnv = sandbox.env(process.env);
 

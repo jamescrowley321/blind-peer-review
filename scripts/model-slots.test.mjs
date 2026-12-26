@@ -302,7 +302,7 @@ function repoWithChange(t) {
 function cleanEnv(extra) {
   const base = { ...process.env };
   for (const k of ["MODELS_CONFIG", "ALLOW_UNFLOORED_MODEL", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "MODEL",
-    "BPR_REVIEWER", "BPR_MODEL", "BPR_REVIEWER_CMD", "BPR_SLOTS"]) delete base[k];
+    "BPR_REVIEWER", "BPR_MODEL", "BPR_REVIEWER_CMD", "BPR_SLOTS", "XDG_CONFIG_HOME"]) delete base[k];
   return { ...base, OPENROUTER_API_KEY: "sk-test", ...extra };
 }
 

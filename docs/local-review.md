@@ -148,12 +148,10 @@ Each run gets its own temporary pi config directory instead of your
 Ctrl-C). In it pi's built-in retries and automatic compaction are off, so a
 review is one attempt over the whole diff. Your own pi settings, extensions,
 `models.json` and saved logins are not used, so the key must be in the
-environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
-and compliance-floor check as the action's `models_config` input
-(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). A floor with no
-model pinned also fails, since pi's default model can't be known to be covered.
+environment. Routing floors are covered [below](#routing-floors). A floor with
+no model pinned fails, since pi's default model can't be known to be covered.
 The floor is checked for every model the chosen lenses run (several under
-`--preset`), and only for those.
+`--preset`, and every fallback-chain entry), and only for those.
 pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
 context files, skills, extensions, MCP servers or project-local `.pi/`. The same
 applies to `dispatch.mjs --reviewer pi`.
@@ -164,6 +162,71 @@ Lenses run in parallel through the same [model-call slots](#model-call-slots)
 With `--preset <name>` (or `BPR_PRESET`), each lens runs the preset's models,
 and the preset's routing floors are written to the run's private pi config. A
 `MODELS_CONFIG` you set replaces them.
+
+### Routing floors
+
+The routing floors written to the run's private pi config come from the first
+of these that is set. They are not merged:
+
+1. `MODELS_CONFIG`, in the environment.
+2. The preset's `models_config`, with `--preset` / `BPR_PRESET` (run-local only).
+3. Your user file, `$XDG_CONFIG_HOME/blind-peer-review/models.json`. If
+   `XDG_CONFIG_HOME` is unset or not an absolute path, this is
+   `~/.config/blind-peer-review/models.json`.
+
+If none is set, no floors are written and pi's default routing applies. All
+three use the same JSON, allowlist and compliance-floor check as the action's
+`models_config` input, and the check covers every model of every fallback
+chain. `ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`.
+
+The user file lets you keep the same floors on every local review without
+exporting a JSON blob in every shell. It is separate from `~/.pi/agent/models.json`,
+which may hold settings for other work and is never read:
+
+```json
+{ "providers": { "openrouter": { "modelOverrides": {
+  "z-ai/glm-5.2": { "compat": { "openRouterRouting": { "zdr": true, "data_collection": "deny" } } }
+} } } }
+```
+
+The user file fails closed. The run stops before pi starts, with the path and
+the reason, if the file:
+
+- is not valid JSON, or has a key outside the allowlist;
+- is group- or world-writable (fix it with `chmod go-w <file>`);
+- is not owned by you or root;
+- is a symlink whose target is any of the above, or is missing;
+- is not a regular file (a directory, or a FIFO, which is refused before it is
+  opened, so it can't hang the run);
+- lies inside the repo under review.
+
+A directory above the file, up to `$HOME`, that is world-writable gets a
+warning, not a failure: anyone who can write it could delete the file, and a
+missing file means no floors. A group-writable directory is not warned about:
+`~/.config` is usually 0775 under umask 002 with a private group, and whether a
+group has other members cannot be checked portably. If yours does, run
+`chmod g-w` on the directories above the file.
+
+The user file is read only when it is the source that applies, so a broken
+file doesn't stop a run that sets `MODELS_CONFIG`.
+
+**Floors are never read from the repo under review.** A branch must not be able
+to weaken the routing of its own review. This is the same rule that stops a repo
+config from setting `command`. A repo's `.blind-peer-review/models.json` is
+ignored, and the run prints a warning saying so.
+
+Both runners print the floors in effect, and the models they cover, before any
+lens runs:
+
+```
+Routing floors: user file /home/you/.config/blind-peer-review/models.json (covers z-ai/glm-5.2)
+Routing floors: MODELS_CONFIG (covers z-ai/glm-5.2, google/gemini-3.8-flash)
+Routing floors: preset 'budget' (presets/budget.json) (covers google/gemini-3.8-flash, z-ai/glm-5.2)
+```
+
+`dispatch.mjs --print-reviewer` prints the same line on stderr. Its stdout is
+still only the reviewer's name. For a reviewer other than pi, the line says the
+floors are not applied.
 
 ### Fallback chains
 

@@ -750,8 +750,10 @@ chosen lens runs, every chain entry included, so one lens on an uncovered model
 stops the run before pi starts, exactly as the lens step fails in CI, unless
 `ALLOW_UNFLOORED_MODEL=true`. This holds for an explicit `--model` that
 overrides the preset, too: the preset's floors still apply to it. A model no
-lens uses is not checked. With no preset and no `MODELS_CONFIG` the runner says
-the requests carry no routing floor.
+lens uses is not checked. With no preset and no `MODELS_CONFIG`, your own
+`~/.config/blind-peer-review/models.json` applies if it exists
+([local-review.md](local-review.md#routing-floors)); with none of the three the
+runner says the requests carry no routing floor.
 
 **Format:** `{ name, summary, default_model, lens_models: { <lens>: <slug> |
 [<slug>, ...] }, models_config, evidence: { <slug>: { results: [paths], zdr }

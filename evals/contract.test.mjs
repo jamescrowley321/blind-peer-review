@@ -2645,10 +2645,15 @@ describe("claude.yml: Write plus a by-path node grant needs a locked path (#189)
 
   test("git config cannot name a program the allowed commands would run", () => {
     for (const line of ["GIT_CONFIG_NOSYSTEM: \"1\"", "GIT_CONFIG_GLOBAL: /dev/null",
-      "GIT_CONFIG_KEY_0: core.fsmonitor", "GIT_CONFIG_KEY_1: core.hooksPath", "GIT_CONFIG_KEY_2: core.pager"]) {
+      "GIT_CONFIG_KEY_0: core.fsmonitor", "GIT_CONFIG_KEY_1: core.hooksPath", "GIT_CONFIG_KEY_2: core.pager",
+      "GIT_CONFIG_KEY_3: protocol.ext.allow", "GIT_CONFIG_KEY_4: protocol.file.allow", "GIT_CONFIG_KEY_5: core.sshCommand",
+      "GIT_CONFIG_KEY_6: gpg.program"]) {
       assert.ok(wf.includes(line), `missing ${line}`);
     }
-    assert.match(wf, /GIT_CONFIG_COUNT: "3"/);
+    assert.match(wf, /GIT_CONFIG_COUNT: "7"/);
+    for (const [i, v] of ["never", "never", '"false"', '"false"'].entries()) {
+      assert.ok(wf.includes(`GIT_CONFIG_VALUE_${i + 3}: ${v}`), `GIT_CONFIG_VALUE_${i + 3} is not ${v}`);
+    }
   });
 
   test("the lock runs before the session and makes the plugin and user config read-only", () => {

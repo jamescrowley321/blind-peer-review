@@ -1,6 +1,8 @@
 // Display-only reports. Gate decisions always come from their original channel.
 const { writeOutput } = require("./safe-output.cjs");
 const { resolveCitations, renderCitations } = require("./citations.cjs");
+const { classifyFailure, isFailedRow, evidenceGapOf, salvageLeads } = require("./reviewer-failure.cjs");
+const { normalizeAttempt, summarizeLedger } = require("./attempt-ledger.cjs");
 const path = require("node:path");
 const SEVERITIES = ["MUST FIX", "SHOULD FIX", "NITPICK"];
 const FORMAT = "<!-- blind-peer-review:rendered-v1 -->";
@@ -84,10 +86,31 @@ function parseReview(body) {
   return findings;
 }
 
-function buildReport(entries, { verdict, context = "" } = {}) {
+// A failed lens (#216) is reported in the Tooling lane, never as findings: its
+// note is replaced by a fixed class description, because a caller's note may
+// carry raw provider text. Anything a failed attempt reported is a lead.
+function failureOf(entry) {
+  const given = entry.failure && classifyFailure({ kind: entry.failure.class });
+  return given && given.class === entry.failure.class ? given : classifyFailure({ text: entry.note });
+}
+
+function buildReport(entries, { verdict, context = "", ledger = null } = {}) {
   const groups = new Map();
+  const tooling = [], evidenceGaps = [], leads = [];
   for (const entry of entries) {
+    if (isFailedRow(entry)) {
+      const f = failureOf(entry);
+      tooling.push({ ...(entry.key ? { key: entry.key } : {}), name: entry.name, class: f.class, summary: f.summary });
+      const seen = new Set();
+      for (const lead of salvageLeads({ findings: [...(entry.leads || []), ...(entry.findings || [])] })) {
+        const identity = JSON.stringify([lead.severity, lead.location, lead.detail, lead.recommendation]);
+        if (!seen.has(identity)) { seen.add(identity); leads.push({ lens: entry.name, ...lead }); }
+      }
+      continue;
+    }
     for (const f of entry.findings || []) {
+      const label = evidenceGapOf(f);
+      if (label) evidenceGaps.push({ lens: entry.name, location: f.location, label });
       if (!groups.has(f.location)) groups.set(f.location, new Map());
       const issues = groups.get(f.location);
       const identity = JSON.stringify([f.severity, f.detail, f.recommendation]);
@@ -100,7 +123,11 @@ function buildReport(entries, { verdict, context = "" } = {}) {
   }
   return {
     verdict, context,
-    lenses: entries.map(({ key, name, verdict, state, note }) => ({ key, name, verdict, ...(state ? { state } : {}), note: note || "" })),
+    lenses: entries.map((e) => ({ key: e.key, name: e.name, verdict: e.verdict, ...(e.state ? { state: e.state } : {}),
+      note: isFailedRow(e) ? `Tooling (${failureOf(e).class}): not a finding` : e.note || "" })),
+    tooling, evidenceGaps, leads,
+    // The attempt ledger (#213): every model attempt, allowlisted fields only.
+    ...(ledger && ledger.length ? { ledger: ledger.map(normalizeAttempt), ledgerTotals: summarizeLedger(ledger) } : {}),
     groups: [...groups].sort(([a], [b]) => compare(a, b)).map(([location, issues]) => {
       const sorted = [...issues.values()].map((f) => ({ ...f, attributions: f.attributions.sort((a, b) => compare(a.lens, b.lens)) })).sort((a, b) =>
         SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || compare(a.detail, b.detail) || compare(a.recommendation, b.recommendation));
@@ -130,9 +157,22 @@ function renderReport(report) {
   if (report.context) lines.push(display(report.context).replace(/\n/g, " "), "");
   lines.push("| Lens | Verdict | Review state | Note |", "| --- | --- | --- | --- |");
   for (const row of report.lenses) lines.push(`| ${display(row.name, 500).replace(/\n/g, " ")} | ${display(row.verdict, 100)} | ${display(row.state || "local")} | ${display(row.note, 1000).replace(/\n/g, " ")} |`);
-  lines.push("", "Findings are grouped by location. Distinct text and severity remain separate; grouping never changes an independent verdict.", "");
+  lines.push("");
+  const one = (v, n) => display(v, n).replace(/\n/g, " ");
+  const tooling = report.tooling || [], gaps = report.evidenceGaps || [], leads = report.leads || [];
+  if (tooling.length) {
+    lines.push("## Tooling", "", "These lenses did not complete because of a provider or format failure. A failure is not a finding: it never blocks on its own, but the review stays INCOMPLETE, not passed, until the lens is re-run.", "",
+      "| Lens | Failure | Meaning |", "| --- | --- | --- |", ...tooling.map((t) => `| ${one(t.name, 500)} | ${display(t.class, 50)} | ${display(t.summary, 500)} |`), "");
+  }
+  if (report.ledger && report.ledger.length) lines.push(...renderLedger(report.ledger), "");
   let bytes = Buffer.byteLength(lines.join("\n"));
-  let omitted = 0, omittedShared = 0;
+  let omitted = 0, omittedShared = 0, omittedGaps = 0, omittedLeads = 0;
+  const fits = (block) => {
+    const size = Buffer.byteLength(block.join("\n")) + 1;
+    if (bytes + size > MAX_REPORT_BYTES - 1000) return false;
+    lines.push(...block); bytes += size; return true;
+  };
+  fits(["## Findings", "", "Findings are grouped by location. Distinct text and severity remain separate; grouping never changes an independent verdict.", ""]);
   for (const group of report.groups) {
     if (group.shared) {
       const block = [`### ${display(group.location, 2000).replace(/\n/g, " ")}`, "",
@@ -150,9 +190,48 @@ function renderReport(report) {
     }
   }
   if (!report.groups.length) lines.push("No parsed findings. See each lens verdict for missing or unreadable reviews.");
+  // After the findings, so gap notes never spend the byte budget a finding needs.
+  if (gaps.length) {
+    fits(["", "## Evidence gap", "", "These findings say the reviewer could not check a claim. They keep their severity above; they are listed here so a gap is not read as evidence.", ""]);
+    for (const g of gaps) if (!fits([`- ${one(g.lens, 500)} at <code>${encodeCode(String(g.location).slice(0, 2000))}</code>: ${display(g.label, 100)}`])) omittedGaps++;
+  }
+  if (leads.length) {
+    fits(["", "## Leads from failed reviews", "", "Reported by an attempt that then failed. Leads are non-blocking and were never adjudicated; they are not findings. Re-run the lens to confirm them.", ""]);
+    for (const l of leads) {
+      const block = [`- ${one(l.lens, 500)}, reported as ${display(l.severity, 20)} at <code>${encodeCode(String(l.location).slice(0, 2000))}</code>`, "",
+        ...display(l.detail).split("\n").map((x) => `  > ${x}`), "", "  Fix:", "", ...display(l.recommendation).split("\n").map((x) => `  > ${x}`), ""];
+      if (!fits(block)) omittedLeads++;
+    }
+  }
+  if (omittedGaps) lines.push(`${omittedGaps} evidence-gap note(s) omitted from this bounded display.`);
+  if (omittedLeads) lines.push(`${omittedLeads} lead(s) omitted from this bounded display.`);
   if (omittedShared) lines.push(`${omittedShared} same-weakness note(s) omitted from this bounded display.`);
   if (omitted) lines.push(`${omitted} distinct finding(s) omitted from this bounded display. Read the original per-lens reviews for the complete findings.`);
   return lines.join("\n") + "\n";
+}
+
+// Attempt ledger (#213) as a collapsed table. A served-model mismatch is also
+// stated outside the <details>, so collapsing never hides it. Missing cost
+// reads "unknown", never 0. Every cell goes through display().
+const MAX_LEDGER_ROWS = 200;
+function renderLedger(attempts) {
+  const rows = (attempts || []).map(normalizeAttempt);
+  if (!rows.length) return [];
+  const t = summarizeLedger(rows);
+  const cell = (v, n = 200) => (v === null || v === undefined || v === "" ? "unknown" : display(v, n).replace(/\n/g, " "));
+  const usd = (c) => c.usd === null ? "unknown" : `${c.source === "estimate" ? "~" : ""}$${c.usd.toFixed(6)}`;
+  const lines = [];
+  if (t.mismatches) lines.push(`**Served model differs from the requested model in ${t.mismatches} attempt(s).** See the attempt ledger.`, "");
+  lines.push("<details>", `<summary>Attempt ledger: ${t.attempts} attempt(s), ${t.failed} failed, cost ${usd(t.cost)} (${t.cost.source})${t.mismatches ? `, ${t.mismatches} served-model mismatch(es)` : ""}</summary>`, "",
+    "| Lens | Attempt | Requested model | Served model | Match | Provider | Elapsed | Cost (USD) | Cost source | Outcome |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  for (const r of rows.slice(0, MAX_LEDGER_ROWS)) {
+    const match = r.mismatch === true ? "**MISMATCH**" : r.mismatch === false ? "same" : "unknown";
+    lines.push(`| ${cell(r.lensName || r.lens)} | ${r.attempt} | ${cell(r.requestedModel)} | ${cell(r.servedModels.join(", "))} | ${match} | ${cell(r.provider)} | ${r.elapsedMs === null ? "unknown" : `${r.elapsedMs} ms`} | ${usd(r.cost)} | ${r.cost.source} | ${cell(r.outcome, 50)} |`);
+  }
+  if (rows.length > MAX_LEDGER_ROWS) lines.push("", `${rows.length - MAX_LEDGER_ROWS} attempt(s) omitted from this bounded display.`);
+  lines.push("", "Served model: what the provider reported answering (pi's `responseModel`). Cost: *reported* is the provider's billed cost; *estimate* is priced from pi's model catalogue; *unknown* means no cost was available. The upstream endpoint is not recorded by pi.", "", "</details>");
+  return lines;
 }
 
 function citationLines(detail) {
@@ -160,10 +239,10 @@ function citationLines(detail) {
   return lines.length ? [...lines, ""] : [];
 }
 
-function writeLocalReport(outDir, entries, verdict) {
-  const report = buildReport(entries, { verdict, context: "Local review; original per-lens JSON is preserved beside this report." });
+function writeLocalReport(outDir, entries, verdict, { ledger = null } = {}) {
+  const report = buildReport(entries, { verdict, ledger, context: "Local review; original per-lens JSON is preserved beside this report." });
   writeOutput(path.join(outDir, "review-summary.json"), JSON.stringify(report, null, 2) + "\n");
   writeOutput(path.join(outDir, "review-summary.md"), renderReport(report));
 }
 
-module.exports = { buildReport, renderReport, parseReview, renderReview, writeLocalReport, MAX_REPORT_BYTES };
+module.exports = { buildReport, renderReport, renderLedger, parseReview, renderReview, writeLocalReport, MAX_REPORT_BYTES };

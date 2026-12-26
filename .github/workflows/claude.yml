@@ -198,9 +198,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: jamescrowley321/blind-peer-review
-          ref: 9d1c5036c17e4bc741c36dc8a70a8ffc2b634d41 # v3.12.1
+          ref: a1222e722c479cf36bf24bc746c8b3d99499d798 # v3.13.0
           path: .review-plugin
           persist-credentials: false
+
+      # Pin the Node major instead of inheriting the runner image's default,
+      # which changes underneath us. Keep in step with package.json `engines`.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
 
       # When the review started: the check after the action looks only at
       # comments from then on.
@@ -225,7 +231,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - id: claude
-        uses: anthropics/claude-code-action@f27be6b65a4652f08a2ba3cff79114829b588967 # v1.0.252
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         # The lenses are eight subagents. Claude Code runs subagents in the
         # background by default, and two reviews (#148, #149) ended "finished
         # in 54s" with every lens still running and no verdict posted. This

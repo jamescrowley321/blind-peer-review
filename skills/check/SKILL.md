@@ -97,7 +97,8 @@ error; do not fall back to another reviewer.
 
   It runs one reviewer process per lens, in parallel, each read-only, and writes
   `.blind-peer-review/out/<key>.json` per lens plus combined `review-summary.md`
-  and `review-summary.json`. It exits 1 on BLOCK, 0 on PASS, 2 if the reviewer is
+  and `review-summary.json`. It exits 1 on BLOCK or INCOMPLETE (a lens failed: report its Tooling class,
+  never as a finding), 0 on PASS, 2 if the reviewer is
   unavailable or misconfigured — a 2 is an error to report, not a cue to run
   in-host instead. Report its table and verdict as your own and **skip sections 5
   and 6** — it has already adjudicated and printed which reviewer ran. If that

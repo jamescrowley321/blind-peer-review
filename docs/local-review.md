@@ -101,8 +101,26 @@ node scripts/dispatch.mjs --reviewer pi --model z-ai/glm-5.2 --diff my.patch --r
 node scripts/dispatch.mjs --print-reviewer --repo .     # which reviewer would run
 ```
 
-One reviewer process **per lens**, in parallel. Exit 1 on BLOCK, 0 on PASS, 2 on
-misuse, an unavailable reviewer, or a resolved reviewer of `host`.
+One reviewer process **per lens**, in parallel, at most `--slots` (see below) at a
+time. Exit 1 on BLOCK, 0 on PASS, 2 on misuse, an unavailable reviewer, or a
+resolved reviewer of `host`.
+
+### Model-call slots
+
+Every model call in a run shares one pool of slots, so a run never has more
+than N calls in flight: N is `--slots N`, else `BPR_SLOTS`, else **3**, and at
+most 16 (a larger value is refused). Both
+`dispatch.mjs` and `run-local.mjs` print the pool size first
+(`Model-call slots: 3 (default)`). A lens holds its slot until it is finished,
+including any retries or fallbacks, so queued lenses wait rather than being
+overtaken. The pool can cancel the lenses still queued when a call fails with an
+error marked fatal (budget, auth, config): they would report FAILED with the
+cause, and the lenses already running would finish. **Neither runner raises a
+fatal error yet**, so today a quota or auth failure on the first lens still lets
+every queued lens start its call. Classifying provider errors as fatal comes with
+the fallback chain (#212, #216).
+The pool size changes only how many run at once, never what a lens returns or
+the verdict; `run-local.mjs` still prints its transcript lens by lens, in order.
 
 ### Why one process per lens, and not one session running five
 
@@ -128,6 +146,24 @@ Needs the [`pi`](https://pi.dev) CLI and a provider key. This is the same engine
 the CI gate uses, so it is the way to reproduce a CI verdict locally, or to review
 with a specific model rather than whichever one your subscription serves.
 
+Each run gets its own temporary pi config directory instead of your
+`~/.pi/agent` (pointed at with `PI_CODING_AGENT_DIR`, deleted on exit, failure or
+Ctrl-C). In it pi's built-in retries and automatic compaction are off, so a
+review is one attempt over the whole diff. Your own pi settings, extensions,
+`models.json` and saved logins are not used, so the key must be in the
+environment. Routing floors go in `MODELS_CONFIG`, with the same JSON, allowlist
+and compliance-floor check as the action's `models_config` input
+(`ALLOW_UNFLOORED_MODEL=true` mirrors `allow_unfloored_model`). A floor with no
+model pinned also fails, since pi's default model can't be known to be covered.
+The floor is checked for every model the chosen lenses run (several under
+`--preset`), and only for those.
+pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
+context files, skills, extensions, MCP servers or project-local `.pi/`. The same
+applies to `dispatch.mjs --reviewer pi`.
+
+Lenses run in parallel through the same [model-call slots](#model-call-slots)
+(`--slots`, `BPR_SLOTS`, default 3); `--slots 1` reviews one lens at a time.
+
 > The local pi runner has offline CLI regression coverage using a stub provider.
 > Live provider behavior still depends on the installed pi CLI and model.
 
@@ -135,7 +171,8 @@ with a specific model rather than whichever one your subscription serves.
 
 Both scripted local runners write `.blind-peer-review/out/review-summary.md`
 and `review-summary.json` beside the original per-lens JSON files. The report
-keeps every lens's PASS, BLOCK, or FAILED verdict. Identical findings at the
+keeps every lens's PASS, BLOCK, or FAILED verdict, and the run's PASS, BLOCK
+or INCOMPLETE verdict. Identical findings at the
 same location share one entry with each lens attributed; distinct issue text,
 recommendations, or severities remain separate. Grouping never changes severity
 or the review verdict.
@@ -145,6 +182,67 @@ latest expected bot reviews at the current PR head that it adjudicates. It also
 shows missing lenses and the actual GitHub review states, including dismissed
 reviews. Unreadable review bodies are labeled rather than guessed. Summary
 write failures warn without changing the gate decision.
+
+### Reviewer failures are not findings
+
+A lens that could not produce a review is reported in a **Tooling** section,
+apart from findings, with one failure class: `auth`, `quota`, `rate_limit`,
+`timeout`, `invalid_output`, `provider_error` or `unknown`. Findings whose
+detail says the reviewer could not check something (`AC-n [UNVERIFIED]`,
+`[UNVERIFIED LOCATION: …]`, `[EVIDENCE GAP]`) are also listed in an
+**Evidence gap** section. They keep their severity.
+
+Gating stays fail-closed. A failed lens is never a PASS, so a run with a
+failure and no MUST FIX reads **INCOMPLETE**: the local runners exit 1 and the
+GitHub gate still fails. But a failure alone is never BLOCK, and never becomes
+a MUST FIX finding. If an attempt reported findings and then failed validation
+(for example, it named the wrong lens), its well-formed findings appear only
+under **Leads from failed reviews**. Leads don't block and are never
+adjudicated.
+
+Raw provider output (error text, stderr, unparseable replies) never goes into
+`review-summary.md`, `review-summary.json` or the gate's job summary; it is
+replaced by the failure class. To see the raw text while debugging, pass
+`--private-diagnostics` to `run-local.mjs` or `dispatch.mjs`. It prints to your
+terminal only. The per-lens files in `.blind-peer-review/out/` (for example
+`<key>.json` and `<key>.err` from `run-local.mjs`) still hold the original
+output, so treat that directory as private and don't post it.
+
+### Attempt ledger
+
+Every model attempt a lens makes is recorded in an attempt ledger: requested
+model, served model, pi's provider id, elapsed ms, cost in USD and outcome
+(`ok` or a failure class). It is the `ledger` array in `review-summary.json`, a
+collapsed **Attempt ledger** table in `review-summary.md`, and one console
+line. In CI it appears in each lens job's summary and, via a
+`bpr-attempt-ledger-<lens>` artifact, in the gate's summary, where it also names
+why a missing lens failed. The ledger is display only and never changes a
+verdict.
+
+- **Served model** comes from pi's `responseModel`, which pi sets when the
+  provider reports a model other than the one requested. A difference is
+  flagged as **MISMATCH**, and a line outside the collapsed table counts them.
+  A provider prefix (`openrouter/…`), a thinking suffix (`:high`) or a partial
+  id that pi resolved is not a mismatch; a glob pattern shows `unknown`.
+- **Elapsed** is `unknown` when the runner has no duration, never 0 ms.
+- **Cost** is labelled `reported` when pi marks it as the provider's billed
+  cost (`usage.cost.totalFromProvider`, from OpenRouter's `usage.cost`), and
+  `estimate` when pi priced it from its catalogue. It is `unknown` when it's
+  missing, and is never shown as 0.
+- **Endpoint** (OpenRouter's upstream provider) is not recorded by pi, so it
+  is always empty.
+
+To read these fields, the runners pass pi `--session-dir` with a private
+mode-0700 directory under the system temp dir, never inside the reviewed repo,
+and delete it after the run, even if reading it fails. Lenses run in parallel
+with read tools rooted at the repo, so a session written inside it could be read
+by another lens. If no such directory can be made (for example `TMPDIR` points
+into the repo), pi runs with `--no-session` and the served model and cost read
+`unknown`. In CI the gate reads only each expected lens's own
+`bpr-attempt-ledger-<lens>/<lens>.json`, and keeps only that lens's attempts. `run-local.mjs` therefore no
+longer leaves sessions in `~/.pi/agent/sessions/`. Reviewers other than pi
+(`codex`, `command`) record elapsed time and outcome, with unknown served model
+and cost.
 
 Report text is escaped for Markdown and bounded to 256 KiB. Long fields and
 omitted display entries are marked explicitly; the original per-lens files or

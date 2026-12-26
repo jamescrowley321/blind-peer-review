@@ -11,8 +11,10 @@
 //    lens) through a whole release. The example carried exactly the duplicate
 //    that check exists to prevent, just outside its reach.
 //
-// Env in:  ACTION_PATH, ENABLED, LENS_MODELS, DEFAULT_MODEL, GITHUB_OUTPUT
-// Out:     matrix={"include":[{lens,name,model}, ...]}
+// Env in:  ACTION_PATH, ENABLED, LENS_MODELS, DEFAULT_MODEL, PRESET, GITHUB_OUTPUT
+//          (LENS_MODELS / DEFAULT_MODEL arrive already resolved against PRESET by
+//          scripts/presets.mjs; PRESET is only carried through to the lens jobs.)
+// Out:     matrix={"include":[{lens,name,model[,preset]}, ...]}
 
 import { readFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -72,7 +74,7 @@ export function parseLensModels(raw, names) {
 }
 
 /** The matrix the review job fans out over. */
-export function buildMatrix({ enabled, lensModels, defaultModel, names }) {
+export function buildMatrix({ enabled, lensModels, defaultModel, names, preset = "" }) {
   const keys = parseList(enabled);
   if (keys.length === 0) throw new Error("At least one review lens must be enabled");
   const unknown = keys.filter((k) => !Object.prototype.hasOwnProperty.call(names, k));
@@ -88,8 +90,11 @@ export function buildMatrix({ enabled, lensModels, defaultModel, names }) {
   }
   const models = parseLensModels(lensModels, names);
   const dflt = String(defaultModel || "").trim();
+  // The preset rides on each entry so the lens job resolves the same
+  // models_config the config job resolved the models from — named once.
+  const p = String(preset || "").trim();
   return {
-    include: keys.map((k) => ({ lens: k, name: names[k], model: models[k] || dflt })),
+    include: keys.map((k) => ({ lens: k, name: names[k], model: models[k] || dflt, ...(p ? { preset: p } : {}) })),
   };
 }
 
@@ -101,6 +106,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       lensModels: process.env.LENS_MODELS,
       defaultModel: process.env.DEFAULT_MODEL,
       names,
+      preset: process.env.PRESET,
     });
     appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify(matrix)}\n`);
     const shown = matrix.include

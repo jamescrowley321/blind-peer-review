@@ -17,6 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # Pin the Node major instead of inheriting the runner image's default,
+      # which changes underneath us. Keep in step with package.json `engines`.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
       - name: Check action layout and cross-references
         shell: node {0}
         run: |
@@ -309,6 +315,11 @@ jobs:
       - name: Unit-test the review corpus harvester, filters, screening and lens gate
         run: node --test evals/corpus/harvest.test.mjs evals/corpus/lib/pseudonymize.test.mjs evals/corpus/lib/review-formats.test.mjs evals/corpus/lib/snapshot.test.mjs evals/corpus/lib/filters.test.mjs evals/corpus/lib/github.test.mjs evals/corpus/lib/screening.test.mjs evals/corpus/lib/gate.test.mjs
 
+      # Review-insights pipeline: local + GitHub findings ledger, outcome linking,
+      # metrics. Pure functions and fixture transcripts only; no network, no model.
+      - name: Unit-test the review insights pipeline
+        run: node --test evals/insights/insights.test.mjs
+
       - name: Syntax-check the lens dispatcher
         run: node --check scripts/dispatch.mjs
 
@@ -423,6 +434,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      # Pin the Node major instead of inheriting the runner image's default,
+      # which changes underneath us. Keep in step with package.json `engines`.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
 
       - name: Every commit in this PR declares a release type
         shell: node {0}

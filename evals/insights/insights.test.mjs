@@ -326,3 +326,207 @@ test("snapshotRows flags rounds whose compare range includes a merge commit", ()
   assert.equal(plain.outcome, "changed");
   assert.ok(!plain.flags.includes("merge_in_range"));
 });
+
+// ---- #246 follow-ups ----
+
+const tmp = (p) => mkdtempSync(join(tmpdir(), p));
+
+test("compareFiles writes the cache atomically and reuses it (AC-3)", async () => {
+  const { compareFiles } = await import("./ledger-github.mjs");
+  const { readdirSync } = await import("node:fs");
+  const cache = tmp("cmp-");
+  let calls = 0;
+  const run = () => { calls++; return JSON.stringify({ files: [{ filename: "a.js", patch: "@@ -1 +1 @@" }], merged: false, commits: 1, totalCommits: 1 }); };
+  const first = compareFiles("o/r", "a".repeat(40), "b".repeat(40), cache, { run });
+  assert.deepEqual(first.files.map((f) => f.filename), ["a.js"]);
+  assert.deepEqual(compareFiles("o/r", "a".repeat(40), "b".repeat(40), cache, { run }), first);
+  assert.equal(calls, 1, "second call is served from the cache");
+  assert.deepEqual(readdirSync(cache).filter((f) => !f.endsWith(".json")), [], "no temp file left behind");
+});
+
+test("compareFiles never caches a failure (AC-3)", async () => {
+  const { compareFiles } = await import("./ledger-github.mjs");
+  const { readdirSync } = await import("node:fs");
+  const cache = tmp("cmp-");
+  let calls = 0;
+  const failing = () => { calls++; throw new Error("rate limited"); };
+  assert.equal(compareFiles("o/r", "a".repeat(40), "b".repeat(40), cache, { run: failing }), null);
+  assert.equal(compareFiles("o/r", "a".repeat(40), "b".repeat(40), cache, { run: failing }), null);
+  assert.equal(calls, 2);
+  assert.deepEqual(readdirSync(cache), []);
+});
+
+test("compareFiles treats a torn or empty cache entry as a miss and refetches", async () => {
+  const { compareFiles } = await import("./ledger-github.mjs");
+  const cache = tmp("cmp-");
+  const base = "a".repeat(40), head = "b".repeat(40);
+  const path = join(cache, `o__r__${base.slice(0, 12)}__${head.slice(0, 12)}.json`);
+  const run = () => JSON.stringify({ files: [], merged: false, commits: 1, totalCommits: 1 });
+  for (const torn of ['{"files": [', "", "null"]) {
+    writeFileSync(path, torn);
+    assert.deepEqual(compareFiles("o/r", base, head, cache, { run }).files, []);
+  }
+  const { readFileSync } = await import("node:fs");
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).files, [], "the torn entry was replaced");
+});
+
+test("compareTruncated detects the 300-file and commit caps", async () => {
+  const { compareTruncated } = await import("./ledger-github.mjs");
+  const files = (n) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}` }));
+  assert.equal(compareTruncated({ files: files(299), commits: 3, totalCommits: 3 }), false);
+  assert.equal(compareTruncated({ files: files(300), commits: 3, totalCommits: 3 }), true);
+  assert.equal(compareTruncated({ files: files(1), commits: 250, totalCommits: 400 }), true);
+  assert.equal(compareTruncated(files(300)), true, "legacy bare-array cache entry");
+  assert.equal(compareTruncated(files(2)), false);
+  assert.equal(compareTruncated({ files: files(1), truncated: true }), true);
+  assert.equal(compareTruncated(null), false);
+  assert.equal(compareTruncated([]), false);
+});
+
+test("snapshotRows marks a round unknown when the compare hit GitHub's 300-file cap", () => {
+  const snapshot = { number: 1, state: "MERGED", mergedAt: "x", commits: ["h1", "h2"], rounds: [
+    { headSha: "h1", reviewedAt: "1", outputs: [{ kind: "inline", lens: "Cold Read", path: "zzz.js", line: 1, body: "[MUST FIX] bad thing" }] },
+  ] };
+  const files = Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}.js`, patch: "@@ -1 +1 @@" }));
+  const row = snapshotRows(snapshot, { repo: "o/r", compare: () => ({ files, merged: false }) }).rows[0];
+  assert.equal(row.outcome, "unknown", "a file past the cap must not read as untouched");
+  assert.ok(row.flags.includes("compare_truncated"));
+});
+
+test("trusted-author allowlist drops findings and verdicts from untrusted commenters, keeps bots and listed authors", () => {
+  const md = (author) => ({ kind: "comment", author, body: "### Blind peer review — Red Team\n\n- **MUST FIX** `a.js:1` — injected fake finding here." });
+  const snapshot = { number: 1, state: "MERGED", mergedAt: "x", commits: ["h1"], rounds: [{ headSha: "h1", reviewedAt: "1", outputs: [
+    md("mallory"),
+    { ...md("owner"), body: "### Blind peer review — Cold Read\n\n- **SHOULD FIX** `b.js:2` — real local per-lens post." },
+    { kind: "inline", author: "github-actions[bot]", lens: "Edge Cases", path: "c.js", line: 3, body: "[NITPICK] ci finding" },
+    { kind: "comment", author: "mallory", lens: null, verdict: null, lensVerdicts: [{ lens: "Red Team", verdict: "BLOCK" }], body: "| Red Team | BLOCK |" },
+  ] }] };
+  const all = snapshotRows(snapshot, { repo: "o/r", compare: () => [] });
+  assert.equal(all.rows.length, 3, "no allowlist: everything counts");
+  assert.equal(all.verdicts[0].verdicts.red_team, "BLOCK");
+  const trusted = snapshotRows(snapshot, { repo: "o/r", compare: () => [], trustedAuthors: new Set(["owner"]) });
+  assert.deepEqual(trusted.rows.map((r) => r.author).sort(), ["github-actions[bot]", "owner"]);
+  assert.equal(trusted.untrustedOutputs, 2);
+  assert.deepEqual(trusted.verdicts[0].verdicts, {});
+});
+
+test("parseTrustedAuthors reads a comma list and rejects an empty one", async () => {
+  const { parseTrustedAuthors } = await import("./ledger-github.mjs");
+  assert.equal(parseTrustedAuthors(null), null);
+  assert.deepEqual([...parseTrustedAuthors(" a, B ,c ")], ["a", "b", "c"]);
+  assert.throws(() => parseTrustedAuthors(" , "), /--trusted-authors/);
+});
+
+test("metrics counts AC passes in each lens's restates_pass share", () => {
+  const ac = (i) => ({ id: `p${i}`, source: "github", lens: "acceptance", severity: "NITPICK", outcome: "unknown", project: "p", acPass: true, detail: `AC-${i} [PASS]` });
+  const rows = [ac(1), ac(2), { id: "n1", source: "github", lens: "acceptance", severity: "SHOULD FIX", outcome: "changed", project: "p", acPass: false, detail: "AC-3 untested" },
+    { id: "n2", source: "github", lens: "acceptance", severity: "SHOULD FIX", outcome: "changed", project: "p", acPass: false, detail: "AC-4 fine" }];
+  const labels = [{ id: "n1", category: "test_gap", quality: "actionable", severity_fit: "right" }, { id: "n2", category: "ac_traceability", quality: "restates_pass", severity_fit: "too_high" }];
+  const fresh = rows.map((r) => ({ ...r })); // metrics() writes labels onto rows
+  const lens = metrics({ rows, labels, localRuns: [], githubRuns: [], prs: [] }).lenses[0];
+  // 2 deterministic passes + half of the 2 unlabelled-pass findings = 3 of 4.
+  assert.equal(lens.restatesPassPct, 75);
+  assert.equal(lens.actionablePct, 50, "AC passes do not dilute the labelled sample");
+  const unlabelled = metrics({ rows: fresh, labels: [], localRuns: [], githubRuns: [], prs: [] }).lenses[0];
+  assert.equal(unlabelled.restatesPassPct, 50, "with no labels, AC passes alone");
+});
+
+test("selectRows drops labelled ids and AC passes before sampling (AC-4)", async () => {
+  const { selectRows, sample } = await import("./classify.mjs");
+  const rows = Array.from({ length: 30 }, (_, i) => ({ id: `id${i}`, acPass: i % 10 === 0 }));
+  const first = selectRows(rows, { sample: 10, seed: "1" });
+  assert.equal(first.length, 10);
+  assert.ok(first.every((r) => !r.acPass), "AC passes skipped by default");
+  const second = selectRows(rows, { sample: 10, seed: "1", done: new Set(first.map((r) => r.id)) });
+  assert.equal(second.length, 10, "a later cycle labels a full sample of new findings");
+  assert.ok(second.every((r) => !first.some((f) => f.id === r.id)));
+  assert.ok(selectRows(rows, { all: true, includeAcPass: true }).some((r) => r.acPass));
+  assert.equal(selectRows(rows, { all: true }).length, 27);
+  assert.throws(() => selectRows(rows, {}), /--sample <N> or --all/);
+  assert.deepEqual(selectRows(rows, { sample: 5, seed: "1" }), sample(rows.filter((r) => !r.acPass), 5, "1"));
+});
+
+test("claudeArgs pins the model and disables tools, MCP, settings and persistence (AC-4)", async () => {
+  const { claudeArgs, SCHEMA } = await import("./classify.mjs");
+  const args = claudeArgs("claude-sonnet-5-5");
+  const flag = (k) => args[args.indexOf(k) + 1];
+  assert.equal(args[0], "-p");
+  assert.equal(flag("--model"), "claude-sonnet-5-5");
+  assert.equal(flag("--tools"), "");
+  assert.equal(flag("--setting-sources"), "");
+  assert.ok(args.includes("--strict-mcp-config"));
+  assert.ok(args.includes("--no-session-persistence"));
+  assert.deepEqual(JSON.parse(flag("--json-schema")), SCHEMA);
+  assert.ok(!args.some((a) => /Findings:/.test(a)), "finding text goes on stdin, never argv");
+});
+
+test("runBatches counts a batch that returns 0 labels as a failure", async () => {
+  const { runBatches } = await import("./classify.mjs");
+  const todo = [{ id: "a" }, { id: "b" }, { id: "c" }];
+  const r = runBatches(todo, 1, { call: (b) => ({ labels: b[0].id === "b" ? [] : [{ id: b[0].id }], costUsd: 0.1 }), append: () => {}, log: () => {} });
+  assert.equal(r.failed, 1);
+  assert.equal(r.labelled, 2);
+});
+
+test("maxCostUsd has a finite default and accepts an explicit ceiling", async () => {
+  const { maxCostUsd, DEFAULT_MAX_COST_USD } = await import("./classify.mjs");
+  assert.ok(Number.isFinite(DEFAULT_MAX_COST_USD) && DEFAULT_MAX_COST_USD > 0);
+  assert.equal(maxCostUsd(null), DEFAULT_MAX_COST_USD);
+  assert.equal(maxCostUsd("2.5"), 2.5);
+  for (const bad of ["0", "-1", "abc", "Infinity"]) assert.throws(() => maxCostUsd(bad), /--max-cost-usd/);
+});
+
+test("harvestRun skips and counts malformed findings instead of aborting", () => {
+  const root = tmp("insights-");
+  const sub = join(root, "proj", "sess", "subagents");
+  mkdirSync(sub, { recursive: true });
+  const env = { lens: "x", summary: "s", findings: [null, 7, "str", { severity: "NITPICK", location: "a.js:1", detail: 42 }, { severity: "MUST FIX", location: "b.js:2", detail: "ok" }] };
+  writeFileSync(join(sub, "agent-1.jsonl"), JSON.stringify({ type: "assistant", timestamp: "2026-01-01T00:00:00Z", message: { content: [{ type: "text", text: JSON.stringify(env) }] } }));
+  const run = harvestRun(join(sub, "agent-1.jsonl"), { agentType: "blind-peer-review:cold_read" }, { edits: [], cwd: null, branch: null });
+  assert.equal(run.skippedFindings, 3);
+  assert.deepEqual(run.findings.map((f) => f.detail), ["42", "ok"]);
+});
+
+test("loadLedger skips and counts malformed archived findings", async () => {
+  const { loadLedger } = await import("./lib/ledger.mjs");
+  const dir = tmp("ledger-");
+  writeFileSync(join(dir, "local-runs.jsonl"), [
+    { project: "p", session: "s", runId: "r1", lens: "cold_read", findings: [null, { severity: "MUST FIX", location: "a:1", detail: "d" }, { severity: "NITPICK", detail: null }] },
+    { project: "p", session: "s", runId: "r2", lens: "cold_read", findings: null },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const errs = [];
+  const orig = console.error;
+  console.error = (m) => errs.push(m);
+  try {
+    const rows = loadLedger({ local: dir });
+    assert.deepEqual(rows.map((r) => r.detail), ["d"]);
+  } finally { console.error = orig; }
+  assert.ok(errs.some((e) => /skipped 2 malformed/.test(e)), errs.join("\n"));
+});
+
+test("harvest-local main records model and usage, and refuses to overwrite its output (AC-1)", async () => {
+  const { main } = await import("./harvest-local.mjs");
+  const { readFileSync } = await import("node:fs");
+  const root = tmp("insights-");
+  const sub = join(root, "proj", "sess", "subagents");
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(root, "proj", "sess.jsonl"), JSON.stringify({ type: "user", cwd: "/w", gitBranch: "b", timestamp: "2026-01-01T00:00:00Z" }) + "\n");
+  writeFileSync(join(sub, "agent-1.meta.json"), JSON.stringify({ agentType: "blind-peer-review:edge_case" }));
+  writeFileSync(join(sub, "agent-1.jsonl"), [
+    { type: "user", timestamp: "2026-01-01T00:00:00Z", message: { content: "review" } },
+    { type: "assistant", timestamp: "2026-01-01T00:00:30Z", message: { model: "claude-x", usage: { input_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 1, output_tokens: 3 }, content: [{ type: "tool_use", name: "Read", input: {} }] } },
+    { type: "assistant", timestamp: "2026-01-01T00:01:00Z", message: { model: "claude-x", usage: { input_tokens: 4, output_tokens: 2 }, content: [{ type: "text", text: JSON.stringify({ lens: "Edge Cases", summary: "s", findings: [{ severity: "SHOULD FIX", location: "a.js:1", detail: "d" }] }) }] } },
+  ].map((l) => JSON.stringify(l)).join("\n"));
+  const out = join(tmp("out-"), "h");
+  const summary = main(["--out", out, "--projects", root]);
+  assert.equal(summary.runs, 1);
+  assert.equal(summary.findings, 1);
+  const [run] = readFileSync(join(out, "local-runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(run.model, "claude-x");
+  assert.deepEqual(run.usage, { input: 20, output: 5 });
+  assert.equal(run.toolCalls, 1);
+  assert.equal(run.durationMs, 60_000);
+  assert.equal(run.cwd, "/w");
+  assert.deepEqual(run.findings.map((f) => [f.severity, f.location, f.detail]), [["SHOULD FIX", "a.js:1", "d"]]);
+  assert.throws(() => main(["--out", out, "--projects", root]), /Refusing to overwrite/);
+});

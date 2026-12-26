@@ -371,7 +371,7 @@ jobs:
         run: node --test scripts/model-slots.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
-        run: node --test scripts/findings-report.test.mjs
+        run: node --test scripts/findings-report.test.mjs scripts/location-evidence.test.mjs
 
       # Reviewer failures are classified and reported apart from findings
       # (#216); raw provider text never reaches a report.

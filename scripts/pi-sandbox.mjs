@@ -62,8 +62,9 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  * @param {object}  [opts]
  * @param {string}  [opts.modelsConfig]         raw models_config JSON ("" / undefined: none)
  * @param {string}  [opts.model]                model this run uses, for the floor check
- * @param {string[]} [opts.models]              every model this run uses (e.g. one per lens
- *                                              under a preset); checked with `model`, each one
+ * @param {string[]} [opts.models]              every model this run may use (one per lens
+ *                                              under a preset, and every entry of each lens's
+ *                                              fallback chain, #212); checked with `model`
  * @param {boolean} [opts.allowUnflooredModel]  the CI `allow_unfloored_model` escape hatch
  * @param {string}  [opts.tmpRoot]              parent dir (default os.tmpdir())
  * @param {boolean} [opts.cleanupOnExit]        also delete on process exit and SIGINT/SIGTERM/SIGHUP
@@ -87,7 +88,7 @@ export function createPiSandbox({
       const floored = floorModelIds(config);
       if (!used.length && floored.length) {
         throw new Error(
-          `MODELS_CONFIG sets a zdr/data_collection floor for ${floored.map((i) => `'${i}'`).join(", ")} ` +
+          `The routing floors (MODELS_CONFIG, or the preset's models_config) set a zdr/data_collection floor for ${floored.map((i) => `'${i}'`).join(", ")} ` +
           `but no model is pinned, so pi would run its default model with none of that floor ` +
           `in force. Pin the model (--model / MODEL / BPR_MODEL), or set ALLOW_UNFLOORED_MODEL=true ` +
           `to state that running unfloored is intended.`,
@@ -165,11 +166,18 @@ export async function withPiSandbox(opts, fn) {
   }
 }
 
-/** Sandbox options from the environment, named as the action's step env is. */
-export function sandboxOptionsFromEnv(env, model) {
+/**
+ * Sandbox options from the environment, named as the action's step env is.
+ * `model` may be one model or every model of the run's chains (#212).
+ * `fallbackConfig` is a preset's models_config, used when MODELS_CONFIG is
+ * unset: an explicit value wins, field by field, as in the action.
+ */
+export function sandboxOptionsFromEnv(env, model, { fallbackConfig = "" } = {}) {
+  const models = Array.isArray(model) ? model.filter(Boolean) : [];
   return {
-    modelsConfig: env.MODELS_CONFIG || "",
-    model: model || "",
+    modelsConfig: (env.MODELS_CONFIG || "").trim() ? env.MODELS_CONFIG : fallbackConfig || "",
+    model: Array.isArray(model) ? models[0] || "" : model || "",
+    models,
     allowUnflooredModel: env.ALLOW_UNFLOORED_MODEL === "true",
   };
 }

@@ -48,26 +48,49 @@ export function reviewError(result, expectedLens) {
 
 /**
  * The lines a unified diff shows, per path: every new-side line of each hunk
- * (added and context), and for a deleted file its old-side lines. Returns null
- * for a diff with no hunks, which gives nothing to judge a location against.
+ * (added and context), and for a deleted file its old-side lines. A hunk that
+ * only deletes lines (`+N,0`) shows no new-side line, so it is anchored at the
+ * lines that bracket the removal, N and N+1 (line 1 at the top of the file): a
+ * finding on the removed code points there. Returns null for a diff with no
+ * hunks, which gives nothing to judge a location against.
+ *
+ * Parsed with hunk state: inside a hunk, its counts say how many old and new
+ * lines follow, so a removed line that reads `--- x` or an added line that
+ * reads `+++ y` is content, never a file header.
  * @returns {Map<string, Array<[number, number]>> | null}  path -> [start, end] ranges
  */
 export function changedLines(diffText) {
   const byPath = new Map();
   let oldPath = null, newPath = null;
+  let oldLeft = 0, newLeft = 0;
   const strip = (p) => (p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p);
+  // A header path may be followed by a tab and a timestamp (diff -u).
+  const headerPath = (line) => line.slice(4).split("\t")[0].trim();
   for (const line of String(diffText ?? "").split("\n")) {
+    if (oldLeft > 0 || newLeft > 0) {
+      const c = line[0];
+      if (c === " ") { oldLeft--; newLeft--; continue; }
+      if (c === "-") { oldLeft--; continue; }
+      if (c === "+") { newLeft--; continue; }
+      if (c === "\\") continue; // "\ No newline at end of file"
+      // Anything else ends a malformed or truncated hunk; read it as a header.
+      oldLeft = newLeft = 0;
+    }
     if (line.startsWith("diff --git ")) { oldPath = newPath = null; continue; }
-    if (line.startsWith("--- ")) { oldPath = line.slice(4).trim(); continue; }
-    if (line.startsWith("+++ ")) { newPath = line.slice(4).trim(); continue; }
+    if (line.startsWith("--- ")) { oldPath = headerPath(line); continue; }
+    if (line.startsWith("+++ ")) { newPath = headerPath(line); continue; }
     const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-    if (!m || (!newPath && !oldPath)) continue;
+    if (!m) continue;
+    oldLeft = Number(m[2] ?? 1);
+    newLeft = Number(m[4] ?? 1);
+    if (!newPath && !oldPath) continue;
     const deleted = newPath === "/dev/null";
     const path = strip(deleted ? oldPath : newPath);
     const start = Number(deleted ? m[1] : m[3]);
     const count = Number((deleted ? m[2] : m[4]) ?? 1);
     if (!byPath.has(path)) byPath.set(path, []);
     if (count > 0) byPath.get(path).push([start, start + count - 1]);
+    else if (!deleted) byPath.get(path).push(start > 0 ? [start, start + 1] : [1, 1]);
   }
   return byPath.size ? byPath : null;
 }

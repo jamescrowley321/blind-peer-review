@@ -24,6 +24,8 @@ from .bounds import InputError
 
 EXIT_OK, EXIT_INTERNAL, EXIT_INPUT, EXIT_MODELS_MISSING, EXIT_BELOW_THRESHOLD = 0, 1, 2, 3, 4
 
+SPAN_UNITS = "codepoints"
+
 ADVISORY = (
     "Advisory only: these scores rank and pre-screen evidence. They never block or clear a finding."
 )
@@ -61,7 +63,15 @@ def _nli(payload, home):
 
     pairs = bounds.validate_nli(payload)
     model, ranker = load_nli_engines(home)
-    return {"advisory": True, "note": ADVISORY, "models": _pins(["nli", "reranker"]), "results": run_nli(pairs, model, ranker)}
+    return {
+        "advisory": True,
+        "note": ADVISORY,
+        "models": _pins(["nli", "reranker"]),
+        # Offsets into each passage, in Unicode code points (Python str
+        # indices). The Node bridge converts them to UTF-16 code units.
+        "span_units": SPAN_UNITS,
+        "results": run_nli(pairs, model, ranker),
+    }
 
 
 def _benchmark(fixture_path, home):

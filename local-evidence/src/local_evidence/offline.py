@@ -3,7 +3,8 @@
 Two layers. The environment flags make huggingface_hub and transformers refuse
 to reach the Hub (they are read at import time, so this runs before either is
 imported). The socket guard is the backstop: if anything still tries to open a
-network connection, it fails loudly instead of downloading quietly.
+network connection, send a datagram or resolve a host name, it fails loudly
+instead of downloading quietly.
 """
 
 import socket
@@ -30,27 +31,53 @@ def enforce_offline(env):
     return env
 
 
+# Name resolution goes out over the network (DNS over UDP or TCP), so every
+# resolver entry point is refused, not just getaddrinfo.
+GUARDED_FUNCTIONS = (
+    "create_connection",
+    "getaddrinfo",
+    "gethostbyname",
+    "gethostbyname_ex",
+    "gethostbyaddr",
+    "getnameinfo",
+)
+# connect/connect_ex cover TCP and connected UDP; sendto/sendmsg cover
+# unconnected UDP datagrams, which never call connect.
+GUARDED_METHODS = ("connect", "connect_ex", "sendto", "sendmsg")
+
+
 def block_network():
-    """Refuse every non-AF_UNIX connection and DNS lookup. Returns `restore`."""
-    saved = (socket.socket.connect, socket.socket.connect_ex, socket.create_connection, socket.getaddrinfo)
+    """Refuse every non-AF_UNIX connection or datagram, and every DNS lookup. Returns `restore`.
+
+    This is a backstop, not a sandbox: it patches the `socket` module, so code
+    that bound a function (`from socket import getaddrinfo`) before it ran, or
+    that calls into C directly, is not covered. The offline env flags are the
+    first line.
+    """
+    saved_functions = {n: getattr(socket, n) for n in GUARDED_FUNCTIONS if hasattr(socket, n)}
+    saved_methods = {n: getattr(socket.socket, n) for n in GUARDED_METHODS if hasattr(socket.socket, n)}
+    unix = getattr(socket, "AF_UNIX", None)
 
     def refuse(*_a, **_k):
-        raise NetworkBlocked("local-evidence is offline outside `setup`; refusing a network connection")
+        raise NetworkBlocked("local-evidence is offline outside `setup`; refusing a network connection or lookup")
 
     def guarded(original):
-        def connect(self, address, *a, **k):
-            if self.family == getattr(socket, "AF_UNIX", None):
-                return original(self, address, *a, **k)
+        def method(self, *a, **k):
+            if unix is not None and self.family == unix:
+                return original(self, *a, **k)
             refuse()
 
-        return connect
+        return method
 
-    socket.socket.connect = guarded(saved[0])
-    socket.socket.connect_ex = guarded(saved[1])
-    socket.create_connection = refuse
-    socket.getaddrinfo = refuse
+    for n in saved_functions:
+        setattr(socket, n, refuse)
+    for n, original in saved_methods.items():
+        setattr(socket.socket, n, guarded(original))
 
     def restore():
-        socket.socket.connect, socket.socket.connect_ex, socket.create_connection, socket.getaddrinfo = saved
+        for n, original in saved_functions.items():
+            setattr(socket, n, original)
+        for n, original in saved_methods.items():
+            setattr(socket.socket, n, original)
 
     return restore

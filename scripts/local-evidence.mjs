@@ -261,12 +261,70 @@ export async function runLocalEvidence(subcommand, payload, opts = {}) {
     return fail("failed", `local-evidence ${subcommand} exited ${r.code ?? r.signal}: ${r.stderr.trim()}`);
   }
   if (!isObject || cliError) return fail("malformed_output", `local-evidence ${subcommand} did not return a JSON object`);
+  if (subcommand === "nli") {
+    // Against what was actually sent, not the caller's (mutable) payload.
+    const problem = spansToUtf16(body, JSON.parse(input));
+    if (problem) return fail("malformed_output", `local-evidence nli: ${problem}`);
+  }
   return { available: true, ok: true, result: body };
+}
+
+/**
+ * [start, end) in Unicode code points -> [start, end) in UTF-16 code units of
+ * `text`, so `text.slice(start, end)` is the same text Python's
+ * `text[start:end]` is. null if the span is not two integers within `text`.
+ */
+export function codePointSpanToUtf16(text, span) {
+  if (!Array.isArray(span) || span.length !== 2 || !span.every(Number.isInteger)) return null;
+  const [s, e] = span;
+  if (s < 0 || e < s) return null;
+  let cp = 0;
+  let unit = 0;
+  let start = s === 0 ? 0 : null;
+  // for...of walks code points; a lone surrogate is one, as it is in Python.
+  for (const ch of text) {
+    unit += ch.length;
+    cp += 1;
+    if (cp === s) start = unit;
+    if (cp === e) return start === null ? null : [start, unit];
+  }
+  return e === 0 && start === 0 ? [0, 0] : null;
+}
+
+// The CLI reports offsets in code points (Python str indices). JavaScript
+// strings index by UTF-16 code unit, so every astral character (emoji, many
+// CJK extensions, math letters) before a span would shift it. Rewrite them in
+// place against the passages this call sent. Returns a problem, or null.
+function spansToUtf16(body, pairs) {
+  if (body.span_units !== undefined && body.span_units !== "codepoints") {
+    return `unknown span_units ${JSON.stringify(body.span_units)}`;
+  }
+  if (!Array.isArray(body.results) || !Array.isArray(pairs) || body.results.length !== pairs.length) {
+    return "results do not line up with the pairs sent";
+  }
+  for (const [i, res] of body.results.entries()) {
+    const passage = pairs[i]?.passage;
+    if (!res || typeof res !== "object" || typeof passage !== "string") return `result ${i} is not an object for a passage`;
+    const spans = [res, ...(Array.isArray(res.considered) ? res.considered : [])];
+    for (const holder of spans) {
+      const key = holder === res ? "evidence_span" : "span";
+      if (holder === res && res.evidence_span === undefined) continue;
+      const converted = holder && typeof holder === "object" ? codePointSpanToUtf16(passage, holder[key]) : null;
+      if (!converted) return `result ${i} has a ${key} outside its passage: ${JSON.stringify(holder?.[key])}`;
+      holder[key] = converted;
+    }
+  }
+  body.span_units = "utf16";
+  return null;
 }
 
 /** { queries: string[], passages: string[], top_k?, candidates? } -> ranked passage indices. */
 export const retrieve = (request, opts) => runLocalEvidence("retrieve", request, opts);
-/** [{ claim, passage }] -> [{ label, scores, evidence_span, considered, ... }]. */
+/**
+ * [{ claim, passage }] -> [{ label, scores, evidence_span, considered, ... }].
+ * Spans are [start, end) in UTF-16 code units (`span_units: "utf16"`), so
+ * `passage.slice(...evidence_span)` is the evidence window.
+ */
 export const nli = (pairs, opts) => runLocalEvidence("nli", pairs, opts);
 
 /** The line a review prints when local evidence did not contribute. null when it did. */

@@ -31,6 +31,8 @@
 //     so callers must also pass --no-approve to stop a repo under review from
 //     turning retries back on (docs/security.md, "Project trust").
 //
+// Which floors apply (MODELS_CONFIG, a preset, or the user's
+// ~/.config/blind-peer-review/models.json) is decided by routing-floors.mjs.
 // Routing floors are written by models-config.mjs's writeModelsConfig — the same
 // function and the same allowlist the action uses in CI — and the compliance
 // floor check fails here exactly as it fails the CI step.
@@ -150,13 +152,16 @@ export async function withPiSandbox(opts, fn) {
 /**
  * Sandbox options from the environment, named as the action's step env is.
  * `model` may be one model or every model of the run's chains (#212).
- * `fallbackConfig` is a preset's models_config, used when MODELS_CONFIG is
- * unset: an explicit value wins, field by field, as in the action.
+ * `floors` is routing-floors.mjs's resolveFloors() result (MODELS_CONFIG, then
+ * a preset's models_config, then the user file, #238); when given, its
+ * models_config is used as is. Without it, `fallbackConfig` is a preset's
+ * models_config, used when MODELS_CONFIG is unset: an explicit value wins,
+ * field by field, as in the action.
  */
-export function sandboxOptionsFromEnv(env, model, { fallbackConfig = "" } = {}) {
+export function sandboxOptionsFromEnv(env, model, { fallbackConfig = "", floors = null } = {}) {
   const models = Array.isArray(model) ? model.filter(Boolean) : [];
   return {
-    modelsConfig: (env.MODELS_CONFIG || "").trim() ? env.MODELS_CONFIG : fallbackConfig || "",
+    modelsConfig: floors ? floors.modelsConfig : (env.MODELS_CONFIG || "").trim() ? env.MODELS_CONFIG : fallbackConfig || "",
     model: Array.isArray(model) ? models[0] || "" : model || "",
     models,
     allowUnflooredModel: env.ALLOW_UNFLOORED_MODEL === "true",

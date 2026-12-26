@@ -218,7 +218,7 @@ function runLocal(t, { env = {}, exitCode = 0 } = {}) {
   const { stub, record } = stubPi(scratch(t, "bpr-sandbox-bin-"), exitCode);
   const before = snapshot(join(home, ".pi"));
   const base = { ...process.env };
-  for (const k of ["MODELS_CONFIG", "ALLOW_UNFLOORED_MODEL", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "MODEL"]) delete base[k];
+  for (const k of ["MODELS_CONFIG", "ALLOW_UNFLOORED_MODEL", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "MODEL", "XDG_CONFIG_HOME"]) delete base[k];
   const run = spawnSync(process.execPath, [runner, "--lens", "security"], {
     cwd: repo, encoding: "utf8", timeout: 20_000,
     env: { ...base, HOME: home, TMPDIR: tmp, PI_BIN: stub, OPENROUTER_API_KEY: "sk-env-key-456", ...env },

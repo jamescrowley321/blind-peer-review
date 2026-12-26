@@ -36,8 +36,11 @@
 // pi runs against a private, temporary config, never your ~/.pi/agent: its
 // built-in retries and auto-compaction are off, and the key is read from the
 // environment only. Routing floors come from MODELS_CONFIG (the same JSON and
-// allowlist as the action's `models_config` input); ALLOW_UNFLOORED_MODEL=true
-// is the same escape hatch as `allow_unfloored_model`.
+// allowlist as the action's `models_config` input), else the preset's
+// models_config, else your own $XDG_CONFIG_HOME/blind-peer-review/models.json
+// (default ~/.config), and never from the repo under review. Which one applies
+// is printed at start-up. ALLOW_UNFLOORED_MODEL=true is the same escape hatch
+// as `allow_unfloored_model`.
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -54,6 +57,7 @@ const { writeLocalReport } = reportTools;
 
 import { scopeDiff } from "./scope-diff.mjs";
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+import { describeFloors, resolveFloors } from "./routing-floors.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
@@ -205,18 +209,22 @@ const changed = changedLines(diff);
 
 // One private pi config for the whole run, deleted on every way out: normal
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
-let sandbox;
+let sandbox, floors;
 try {
   // Every model any selected lens may fall back to is checked against the
   // floors, as the first is (#212). A preset's floors apply unless
   // MODELS_CONFIG is set, field by field as in the action.
+  // The floors come from MODELS_CONFIG, else the preset, else the user's own
+  // file — never from the repo under review (#238).
   const runModels = [...new Set(lenses.flatMap((k) => models.chainFor(k)))];
-  const fallbackConfig = models.preset ? JSON.stringify(models.preset.models_config) : "";
-  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, runModels, { fallbackConfig }), cleanupOnExit: true });
+  floors = resolveFloors({ env: process.env, preset: models.preset, repo });
+  for (const w of floors.warnings) console.error(`warning: ${w}`);
+  sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, runModels, { floors }), cleanupOnExit: true });
 } catch (e) {
   console.error(`error: ${e.message}`);
   process.exit(1);
 }
+console.log(describeFloors(floors));
 for (const w of sandbox.warnings) console.error(`warning: ${w}`);
 const piEnv = sandbox.env(process.env);
 

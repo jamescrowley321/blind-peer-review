@@ -76,7 +76,7 @@ function runStep(name, { cwd, env }) {
 // ---------------------------------------------------------------------------
 describe("claude.yml gap 1: nothing in the session can post, and the post step publishes only the fixed file", () => {
   test("the allowlist was found (so nothing below passes vacuously)", () => {
-    assert.ok(grants.includes("Write") && grants.includes("Read"), `could not read --allowedTools from ${WF_PATH}`);
+    assert.ok(grants.includes("Skill") && grants.includes("Read"), `could not read --allowedTools from ${WF_PATH}`);
   });
 
   test("no gh pr comment / gh issue comment grant, so no free-form --body-file", () => {
@@ -113,7 +113,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
   });
 
   // The post step, run for real.
-  function postFixture({ review, symlinkTo, noFile } = {}) {
+  function postFixture({ review, symlinkTo, noFile, env = {}, jqrc } = {}) {
     const dir = scratch();
     const tmp = join(dir, "runner-temp");
     const post = join(tmp, "bpr-post");
@@ -122,6 +122,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     mkdirSync(trusted, { recursive: true });
     writeFileSync(join(trusted, "ignored-overrides.md"), "> **Note:** lens overrides ... were ignored\n");
     const file = join(post, "review.md");
+    if (jqrc) writeFileSync(join(tmp, ".jq"), jqrc); // runStep's HOME is RUNNER_TEMP
     if (symlinkTo) symlinkSync(symlinkTo, file);
     else if (!noFile) writeFileSync(file, review);
     const bin = stubGh(dir);
@@ -131,6 +132,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
         PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, REPO: "acme/widget", PR_NUMBER: "14", HEAD_SHA: HEAD,
         REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x",
         SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "ghs_jobtoken000000000000000000000000000", SECRET_3: "",
+        ...env,
       },
     });
     const posted = existsSync(join(dir, "posted.md")) ? readFileSync(join(dir, "posted.md"), "utf8") : null;
@@ -224,6 +226,58 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     for (const rule of ["Edit(/${{ runner.temp }}/_runner_file_commands/**)", "Bash(*GITHUB_ENV*)", "Bash(*GITHUB_PATH*)", "Bash(*BASH_ENV*)"]) {
       assert.ok(denied.split(",").includes(rule), `--disallowedTools lacks ${rule}`);
     }
+  });
+
+  // #253 items 5-7.
+  test("the job's OIDC request token refuses the post (#253)", () => {
+    const oidc = "OIDCREQUESTTOKENVALUE0123456789abcdefABCDEF";
+    const r = postFixture({ review: good(`quoted: ${oidc}`), env: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: oidc } });
+    assert.notEqual(r.status, 0, "posted a review containing the OIDC request token");
+    assert.equal(r.posted, null);
+    assert.ok(!(r.stdout + r.stderr).includes(oidc), "the step echoed the token");
+    // Unset (a job without id-token: write) is not a needle that matches everything.
+    assert.equal(postFixture({ review: good(), env: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: "" } }).status, 0);
+  });
+
+  test("a credential split across lines still refuses the post (#253)", () => {
+    const r = postFixture({ review: good("quoted: sk-ant-oat01-SECRET\nSECRETSECRET  SECRET") });
+    assert.notEqual(r.status, 0, "posted a review holding a line-wrapped credential");
+    assert.equal(r.posted, null);
+  });
+
+  test("a ~/.jq the session left behind cannot pass an incomplete review (#253)", () => {
+    const jqrc = "def test($a): true; def test($a; $b): true; def contains($x): true; def all(g; c): true;\n";
+    const r = postFixture({ review: "## Blind peer review — PR #140\nnothing else", jqrc });
+    assert.notEqual(r.status, 0, "~/.jq redefined the completeness check");
+    assert.equal(r.posted, null);
+  });
+
+  // Claude Code Bash rules are globs over the command text; `*` is any run of characters.
+  const bashDenies = denied.split(",").filter((d) => d.startsWith("Bash(")).map((d) => new RegExp(
+    "^" + d.slice(5, -1).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*") + "$"));
+  const bashDenied = (cmd) => bashDenies.some((re) => re.test(cmd));
+
+  test("Bash text naming the runner's credential files is denied, as /proc is (#253)", () => {
+    for (const rule of ["Read(//**/.credentials*)", "Read(//**/.runner)"]) assert.ok(denied.split(",").includes(rule), `--disallowedTools lacks ${rule}`);
+    for (const cmd of ["cat /home/runner/actions-runner/.credentials", "head -c 400 /home/runner/actions-runner/.credentials_rsaparams",
+      "cat /home/runner/actions-runner/.runner", "ls -a /home/runner/actions-runner/.cred*", "tail ../../../actions-runner/.runn*"]) {
+      assert.ok(bashDenied(cmd), `not denied: ${cmd}`);
+    }
+    // Routine review commands stay allowed.
+    for (const cmd of ["cat .blind-peer-review/out/review-diff.patch", "git diff origin/main...HEAD -- scripts/",
+      "ls /home/runner/work/_temp/bpr-trusted/base", "grep -n credential README.md"]) {
+      assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
+    }
+  });
+
+  test("file writes are granted by path, only to the skill's output and the review file (#253)", () => {
+    assert.ok(!grants.includes("Write") && !grants.includes("Edit"), "a bare Write/Edit grant lets the session write anywhere the runner user can");
+    assert.deepEqual(grants.filter((g) => /^(Write|Edit|MultiEdit|NotebookEdit)\b/.test(g)).sort(), [
+      "Edit(/${{ github.workspace }}/.blind-peer-review/out/**)",
+      "Edit(/${{ runner.temp }}/bpr-post/review.md)",
+    ]);
+    const staging = extractStepScript(wf, "Stage trusted review inputs from the base branch", "run");
+    assert.match(staging, /post="\$RUNNER_TEMP\/bpr-post"/, "the review file grant no longer matches the staged path");
   });
 });
 

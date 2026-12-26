@@ -280,6 +280,12 @@ jobs:
       - name: Unit-test trusted base lens overrides (immutable base, fail closed)
         run: node --test scripts/trusted-lens.test.mjs
 
+      # claude.yml's session can post nothing (a later step publishes one fixed,
+      # scanned file) and takes lens personas only from the PR's base commit.
+      # Runs the workflow's own step scripts against a stub gh and a real repo.
+      - name: Unit-test claude.yml's untrusted-input guards (fixed review file, base-branch lenses)
+        run: node --test scripts/claude-workflow.test.mjs
+
       # The free local eval path. Its danger is that a run through it looks like
       # a measurement of the model named by --model; these pin what keeps the two
       # distinguishable.

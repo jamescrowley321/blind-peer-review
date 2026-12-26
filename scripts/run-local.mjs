@@ -77,7 +77,7 @@ import { isFatalChainError, LensChainError, lensOutcome, resolveMaxAttempts, run
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
 import familyTools from "./model-family.cjs";
-const { applyFamilyPolicy, commitMessages, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
+const { applyFamilyPolicy, commitMessages, textCut, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 import ledgerTools from "./attempt-ledger.cjs";
 const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
@@ -243,6 +243,12 @@ if (familySettings.policy !== "off") {
     if (familySettings.policy === "require") { console.error(`error: family_policy require: could not read the commit messages on ${base}..HEAD`); process.exit(1); }
     console.error(`warning: could not read the commit messages on ${base}..HEAD; the author is taken from --author-model alone`);
     commitText = "";
+  }
+  // Past the scan cap the later commits' trailers are unread: same rule.
+  const cut = textCut(commitText);
+  if (cut) {
+    if (familySettings.policy === "require") { console.error(`error: family_policy require: ${cut}`); process.exit(1); }
+    console.error(`warning: ${cut}`);
   }
 }
 const author = resolveAuthor({ declared: familySettings.declared, untrustedText: commitText });

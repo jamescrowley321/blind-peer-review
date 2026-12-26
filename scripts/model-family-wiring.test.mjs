@@ -86,14 +86,14 @@ describe("the CI chain under family_policy", () => {
 
 // ── CI lens job: the posted review ───────────────────────────────────────────
 
-function fakeGitHub({ body = "", commits = [], reviews = [] } = {}) {
+function fakeGitHub({ body = "", commits = [], reviews = [], commitCount } = {}) {
   const calls = { createReview: [] };
   const github = {
     paginate: async (fn, args) => (await fn(args)).data,
     graphql: async () => ({}),
     rest: {
       pulls: {
-        get: async () => ({ data: { head: { sha: SHA }, body } }),
+        get: async () => ({ data: { head: { sha: SHA }, body, commits: commitCount ?? commits.length } }),
         listCommits: async () => ({ data: commits.map((message) => ({ commit: { message } })) }),
         listFiles: async () => ({ data: [{ filename: "src/app.js", status: "modified", patch: "@@ -1,3 +1,4 @@\n a\n+b\n c\n d" }] }),
         listReviews: async () => ({ data: reviews }),
@@ -247,18 +247,43 @@ describe("resolving the author in CI", () => {
     assert.deepEqual(JSON.parse(core.outputs.author), { status: "declared", families: ["zhipu"] });
   });
 
-  test("250 or more commits: require fails closed, warn warns (review of #259)", async () => {
+  test("unread commits: require fails closed and warn warns only when the PR has more than were listed", async () => {
     const commits = Array.from({ length: 250 }, (_, i) => `c${i}`);
+    const go = async (policy, commitCount) => {
+      const core = fakeCore();
+      await fam.run({ core, github: fakeGitHub({ commits, commitCount }).github, context, env: { FAMILY_POLICY: policy, AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+      return core;
+    };
+    // Exactly 250: every commit was listed, nothing is unread.
+    const exact = await go("require", 250);
+    assert.equal(exact.failed, null);
+    assert.ok(!exact.warnings.some((w) => /commits/.test(w)));
+    // 251: GitHub listed 250, one is unread.
+    assert.match((await go("require", 251)).failed || "", /require.*251 commits.*250/);
+    const warn = await go("warn", 251);
+    assert.equal(warn.failed, null);
+    assert.ok(warn.warnings.some((w) => /251 commits/.test(w)));
+  });
+
+  test("the 4 MiB total cut: require fails closed, warn warns", async () => {
+    // 80 messages of 60 KiB each: every one is under the per-message cap, together over 4 MiB.
+    const commits = Array.from({ length: 80 }, (_, i) => `c${i}\n\n${"x ".repeat(30 * 1024)}`);
     const req = fakeCore();
     await fam.run({ core: req, github: fakeGitHub({ commits }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
-    assert.match(req.failed || "", /require.*250/);
+    assert.match(req.failed || "", /require.*4 MiB/);
     const warn = fakeCore();
     await fam.run({ core: warn, github: fakeGitHub({ commits }).github, context, env: { FAMILY_POLICY: "warn", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
     assert.equal(warn.failed, null);
-    assert.ok(warn.warnings.some((w) => /250/.test(w)));
-    const few = fakeCore();
-    await fam.run({ core: few, github: fakeGitHub({ commits: commits.slice(0, 249) }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
-    assert.equal(few.failed, null);
+    assert.ok(warn.warnings.some((w) => /4 MiB/.test(w)));
+  });
+
+  test("a commit message over 64 KiB keeps the trailer at its end", async () => {
+    const core = fakeCore();
+    const huge = "feat: big\n\n" + "filler line\n".repeat(20_000) + "\n" + CLAUDE_TRAILER;
+    assert.ok(huge.length > 64 * 1024);
+    await fam.run({ core, github: fakeGitHub({ commits: [huge] }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.equal(core.failed, null);
+    assert.deepEqual(JSON.parse(core.outputs.author), { status: "declared", families: ["anthropic"] });
   });
 
   test("an invalid trusted input fails the step", async () => {
@@ -343,6 +368,8 @@ describe("action.yml wiring", () => {
     const write = steps.find((s) => s.name.startsWith("Write pi models.json"));
     assert.match(write.if, /inputs\.mode == 'lens'/);
     assert.match(write.if, /steps\.chain\.outputs\.independence_block == ''/);
+    const text = readFileSync(join(ROOT, "action.yml"), "utf8");
+    assert.doesNotMatch(text, /Runs for every lens so an empty\/omitted input/, "the stale-file comment names the blocked-lens exception");
   });
 });
 

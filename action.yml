@@ -498,8 +498,10 @@ runs:
     #    price-sort, precision, maker-ignore) are enforced on the provider request,
     #    not just at the account level. Validation + filesystem logic lives in
     #    scripts/models-config.mjs (unit-tested in scripts/models-config.test.mjs);
-    #    this step just invokes it. Runs for every lens so an empty/omitted input
-    #    also removes any stale file left on a non-ephemeral runner. The validator
+    #    this step just invokes it. Runs for every lens that will call a model, so
+    #    an empty/omitted input also removes any stale file left on a
+    #    non-ephemeral runner. A lens blocked by family_policy require (#218)
+    #    skips it: it runs no model, so no stale file is ever read. The validator
     #    enforces a STRICT ALLOWLIST — only
     #    providers.<provider>.modelOverrides.<model>.compat.openRouterRouting with
     #    safe scalar/array keys — so a models_config that tries to override

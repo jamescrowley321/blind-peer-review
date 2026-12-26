@@ -199,22 +199,45 @@ function capText(s, n) {
   return t.length <= n ? t : `${t.slice(0, n / 2)}\n${t.slice(-n / 2)}`;
 }
 
+/** Why the total cap would drop part of `text`, or null when it all fits. */
+function textCut(text) {
+  return text && text.length > MAX_TEXT
+    ? `the PR's provenance text is ${Math.ceil(text.length / 1024)} KiB, over the 4 MiB scan cap, so the end of it (later commits' trailers) was not read`
+    : null;
+}
+
 /** Every line cut to MAX_LINE, the whole to MAX_TEXT. */
 function capLines(text) {
   const t = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
   return t.split(/\r?\n/).map((l) => (l.length > MAX_LINE ? l.slice(0, MAX_LINE) : l));
 }
 
+// Characters that can appear in a model id. Anything else separates tokens,
+// so a comma list, `key=value`, a Markdown link or a table cell splits into
+// its ids. One linear split, no backtracking.
+const NOT_SLUG_CHAR = /[^A-Za-z0-9._:\/@+~-]+/;
+const MAX_TOKEN_SCAN = 1024;            // a URL may carry an id deep in its path
+const MAX_SEGMENTS = 32;
+
+/** Families of the `prefix/name` pairs in one token: `openrouter.ai/qwen/x`, `model:z-ai/x`. */
+function familiesInToken(token, out) {
+  if (!token.includes("/") || token.length > MAX_TOKEN_SCAN) return;
+  const segs = token.split("/").slice(0, MAX_SEGMENTS);
+  for (let i = 0; i + 1 < segs.length; i++) {
+    // `model:z-ai` -> `z-ai`; a trailing `.`/`:` on the name is punctuation.
+    const prefix = segs[i].slice(segs[i].lastIndexOf(":") + 1);
+    const name = segs[i + 1].replace(/[.:@+~-]+$/, "");
+    if (!prefix || !name || prefix.length > MAX_TOKEN || name.length > MAX_TOKEN) continue;
+    const f = familyOf(`${prefix}/${name}`);
+    if (f !== UNKNOWN) out.push(f);
+  }
+}
+
 function familiesInText(text) {
   const t = text.length > MAX_SECTION ? text.slice(0, MAX_SECTION) : text;
   const out = [];
   for (const [re, family] of WORDS) if (re.test(t)) out.push(family);
-  for (const raw of t.split(/\s+/)) {
-    if (!raw.includes("/") || raw.length > MAX_TOKEN + 8) continue;
-    const token = raw.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9]+$/, "");
-    const f = familyOf(token);
-    if (f !== UNKNOWN) out.push(f);
-  }
+  for (const token of t.split(NOT_SLUG_CHAR)) familiesInToken(token, out);
   return out;
 }
 
@@ -551,10 +574,17 @@ async function run({ core, github, context, env }) {
     const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
     const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: prNumber, per_page: 100 });
     text = [capText(pr.data?.body, MAX_MESSAGE), ...commits.map((c) => capText(c?.commit?.message, MAX_MESSAGE))].join("\n\n");
-    if (commits.length >= 250) {
-      // GitHub lists at most 250 commits: trailers past that are unread, and
-      // they could only have added families. require fails closed.
-      const msg = "the PR has 250 or more commits; GitHub lists only the first 250, so trailers on later commits were not read";
+    // Unread PR text could only have added families, so each way of losing
+    // some is the same rule: require fails closed, warn says so.
+    const lost = [];
+    // GitHub lists at most 250 commits. Unread only when the PR has more.
+    const total = Number(pr.data?.commits);
+    if (Number.isSafeInteger(total) ? total > commits.length : commits.length >= 250) {
+      lost.push(`the PR has ${Number.isSafeInteger(total) ? total : "250 or more"} commits but GitHub listed ${commits.length}, so trailers on the rest were not read`);
+    }
+    const cut = textCut(text);
+    if (cut) lost.push(cut);
+    for (const msg of lost) {
       if (policy === "require") { core.setFailed(`family_policy require: ${msg}. Split the PR, or set family_policy to warn.`); return null; }
       core.warning(`${msg}.`);
     }
@@ -576,6 +606,6 @@ module.exports = {
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   authorFromJson, authorToJson, describeAuthor, addFamilies,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker, renderIndependence,
-  gateIndependence, gapMessage, notIndependent, localFamilySettings, commitMessages,
+  gateIndependence, gapMessage, notIndependent, localFamilySettings, commitMessages, textCut,
   run,
 };

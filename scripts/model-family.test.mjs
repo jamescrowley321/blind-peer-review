@@ -328,23 +328,51 @@ test("addFamilies widens the author for a verifier (#220, #237): never narrower,
 // ── review of #259: bounded work on hostile PR text ──────────────────────────
 
 test("hostile provenance text is scanned in linear time (ReDoS, CWE-1333)", () => {
-  const MB = 1024 * 1024;
-  const hostile = [
-    "## Provenance\n" + "a-".repeat(1.5 * MB),                 // no `/`: the old slug regex backtracked
-    "Provenance: " + "a.".repeat(1.5 * MB),
-    "Author-Model: " + "a-".repeat(1.5 * MB),
-    "Author-Model: " + ",".repeat(2 * MB),
-    "Co-Authored-By: " + "a-".repeat(1.5 * MB),
-    "\n".repeat(3 * MB) + " ".repeat(MB),
-    "## Provenance\n" + "x/".repeat(1.5 * MB),
-    ("## Provenance\n" + "a-".repeat(2000) + "\n").repeat(1000),
+  // Each shape at n and 2n characters (2n is a few MB). Linear work doubles;
+  // the old quadratic slug regex quadrupled, and at this size never finished.
+  // A growth ratio, not a wall-clock budget, so a slow runner does not flake.
+  const shapes = [
+    (n) => "## Provenance\n" + "a-".repeat(n / 2),            // no `/`: the old slug regex backtracked
+    (n) => "Provenance: " + "a.".repeat(n / 2),
+    (n) => "Author-Model: " + "a-".repeat(n / 2),
+    (n) => "Author-Model: " + ",".repeat(n),
+    (n) => "Co-Authored-By: " + "a-".repeat(n / 2),
+    (n) => "\n".repeat(n) + " ".repeat(n / 4),
+    (n) => "## Provenance\n" + "x/".repeat(n / 2),
+    (n) => "## Provenance\n" + "a=b,".repeat(n / 4),
+    (n) => ("## Provenance\n" + "a-".repeat(2000) + "\n").repeat(Math.ceil(n / 4016)),
   ];
-  for (const text of hostile) {
-    const t0 = performance.now();
-    detectAuthorFamilies(text);
-    const ms = performance.now() - t0;
-    assert.ok(ms < 1500, `${JSON.stringify(text.slice(0, 20))}… took ${Math.round(ms)} ms`);
+  const time = (text) => {
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) { const t0 = performance.now(); detectAuthorFamilies(text); best = Math.min(best, performance.now() - t0); }
+    return best;
+  };
+  const N = 1.5 * 1024 * 1024;
+  for (const shape of shapes) {
+    const small = time(shape(N)), big = time(shape(2 * N));
+    const label = JSON.stringify(shape(64).slice(0, 20));
+    assert.ok(big < 3 * small + 50, `${label}: ${Math.round(small)} ms at n, ${Math.round(big)} ms at 2n — not linear`);
+    assert.ok(big < 10_000, `${label}: ${Math.round(big)} ms`);
   }
+});
+
+test("model ids are found in comma lists, key=value, key: value, Markdown links and URLs (no regression from #259)", () => {
+  // Opaque model names, so only the slug's prefix can name the family (the
+  // word list would otherwise find "claude" or "gemini" on its own).
+  const cases = [
+    ["## AI provenance\nanthropic/opaque-1,google/opaque-2", ["anthropic", "google"]],
+    ["## AI provenance\nmodel=anthropic/opaque-1", ["anthropic"]],
+    ["## AI provenance\nmodel:z-ai/opaque-3", ["zhipu"]],
+    ["## AI provenance\nmodel: x-ai/opaque-4", ["xai"]],
+    ["## AI provenance\n[mistralai/opaque-5](https://example.com)", ["mistral"]],
+    ["## AI provenance\nSee [the model](https://openrouter.ai/moonshotai/opaque-6).", ["moonshot"]],
+    ["## AI provenance\n| Model | x-ai/opaque-4 |", ["xai"]],
+    ["## AI provenance\n`google/opaque-2`;", ["google"]],
+    ["## AI provenance\nopenrouter/mistralai/opaque-5.", ["mistral"]],
+    ["## AI provenance\n(anthropic/opaque-1)/(google/opaque-2)", ["anthropic", "google"]],
+    ["## AI provenance\ndocs/notes.md, src/app.js", []],
+  ];
+  for (const [text, want] of cases) assert.deepEqual(detectAuthorFamilies(text), want, text);
 });
 
 test("the caps keep what matters: trailers at the end of a huge message, a family named early in a long section", () => {

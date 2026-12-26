@@ -331,7 +331,7 @@ async function reviewLens(key, log, signal) {
       // same way, so this is a config error that stops the run.
       log(`  ! ${label}: could not run ${PI_BIN}: ${res.error.message}`);
       diagnose(name, res.error.message);
-      return { ok: false, class: classifyFailure({ text: `${res.error.code} ${res.error.message}` }).class, stop: true, fatal: true, note: `could not run ${PI_BIN}`, meta };
+      return { ok: false, class: classifyFailure({ code: res.error.code }).class, stop: true, fatal: true, note: `could not run ${PI_BIN}`, meta };
     }
     const out = res.stdout || "";
     try {

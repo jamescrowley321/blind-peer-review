@@ -304,6 +304,12 @@ jobs:
       - name: Unit-test the local codex eval provider
         run: node --test evals/lib/codex-provider.test.mjs
 
+      # The provider probe (#202): it sends the lens's own routing floor, reads
+      # the same preset-resolved models_config, and fails closed before any
+      # network call on a bad config. All fetches are stubbed; no paid calls.
+      - name: Unit-test the provider probe
+        run: node --test evals/lib/provider-check.test.mjs
+
       # Review-corpus harvester: review-time evidence recovery, format detection
       # and private-source redaction. GitHub is stubbed; nothing is fetched.
       - name: Unit-test the review corpus harvester, filters, screening and lens gate

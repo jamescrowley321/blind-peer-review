@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { probe, requestBudget, classifyStatus, probeOutcome } from "../../scripts/provider-check.mjs";
+import { resolveModelInputs } from "../../scripts/presets.mjs";
 
 const MODEL = "google/gemini-2.5-pro";
 const SECRET = "account-state-and-secret-key";
@@ -214,4 +215,30 @@ test("the action passes the lens's provider to the probe", () => {
   const action = readFileSync(new URL("../../action.yml", import.meta.url), "utf8");
   const step = action.split("- name: Check the provider can be reached")[1].split("\n    - name:")[0];
   assert.match(step, /LENS_PROVIDER: \$\{\{ inputs\.provider \}\}/);
+});
+
+test("the probe reads the same preset-resolved models_config as the lens's models.json step", () => {
+  const action = readFileSync(new URL("../../action.yml", import.meta.url), "utf8");
+  const stepEnv = (name) => {
+    const step = action.split(`- name: ${name}`)[1].split("\n    - name:")[0];
+    const line = (k) => (step.match(new RegExp(`^\\s+${k}: (.+)$`, "m")) || [])[1];
+    return { config: line("MODELS_CONFIG"), allow: line("ALLOW_UNFLOORED_MODEL") };
+  };
+  const lens = stepEnv("Write pi models.json (provider routing guardrails)");
+  const probeStep = stepEnv("Check the provider can be reached");
+  assert.equal(lens.config, "${{ env.EFFECTIVE_MODELS_CONFIG }}");
+  assert.deepEqual(probeStep, lens, "a preset's routing would reach the lens but not the probe");
+});
+
+test("a preset's routing floor is sent with the probe, exactly as the lens gets it", async () => {
+  const actionPath = new URL("../../", import.meta.url).pathname;
+  const { modelsConfig } = resolveModelInputs({ preset: "budget", actionPath });
+  const model = "z-ai/glm-5.2";
+  const expected = JSON.parse(modelsConfig).providers.openrouter.modelOverrides[model].compat.openRouterRouting;
+  assert.equal(expected.data_collection, "deny");
+  let sent;
+  const r = await probe({ model, key: SECRET, modelsConfig, fetchImpl: async (_u, o) => { sent = JSON.parse(o.body).provider; return new Response(answer); } });
+  assert.ok(requestBudget(model), "pick a preset model the pinned snapshot budgets, or no request is made");
+  assert.equal(r.ok, true);
+  assert.deepEqual(sent, expected);
 });

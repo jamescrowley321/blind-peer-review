@@ -370,7 +370,9 @@ runs:
         LENS_MODEL: ${{ inputs.model }}
         LENS_PROVIDER: ${{ inputs.provider }}
         REQUIRE_SUCCESSFUL_PROBE: ${{ inputs.require_successful_probe }}
-        MODELS_CONFIG: ${{ inputs.models_config }}
+        # The same preset-resolved config the models.json step writes, so a
+        # preset's routing floor reaches the probe exactly as it reaches the lens.
+        MODELS_CONFIG: ${{ env.EFFECTIVE_MODELS_CONFIG }}
         ALLOW_UNFLOORED_MODEL: ${{ inputs.allow_unfloored_model }}
       run: node "${{ github.action_path }}/scripts/provider-check.mjs"
 

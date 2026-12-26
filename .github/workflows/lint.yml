@@ -42,6 +42,12 @@ jobs:
             "scripts/parse-and-post.cjs",
             "scripts/check-example.mjs",
             "scripts/citations.cjs",
+            "scripts/local-evidence.mjs",
+            "scripts/local-evidence.test.mjs",
+            "local-evidence/pyproject.toml",
+            "local-evidence/uv.lock",
+            "local-evidence/src/local_evidence/data/models.json",
+            "local-evidence/src/local_evidence/data/benchmark.json",
             "citations/owasp-web-2025.json",
             "citations/owasp-llm-2026.json",
             "citations/owasp-asi-2026.json",
@@ -303,6 +309,15 @@ jobs:
 
       - name: Unit-test local diff scope (branch, working edits, untracked files)
         run: node --test scripts/scope-diff.test.mjs
+
+      # The optional local evidence bridge (local-evidence/, Python). A stub uv
+      # stands in for the package: no Python, torch or model weights here. The
+      # Python unit tests run in their own path-filtered workflow.
+      - name: Syntax-check the local evidence bridge
+        run: node --check scripts/local-evidence.mjs
+
+      - name: Unit-test the local evidence bridge (not installed, timeout, malformed output, offline env, no shell)
+        run: node --test scripts/local-evidence.test.mjs
 
       - name: Validate the example workflow's models_config against the allowlist
         run: node scripts/check-example.mjs

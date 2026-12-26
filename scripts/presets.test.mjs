@@ -147,8 +147,10 @@ test("an unknown lens key fails", () => {
   assert.throws(() => validate(preset({ lens_models: { cold_reed: "z-ai/glm-5.2" } })), /unknown lens: cold_reed/);
 });
 
-test("a non-string lens model fails (a list per lens is #212, not this format yet)", () => {
-  assert.throws(() => validate(preset({ lens_models: { cold_read: ["z-ai/glm-5.2"] } })), /lens_models\.cold_read/);
+test("a lens model is a slug or a list of slugs (a fallback chain, #212); anything else fails", () => {
+  assert.doesNotThrow(() => validate(preset({ lens_models: { cold_read: ["z-ai/glm-5.2"] } })));
+  assert.throws(() => validate(preset({ lens_models: { cold_read: 5 } })), /lens_models\.cold_read/);
+  assert.throws(() => validate(preset({ lens_models: { cold_read: "z-ai/glm-5.2, google/gemini-3.8-flash" } })), /lens_models\.cold_read.*JSON list/);
 });
 
 test("a missing default_model fails", () => {

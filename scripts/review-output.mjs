@@ -16,8 +16,10 @@
 // in a finding's text never starts a line and is never taken for a fence.
 //
 // The extracted value is then validated against the findings contract
-// (reviewError, the local mirror of contracts/review.schema.json). Anything
-// that fails either step is classified `invalid_output` (#216). The reason
+// (reviewError, the local mirror of contracts/review.schema.json) and, when the
+// caller passes the diff's changed lines, every finding's `file:line` must
+// point into the change (#212: "a `file:line` that appears in the change you
+// reviewed"). Anything that fails a step is classified `invalid_output` (#216). The reason
 // (`why`) is this module's own text and may name a JSON parse error, which
 // can quote model output: callers keep it for --private-diagnostics only.
 
@@ -42,6 +44,51 @@ export function reviewError(result, expectedLens) {
     }
   }
   return null;
+}
+
+/**
+ * The lines a unified diff shows, per path: every new-side line of each hunk
+ * (added and context), and for a deleted file its old-side lines. Returns null
+ * for a diff with no hunks, which gives nothing to judge a location against.
+ * @returns {Map<string, Array<[number, number]>> | null}  path -> [start, end] ranges
+ */
+export function changedLines(diffText) {
+  const byPath = new Map();
+  let oldPath = null, newPath = null;
+  const strip = (p) => (p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p);
+  for (const line of String(diffText ?? "").split("\n")) {
+    if (line.startsWith("diff --git ")) { oldPath = newPath = null; continue; }
+    if (line.startsWith("--- ")) { oldPath = line.slice(4).trim(); continue; }
+    if (line.startsWith("+++ ")) { newPath = line.slice(4).trim(); continue; }
+    const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (!m || (!newPath && !oldPath)) continue;
+    const deleted = newPath === "/dev/null";
+    const path = strip(deleted ? oldPath : newPath);
+    const start = Number(deleted ? m[1] : m[3]);
+    const count = Number((deleted ? m[2] : m[4]) ?? 1);
+    if (!byPath.has(path)) byPath.set(path, []);
+    if (count > 0) byPath.get(path).push([start, start + count - 1]);
+  }
+  return byPath.size ? byPath : null;
+}
+
+/**
+ * Findings whose `path:line` (or `path:start-end`) is not in the change. A
+ * location that is not of that form (the PR body, a bare path) is not judged.
+ * @returns {Array<{index: number, location: string}>}
+ */
+export function findingsOutsideDiff(findings, changed) {
+  if (!changed) return [];
+  const out = [];
+  for (const [index, f] of (findings || []).entries()) {
+    const m = String(f?.location ?? "").trim().match(/^(.+?):(\d+)(?:-(\d+))?$/);
+    if (!m) continue;
+    const [lo, hi] = [Number(m[2]), Number(m[3] ?? m[2])];
+    const ranges = changed.get(m[1].replace(/^\.\//, ""));
+    const inside = ranges && ranges.some(([a, b]) => lo <= b && hi >= a);
+    if (!inside) out.push({ index, location: f.location });
+  }
+  return out;
 }
 
 /** Every fenced block in `text`: { tag, body }, or { unclosed: true } for a fence that never closes. */
@@ -81,16 +128,23 @@ export function extractReviewJson(text) {
 /**
  * Extract and validate one lens's review.
  * @param {string} text  the reviewer's final output
- * @param {{lens?: string}} [opts]  the lens name the review must declare
+ * @param {{lens?: string, changed?: Map|null}} [opts]  the lens name the review
+ *   must declare; the diff's changedLines(), to require findings inside it
  * @returns {{ok: true, review: object}
  *         | {ok: false, class: "invalid_output", why: string, parsed: unknown}}
  *   `parsed` is the JSON value when it parsed but failed validation (for
  *   salvageLeads), else null.
  */
-export function parseReviewOutput(text, { lens } = {}) {
+export function parseReviewOutput(text, { lens, changed = null } = {}) {
   const got = extractReviewJson(text);
   if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null };
   const why = reviewError(got.json, lens);
   if (why) return { ok: false, class: "invalid_output", why, parsed: got.json };
+  const outside = findingsOutsideDiff(got.json.findings, changed);
+  if (outside.length) {
+    return { ok: false, class: "invalid_output", parsed: got.json,
+      why: `finding ${outside[0].index} location ${JSON.stringify(outside[0].location)} is outside the changed lines` +
+        (outside.length > 1 ? ` (and ${outside.length - 1} more)` : "") };
+  }
   return { ok: true, review: got.json };
 }

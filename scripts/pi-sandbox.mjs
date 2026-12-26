@@ -62,6 +62,8 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  * @param {object}  [opts]
  * @param {string}  [opts.modelsConfig]         raw models_config JSON ("" / undefined: none)
  * @param {string}  [opts.model]                model this run uses, for the floor check
+ * @param {string[]} [opts.models]              every model this run may use (each lens's
+ *                                              fallback chain, #212): each is checked
  * @param {boolean} [opts.allowUnflooredModel]  the CI `allow_unfloored_model` escape hatch
  * @param {string}  [opts.tmpRoot]              parent dir (default os.tmpdir())
  * @param {boolean} [opts.cleanupOnExit]        also delete on process exit and SIGINT/SIGTERM/SIGHUP
@@ -69,18 +71,19 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  *            env: (base?: object) => object, cleanup: () => void}}
  */
 export function createPiSandbox({
-  modelsConfig = "", model = "", allowUnflooredModel = false, tmpRoot = tmpdir(), cleanupOnExit = false,
+  modelsConfig = "", model = "", models = [], allowUnflooredModel = false, tmpRoot = tmpdir(), cleanupOnExit = false,
 } = {}) {
   // Validate before touching the filesystem, so a rejected config leaves nothing.
+  // Every model the run may fall back to gets the same check as the first.
   const warnings = [];
   if ((modelsConfig || "").trim()) {
     const config = validateModelsConfig(modelsConfig);
-    if (!allowUnflooredModel) {
-      const gap = complianceFloorGap(config, model);
-      if (gap) throw new Error(gap);
+    for (const m of [...new Set([model, ...models].filter(Boolean))]) {
+      const gap = complianceFloorGap(config, m);
+      if (gap && !allowUnflooredModel) throw new Error(gap);
+      const warning = modelKeyMismatch(config, m);
+      if (warning) warnings.push(warning);
     }
-    const warning = modelKeyMismatch(config, model);
-    if (warning) warnings.push(warning);
   }
 
   const root = mkdtempSync(join(tmpRoot, "bpr-pi-"));
@@ -144,11 +147,18 @@ export async function withPiSandbox(opts, fn) {
   }
 }
 
-/** Sandbox options from the environment, named as the action's step env is. */
-export function sandboxOptionsFromEnv(env, model) {
+/**
+ * Sandbox options from the environment, named as the action's step env is.
+ * `model` may be one model or every model of the run's chains (#212).
+ * `fallbackConfig` is a preset's models_config, used when MODELS_CONFIG is
+ * unset: an explicit value wins, field by field, as in the action.
+ */
+export function sandboxOptionsFromEnv(env, model, { fallbackConfig = "" } = {}) {
+  const models = Array.isArray(model) ? model.filter(Boolean) : [];
   return {
-    modelsConfig: env.MODELS_CONFIG || "",
-    model: model || "",
+    modelsConfig: (env.MODELS_CONFIG || "").trim() ? env.MODELS_CONFIG : fallbackConfig || "",
+    model: Array.isArray(model) ? models[0] || "" : model || "",
+    models,
     allowUnflooredModel: env.ALLOW_UNFLOORED_MODEL === "true",
   };
 }

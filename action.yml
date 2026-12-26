@@ -46,6 +46,11 @@ inputs:
   lens_models:
     description: |
       mode=config: optional per-lens model, `<lens> = <model>` ONE PER LINE.
+      A model may be an ordered fallback chain, `<lens> = <model>, <model>` (at
+      most 5; #212). The matrix entry's `model` is the chain's first model, which
+      is what the lens job runs in CI today; `models` carries the whole chain,
+      and local reviews (scripts/run-local.mjs, scripts/dispatch.mjs) fall back
+      along it. See docs/model-selection.md, "Fallback chains".
       Lenses are not the same kind of work — a policy lens checking a checkbox
       does not need the model a red-team lens needs — and the review job's matrix
       already carries a model per entry, so each lens can run on its own. Any lens
@@ -55,7 +60,7 @@ inputs:
     required: false
     default: ''
   default_model:
-    description: "mode=config: model for any enabled lens with no `lens_models` line. Empty means the action's own default."
+    description: "mode=config: model for any enabled lens with no `lens_models` line, or a fallback chain `<model>, <model>` in the same syntax. Empty means the action's own default."
     required: false
     default: '' 
   preset:
@@ -117,6 +122,9 @@ inputs:
       schema JSON fails the job. When unset/empty, no file is written and any stale file
       from a prior run is removed, so omitting the input is a true no-op. Must be
       workflow-author-controlled; never derive from untrusted PR/issue content.
+      In mode=config it is optional: when given, every model of every
+      `lens_models` / `default_model` fallback chain is checked against its
+      floors, so an unfloored fallback fails the config job (#212).
     required: false
     default: ''
   allow_unfloored_model:
@@ -126,7 +134,8 @@ inputs:
       that combination fails the step, because it routes the diff with none of the
       floor in force on an otherwise green build. Set true only to state that
       running this model unfloored is intended — a floor that covers some models
-      and deliberately not others is fine and does not need this.
+      and deliberately not others is fine and does not need this. In mode=config
+      it applies to the fallback-chain floor check the same way.
     required: false
     default: 'false'
   thinking_level:
@@ -233,6 +242,11 @@ runs:
         LENS_MODELS: ${{ env.EFFECTIVE_LENS_MODELS }}
         DEFAULT_MODEL: ${{ env.EFFECTIVE_DEFAULT_MODEL }}
         PRESET: ${{ inputs.preset }}
+        # When the config job is given models_config (or a preset), every model
+        # of every fallback chain is checked against its floors here, with the
+        # same failure and the same escape hatch as the lens step (#212).
+        MODELS_CONFIG: ${{ env.EFFECTIVE_MODELS_CONFIG }}
+        ALLOW_UNFLOORED_MODEL: ${{ inputs.allow_unfloored_model }}
       run: node "${{ github.action_path }}/scripts/lens-matrix.mjs"
 
     # ── Shared context: resolve the effective PR number and lens display names. ──

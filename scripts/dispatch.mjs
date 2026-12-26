@@ -37,11 +37,18 @@
 //   node scripts/dispatch.mjs --diff <patch> [--reviewer codex|pi|command]
 //                             [--model <id>] [--lens a,b] [--out <dir>]
 //                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
-//                             [--private-diagnostics]
+//                             [--max-attempts <n>] [--private-diagnostics]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
 // Lens processes share one pool of model-call slots: at most N run at once, N
 // from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
+//
+// --model may be a fallback chain, "a/b,c/d" (#212): a provider error, a
+// timeout, a rate limit or an invalid review (bad JSON, a schema failure, a
+// finding outside the changed lines) moves the lens to the next model, up to
+// --max-attempts (else BPR_MAX_ATTEMPTS, else 3); an exhausted budget or a bad
+// key stops the lens and cancels the lenses still queued. The first valid
+// review is final. Every attempt is in the attempt ledger.
 //
 // A lens that fails (provider error, invalid output) is reported in a Tooling
 // lane with a failure class, never as a finding; the raw error text is printed
@@ -65,12 +72,13 @@ const { writeLocalReport } = reportTools;
 
 import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
 import { createSlotPool, resolveSlots, SlotsCancelledError } from "./model-slots.mjs";
-import { parseReviewOutput, reviewError } from "./review-output.mjs";
+import { changedLines, parseReviewOutput, reviewError } from "./review-output.mjs";
+import { isFatalChainError, LensChainError, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, readPiSessionDir, usageFromPiSession } = ledgerTools;
+const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession } = ledgerTools;
 
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
@@ -257,15 +265,15 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots"].includes(a)) {
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
-    opt[({ "--lens-dir": "lensDir" })[a] || a.slice(2)] = value;
+    opt[({ "--lens-dir": "lensDir", "--max-attempts": "maxAttempts" })[a] || a.slice(2)] = value;
   }
   else if (a === "-h" || a === "--help") {
     console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n")
@@ -294,6 +302,13 @@ if (opt.printReviewer) {
 let slots;
 try { slots = resolveSlots({ flag: opt.slots, env: process.env }); }
 catch (e) { die(e.message); }
+let maxAttempts, chain;
+try {
+  ({ maxAttempts } = resolveMaxAttempts({ flag: opt.maxAttempts, env: process.env }));
+  // No model: one attempt on the reviewer's own default.
+  chain = reviewer.model ? parseModelChain(reviewer.model, `model (from ${reviewer.source})`) : [];
+} catch (e) { die(e.message); }
+if (!chain.length) chain = [null];
 
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
@@ -337,7 +352,8 @@ catch (e) { die(e.message); }
 let childEnv = process.env;
 if (reviewer.reviewer === "pi") {
   try {
-    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, reviewer.model), cleanupOnExit: true });
+    // Every model of the chain is checked against the floors (#212).
+    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, chain.filter(Boolean)), cleanupOnExit: true });
     for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
     childEnv = sandbox.env(process.env);
   } catch (e) { die(e.message); }
@@ -369,10 +385,13 @@ function prompt(key) {
   ].join("\n");
 }
 
-// key -> { elapsedMs, usage } for the attempt ledger (#213).
+// key -> that lens's attempts, in order, for the attempt ledger (#213).
 const attempts = new Map();
+// The lines the diff shows: a finding outside them is not a valid review (#212).
+const changed = changedLines(readFileSync(diffPath, "utf8"));
 
-async function dispatch(key) {
+/** One attempt of one lens on one model. Fills `meta` with what the ledger needs. */
+async function dispatch(key, model, meta = {}) {
   let privateOut, lastMsg, sessionDir, started;
   try {
     prepareOutput(join(outDir, `${key}.json`));
@@ -383,7 +402,7 @@ async function dispatch(key) {
     mkdirSync(sessionDir);
   } catch (e) { return { key, ok: false, why: e.message, local: true }; }
   try {
-    const [bin, args] = reviewerArgv(reviewer, { schemaPath, lastMsg, sessionDir });
+    const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath, lastMsg, sessionDir });
     let stdout;
     try {
       const input = prompt(key);
@@ -403,7 +422,7 @@ async function dispatch(key) {
     }
     // One parser for both runners (#230): bare JSON, or exactly one fenced
     // block with or without prose around it, then the findings contract.
-    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name });
+    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name, changed });
     const value = parsed.ok ? parsed.review : parsed.parsed;
     if (value !== null && value !== undefined) writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(value, null, 2)}\n`);
     rmSync(lastMsg, { force: true });
@@ -414,7 +433,8 @@ async function dispatch(key) {
     return { key, ok: true, result: parsed.review };
   } finally {
     if (started !== undefined) {
-      attempts.set(key, { elapsedMs: performance.now() - started, usage: usageFromPiSession(readPiSessionDir(sessionDir)?.text) });
+      const session = readPiSessionDir(sessionDir)?.text;
+      Object.assign(meta, { elapsedMs: performance.now() - started, usage: usageFromPiSession(session), sessionOutcome: outcomeFromPiSession(session) });
     }
     rmSync(privateOut, { recursive: true, force: true });
   }
@@ -423,19 +443,46 @@ async function dispatch(key) {
 const label = reviewer.model ? `${reviewer.reviewer} (${reviewer.model})` : reviewer.reviewer;
 console.log(`Model-call slots: ${slots.slots} (${slots.source})`);
 console.log(`Dispatching ${keys.length} lens(es) to ${label}, one process each: ${keys.join(", ")}`);
-// One slot per lens process, held until it has finished. No fatal classifier is
-// wired in yet (#216/#212): the pool's default cancels queued lenses only on an
-// error marked `fatal: true`, and dispatch() reports failures as values today.
-const pool = createSlotPool({ size: slots.slots });
-const results = await Promise.all(keys.map((key) => pool.schedule(() => dispatch(key)).catch((e) => ({
-  key, ok: false, why: e instanceof SlotsCancelledError ? e.message : `dispatch failed: ${e.message}`,
-}))));
+if (chain.length > maxAttempts) console.log(`Fallback chain of ${chain.length}, at most ${maxAttempts} attempt(s) per lens: ${chain.slice(maxAttempts).join(", ")} will not run`);
+
+/** One lens's whole fallback chain, inside its one slot (#212, #217). Returns dispatch()'s result shape. */
+async function reviewLens(key, signal) {
+  const tried = [];
+  attempts.set(key, tried);
+  const r = await runLensChain({
+    chain, maxAttempts, signal,
+    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage }),
+    attempt: async (model) => {
+      const meta = {};
+      const result = await dispatch(key, model, meta);
+      if (result.ok) return { ok: true, value: result, meta };
+      // A provider failure pi reported in its session beats an unclassified exit.
+      let cls = result.failure?.class || "unknown";
+      if ((cls === "unknown" || cls === "invalid_output") && meta.sessionOutcome) cls = meta.sessionOutcome;
+      if (result.failure) result.failure = { ...result.failure, class: cls };
+      // A local refusal (an output symlink) is not the model's fault: stop.
+      return { ok: false, class: cls, stop: Boolean(result.local), value: result, meta };
+    },
+  });
+  return r.ok ? r.value : r.last?.value ?? { key, ok: false, why: "cancelled before its first attempt", failure: { class: r.class } };
+}
+
+// A chain stopped on an exhausted budget or a bad key is fatal (#216 classes,
+// #212): queued lenses are cancelled and never start; running ones stop
+// before their next attempt.
+const pool = createSlotPool({ size: slots.slots, isFatal: isFatalChainError });
+const results = await Promise.all(keys.map((key) => pool.schedule(({ signal }) => reviewLens(key, signal)).catch((e) => {
+  if (e instanceof LensChainError) return e.result.last.value;
+  if (e instanceof SlotsCancelledError) {
+    return { key, ok: false, why: e.message, failure: { class: e.cause instanceof LensChainError ? e.cause.failureClass : "unknown" } };
+  }
+  return { key, ok: false, why: `dispatch failed: ${e.message}` };
+})));
 
 const { verdict, passed, rows } = adjudicate(results);
 const ledger = createLedger();
 for (const r of rows) {
-  if (attempts.has(r.key)) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, requestedModel: reviewer.model,
-    ...attempts.get(r.key), outcome: r.verdict === "FAILED" ? r.failure?.class || "unknown" : "ok" });
+  for (const a of attempts.get(r.key) || []) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, ...a });
 }
 try {
   const byResult = new Map(results.map((r) => [r.key, r]));

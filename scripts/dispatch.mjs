@@ -52,8 +52,8 @@
 // from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
 //
 // --model may be a fallback chain, "a/b,c/d" (#212): a provider error, a
-// timeout, a rate limit or an invalid review (bad JSON, a schema failure, a
-// finding outside the changed lines) moves the lens to the next model, up to
+// timeout, a rate limit or an invalid review (bad JSON or a schema failure)
+// moves the lens to the next model, up to
 // --max-attempts (else BPR_MAX_ATTEMPTS, else 3); an exhausted budget or a bad
 // key stops the lens and cancels the lenses still queued. The first valid
 // review is final. Every attempt is in the attempt ledger.
@@ -315,9 +315,8 @@ export function adjudicate(results) {
       continue;
     }
     const mustFix = r.result.findings.filter((f) => f.severity === "MUST FIX");
-    // Findings outside the changed lines were dropped from the review (#239):
-    // flagged as leads, never adjudicated.
-    const leads = salvageLeads({ findings: r.outside || [] });
+    // Findings outside the changed lines stay in the review, severity kept and
+    // marked [UNVERIFIED LOCATION] (#201). Leads come only from a failed attempt.
     const carried = r.carriedFrom?.length ? `, MUST FIX carried from attempt ${r.carriedFrom.join(", ")}` : "";
     const incomplete = r.incomplete ? `; the chain did not complete (${r.incomplete})` : "";
     rows.push({
@@ -325,7 +324,7 @@ export function adjudicate(results) {
       verdict: mustFix.length ? "BLOCK" : "PASS",
       note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX${carried}${incomplete}`,
       mustFix,
-      ...(leads.length || r.leads?.length ? { leads: [...leads, ...(r.leads || [])] } : {}),
+      ...(r.leads?.length ? { leads: r.leads } : {}),
     });
   }
   // BLOCK only from a completed lens's MUST FIX; a failure alone is
@@ -557,7 +556,7 @@ async function dispatch(key, model, meta = {}) {
       return { key, ok: false, why: value == null ? `final message is not a review (${parsed.why})` : parsed.why,
         failure: { class: parsed.class }, leads: salvageLeads(value), carried: parsed.carried || [] };
     }
-    return { key, ok: true, result: parsed.review, outside: parsed.outside || [] };
+    return { key, ok: true, result: parsed.review };
   } finally {
     try {
       if (started !== undefined) {

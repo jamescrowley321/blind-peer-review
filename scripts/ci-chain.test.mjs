@@ -198,12 +198,16 @@ describe("the chain's outcome (replayed through runLensChain and lensOutcome)", 
     assert.equal(o.incomplete, false);
   });
 
-  test("a carried MUST FIX outside the change is dropped; with no files, every one is kept", async () => {
+  test("a carried MUST FIX outside the change keeps its severity, marked [UNVERIFIED LOCATION] (#201, as locally)", async () => {
     const bad = JSON.stringify({ lens: LENS, summary: "s", findings: [must("src/other.js:99"), { severity: "X" }] });
     const records = [rec(1, "m/one", { env: envFor(bad), sessionText: session() }), rec(2, "m/two", { env: envFor(review([])) })];
     const r = await replayChain(records, { chain: ["m/one", "m/two"], limit: 2 });
-    assert.equal(ciOutcome(r, CHANGED).state, "PASS");
-    assert.equal(ciOutcome(r, null).state, "BLOCK", "unknown files: losing a blocker is the failure to avoid");
+    const o = ciOutcome(r, CHANGED);
+    assert.equal(o.state, "BLOCK", "a later PASS cannot clear it, wherever it points");
+    assert.match(o.findings[0].detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
+    const unknown = ciOutcome(r, null);
+    assert.equal(unknown.state, "BLOCK", "unknown files: losing a blocker is the failure to avoid");
+    assert.doesNotMatch(unknown.findings[0].detail, /UNVERIFIED/, "with no files nothing is judged");
   });
 
   test("a file GitHub sent no patch for counts as changed on every line", () => {

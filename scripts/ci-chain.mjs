@@ -29,7 +29,7 @@ import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync } from "nod
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { ADVANCE_CLASSES, FATAL_CLASSES, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain, LensChainError } from "./lens-chain.mjs";
-import { changedLines, findingsOutsideDiff } from "./review-output.mjs";
+import { changedLines, markOutsideDiff } from "./review-output.mjs";
 
 const require = createRequire(import.meta.url);
 const { parseAgentReview } = require("./parse-and-post.cjs");
@@ -173,15 +173,15 @@ export function changedFromPrFiles(files) {
 }
 
 /**
- * The lens's final state: the replayed chain with carried MUST FIX findings
- * kept only when they are inside the change (or not a path:line to judge),
- * then lensOutcome. `changed` null (the PR's files could not be read) keeps
- * every carried MUST FIX: dropping a blocker is the failure to avoid.
+ * The lens's final state: the replayed chain with every carried MUST FIX
+ * kept, one outside the change marked `[UNVERIFIED LOCATION:
+ * outside-changed-lines]` with its severity unchanged (#201, the local rule),
+ * then lensOutcome. `changed` null (the PR's files could not be read) judges
+ * no location and marks none.
  */
-export function ciOutcome(result, changed) {
+export function ciOutcome(result, changed, { root } = {}) {
   const carried = (result.carried || []);
-  const outside = new Set(changed ? findingsOutsideDiff(carried, changed).map((x) => x.index) : []);
-  const kept = { ...result, carried: carried.filter((_, i) => !outside.has(i)) };
+  const kept = { ...result, carried: changed ? markOutsideDiff(carried, changed, { root }).findings : carried };
   return { ...lensOutcome(kept, (v) => v.findings), result: kept };
 }
 

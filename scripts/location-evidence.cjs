@@ -84,10 +84,18 @@ async function inspectLocations({ github, owner, repo, headSha, files, findings 
   return results;
 }
 
+// The one way a finding's location is marked as not established: the finding
+// keeps its severity (#201) and its detail says why. CI's post step (#206) and
+// the local runners (a location outside the changed lines) use the same mark,
+// which the combined report lists as an evidence gap.
+function markUnverifiedLocation(finding, reason) {
+  return { ...finding, detail: `[UNVERIFIED LOCATION: ${reason}] ${finding.detail}` };
+}
+
 function locationWarning(evidence) {
   const missing = evidence.flatMap((entry, i) => entry.state === 'verified' ? [] :
     [`#${i + 1} (${entry.reason}${UNCHECKED.has(entry.reason) ? ' — could not be checked, not shown wrong' : ''})`]);
   return missing.length ? `Unverified repository locations: ${missing.join(', ')}. These locations are not established as source evidence.` : '';
 }
 
-module.exports = { inspectLocations, locationWarning, parseLocation, mayAnchorInline };
+module.exports = { inspectLocations, locationWarning, parseLocation, mayAnchorInline, markUnverifiedLocation };

@@ -239,9 +239,10 @@ node scripts/run-local.mjs --model "a/b, c/d" --max-attempts 2
 ```
 
 If a model returns a provider error, times out, is rate-limited, or prints
-something that is not a valid review (not JSON, a schema failure, a finding
-whose `file:line` is outside the changed lines), the lens moves to the next
-model. An exhausted budget or a bad key stops the lens and cancels the lenses
+something that is not a valid review (not JSON, or a schema failure), the lens
+moves to the next model. A finding whose `file:line` is outside the changed
+lines is not a failure: it keeps its severity and is marked
+`[UNVERIFIED LOCATION: outside-changed-lines]`, as in CI. An exhausted budget or a bad key stops the lens and cancels the lenses
 still queued. The first valid review is final; a valid MUST FIX is never
 retried. At most `--max-attempts` (else `BPR_MAX_ATTEMPTS`, else 3) attempts run
 per lens, all inside the lens's one slot. Each attempt is printed

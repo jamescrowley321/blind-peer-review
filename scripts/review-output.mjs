@@ -16,12 +16,24 @@
 // in a finding's text never starts a line and is never taken for a fence.
 //
 // The extracted value is then validated against the findings contract
-// (reviewError, the local mirror of contracts/review.schema.json) and, when the
-// caller passes the diff's changed lines, every finding's `file:line` must
-// point into the change (#212: "a `file:line` that appears in the change you
-// reviewed"). Anything that fails a step is classified `invalid_output` (#216). The reason
-// (`why`) is this module's own text and may name a JSON parse error, which
-// can quote model output: callers keep it for --private-diagnostics only.
+// (reviewError, the local mirror of contracts/review.schema.json). Anything
+// that fails a step is classified `invalid_output` (#216). The reason (`why`)
+// is this module's own text and may name a JSON parse error, which can quote
+// model output: callers keep it for --private-diagnostics only.
+//
+// When the caller passes the diff's changed lines, a finding whose `file:line`
+// does not point into the change keeps its severity and is marked
+// `[UNVERIFIED LOCATION: outside-changed-lines]`, the rule CI applies (#201,
+// #206). A location never makes a review invalid: an out-of-diff MUST FIX
+// still BLOCKs, and an out-of-diff NITPICK never fails a lens.
+
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const { markUnverifiedLocation } = require("./location-evidence.cjs");
+
+/** The reason a finding outside the changed lines is marked with. */
+export const OUTSIDE_CHANGE = "outside-changed-lines";
 
 const OPEN = /^ {0,3}```[ \t]*([A-Za-z0-9_+-]*)[ \t]*$/;
 const CLOSE = /^ {0,3}```[ \t]*$/;
@@ -115,19 +127,30 @@ export function findingsOutsideDiff(findings, changed) {
 }
 
 /**
- * The well-formed MUST FIX findings of a review that failed validation, whose
- * location is inside the change (or is not a `path:line` to judge). A failed
- * attempt carries these forward so that no later attempt can drop them: see
- * lens-chain.mjs, "carried MUST FIX". Only the four contract fields are kept.
+ * `findings` with each one outside the change marked
+ * `[UNVERIFIED LOCATION: outside-changed-lines]`, severity unchanged (#201).
+ * @returns {{findings: object[], outside: Array<{index: number, location: string}>}}
+ */
+export function markOutsideDiff(findings, changed, opts = {}) {
+  const outside = findingsOutsideDiff(findings, changed, opts);
+  const out = new Set(outside.map((x) => x.index));
+  return { findings: (findings || []).map((f, i) => (out.has(i) ? markUnverifiedLocation(f, OUTSIDE_CHANGE) : f)), outside };
+}
+
+/**
+ * The well-formed MUST FIX findings of a review that failed validation. A
+ * failed attempt carries these forward so that no later attempt can drop them:
+ * see lens-chain.mjs, "carried MUST FIX". One outside the change is carried
+ * too, marked as an unverified location, like any other (#201). Only the four
+ * contract fields are kept.
  * @returns {Array<{severity: "MUST FIX", location: string, detail: string, recommendation: string}>}
  */
-export function carriedMustFix(parsed, changed) {
+export function carriedMustFix(parsed, changed, opts = {}) {
   const findings = parsed && typeof parsed === "object" && Array.isArray(parsed.findings) ? parsed.findings : [];
   const wellFormed = findings.filter((f) => f && typeof f === "object" && f.severity === "MUST FIX" &&
-    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()));
-  const outside = new Set(findingsOutsideDiff(wellFormed, changed).map((x) => x.index));
-  return wellFormed.filter((_, i) => !outside.has(i))
+    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()))
     .map((f) => ({ severity: f.severity, location: f.location, detail: f.detail, recommendation: f.recommendation }));
+  return markOutsideDiff(wellFormed, changed, opts).findings;
 }
 
 /** Every fenced block in `text`: { tag, body }, or { unclosed: true } for a fence that never closes. */
@@ -167,37 +190,22 @@ export function extractReviewJson(text) {
 /**
  * Extract and validate one lens's review.
  * @param {string} text  the reviewer's final output
- * @param {{lens?: string, changed?: Map|null}} [opts]  the lens name the review
- *   must declare; the diff's changedLines(), to require findings inside it
- * @returns {{ok: true, review: object, outside: object[]}
+ * @param {{lens?: string, changed?: Map|null, root?: string}} [opts]  the lens
+ *   name the review must declare; the diff's changedLines(), to mark findings
+ *   outside it; the repo root, to read absolute locations against
+ * @returns {{ok: true, review: object, outside: Array<{index: number, location: string}>}
  *         | {ok: false, class: "invalid_output", why: string, parsed: unknown, carried: object[]}}
  *   `parsed` is the JSON value when it parsed but failed validation (for
- *   salvageLeads), else null. `outside` holds the findings dropped from a
- *   valid review for pointing outside the change (leads, never adjudicated).
- *   `carried` holds a failed review's well-formed in-diff MUST FIX findings.
- *
- * Out-of-diff findings: if the review is otherwise valid and still has a MUST
- * FIX inside the change, it is a valid review of its in-diff findings (a
- * BLOCK). Otherwise it is invalid_output and the chain moves on.
+ *   salvageLeads), else null. `outside` names the findings of a valid review
+ *   that point outside the change: they stay in the review, severity kept,
+ *   marked `[UNVERIFIED LOCATION: outside-changed-lines]` (#201). `carried`
+ *   holds a failed review's well-formed MUST FIX findings, marked the same way.
  */
-export function parseReviewOutput(text, { lens, changed = null } = {}) {
+export function parseReviewOutput(text, { lens, changed = null, root } = {}) {
   const got = extractReviewJson(text);
   if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null, carried: [] };
   const why = reviewError(got.json, lens);
-  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed) };
-  const outside = findingsOutsideDiff(got.json.findings, changed);
-  if (outside.length) {
-    const out = new Set(outside.map((x) => x.index));
-    const inside = got.json.findings.filter((_, i) => !out.has(i));
-    // A schema-valid review with a MUST FIX inside the change is a valid BLOCK:
-    // the out-of-diff findings are dropped from it (and flagged as leads by the
-    // caller), never allowed to void the MUST FIX and move the chain on.
-    if (inside.some((f) => f.severity === "MUST FIX")) {
-      return { ok: true, review: { ...got.json, findings: inside }, outside: got.json.findings.filter((_, i) => out.has(i)) };
-    }
-    return { ok: false, class: "invalid_output", parsed: got.json, carried: [],
-      why: `finding ${outside[0].index} location ${JSON.stringify(outside[0].location)} is outside the changed lines` +
-        (outside.length > 1 ? ` (and ${outside.length - 1} more)` : "") };
-  }
-  return { ok: true, review: got.json, outside: [] };
+  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed, { root }) };
+  const { findings, outside } = markOutsideDiff(got.json.findings, changed, { root });
+  return { ok: true, review: outside.length ? { ...got.json, findings } : got.json, outside };
 }

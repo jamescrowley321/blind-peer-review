@@ -15,9 +15,10 @@
 //
 // The policy, keyed on the #216 failure classes:
 //
-//   advance  provider_error, timeout, rate_limit, invalid_output (bad JSON, a
-//            schema failure, a finding outside the changed lines), unknown —
-//            another model may well succeed
+//   advance  provider_error, timeout, rate_limit, invalid_output (bad JSON or
+//            a schema failure), unknown — another model may well succeed. A
+//            finding outside the changed lines is not a failure: it keeps its
+//            severity, marked [UNVERIFIED LOCATION] (#201)
 //   stop     quota (budget exhausted) and auth (missing or bad key) — every
 //            model would fail the same way. The error is fatal for the slot
 //            pool, so lenses still queued are cancelled and never spend.
@@ -25,9 +26,9 @@
 //            a pi binary that cannot be run), optionally as fatal.
 //
 // The first valid result is final. A valid MUST FIX is never retried in the
-// hope of a PASS. A MUST FIX inside the change from an attempt that failed for
-// another reason is carried forward: a later PASS cannot clear it, and a chain
-// that never completes still BLOCKs on it (lensOutcome). Each entry is tried once, in order, and at most
+// hope of a PASS. A MUST FIX from an attempt that failed is carried forward,
+// wherever it points: a later PASS cannot clear it, and a chain that never
+// completes still BLOCKs on it (lensOutcome). Each entry is tried once, in order, and at most
 // `maxAttempts` (default 3) attempts run per lens.
 //
 // The whole chain for one lens runs inside ONE slot-pool task (#217):
@@ -128,7 +129,7 @@ export function isFatalChainError(e) {
  */
 export async function runLensChain({ chain, maxAttempts = DEFAULT_MAX_ATTEMPTS, signal, attempt, onAttempt }) {
   const attempts = [];
-  // MUST FIX findings, inside the change, from attempts that failed (#239):
+  // MUST FIX findings from attempts that failed (#239):
   // on every result, so no way out of the chain can drop them.
   const carried = [];
   let last = null;

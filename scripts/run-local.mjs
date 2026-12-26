@@ -23,9 +23,8 @@
 //
 // Each lens runs a fallback chain of models (#212): --model / MODEL, or the
 // preset's lens_models, may list several ("a/b, c/d"). A provider error, a
-// timeout, a rate limit or an output that is not a valid review (bad JSON, a
-// schema failure, a finding outside the changed lines) moves to the next
-// model; an exhausted budget or a bad key stops the lens and cancels the
+// timeout, a rate limit or an output that is not a valid review (bad JSON or
+// a schema failure) moves to the next model; an exhausted budget or a bad key stops the lens and cancels the
 // lenses still queued. The first valid review is final: a valid MUST FIX is
 // never retried. Every model of every chain must be covered by the routing
 // floors, and every attempt is in the attempt ledger.
@@ -413,21 +412,21 @@ async function reviewLens(key, log, signal) {
     // Adjudicate on the parsed severity, never on the text. A lens that writes
     // "no MUST FIX findings" is a pass, and substring matching would block it.
     // One parser for both runners (#230): bare JSON, or exactly one fenced
-    // block with or without prose around it, then the findings contract, then
-    // every finding inside the changed lines (#212).
+    // block with or without prose around it, then the findings contract. A
+    // finding outside the changed lines keeps its severity, marked (#201).
     const result = parseReviewOutput(out, { lens: name, changed });
     if (!result.ok) {
       // pi can exit 0 after a provider error; its session then says which.
       const failureClass = outcomeFromPiSession(session) || result.class;
       log(`  ! ${label}: ${join(OUT, `${key}.json`)} is not a valid review (${failureClass})`);
       diagnose(name, `${result.why}\n${out}`);
-      // Its in-diff MUST FIX findings are carried: no later attempt can drop them.
+      // Its MUST FIX findings are carried: no later attempt can drop them.
       const carried = result.carried || [];
-      if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX inside the change carried forward`);
+      if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX carried forward`);
       return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta };
     }
-    if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines dropped to leads`);
-    return { ok: true, value: { review: result.review, outside: result.outside || [] }, meta };
+    if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines, kept and marked [UNVERIFIED LOCATION]`);
+    return { ok: true, value: { review: result.review }, meta };
   };
 
   const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push(a) });
@@ -443,8 +442,7 @@ function lensVerdict(key, name, r, log) {
     ? `${o.carried.length} MUST FIX carried from attempt ${[...new Set(o.carried.map((c) => c.attempt))].join(", ")}` : "";
   if (r.ok) {
     log(`  → ${join(OUT, `${key}.json`)} (${o.must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""}${carriedNote ? `; ${carriedNote}` : ""})`);
-    const leads = r.value.outside?.length ? { leads: salvageLeads({ findings: r.value.outside }) } : {};
-    return { key, name, state: o.state, must: o.must, findings: o.findings, ...leads };
+    return { key, name, state: o.state, must: o.must, findings: o.findings };
   }
   if (r.cancelled) log(`  ! run cancelled: no further attempts`);
   else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s)${o.state === "BLOCK" ? "" : " — lens FAILED"}`);

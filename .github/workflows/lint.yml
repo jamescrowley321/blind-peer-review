@@ -32,6 +32,8 @@ jobs:
             "scripts/run-local.mjs",
             "scripts/models-config.mjs",
             "scripts/models-config.test.mjs",
+            "scripts/pi-sandbox.mjs",
+            "scripts/pi-sandbox.test.mjs",
             "scripts/lens-matrix.mjs",
             "scripts/lens-matrix.test.mjs",
             "scripts/yaml-block.mjs",
@@ -292,6 +294,9 @@ jobs:
       # reviewers; no model calls.
       - name: Unit-test out-of-host dispatch (reviewer, lens set, override, verdict)
         run: node --test scripts/dispatch.test.mjs
+
+      - name: Unit-test the isolated pi config for local runs (fake HOME, stub pi)
+        run: node --test scripts/pi-sandbox.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs

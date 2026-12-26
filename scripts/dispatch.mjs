@@ -55,6 +55,8 @@ const { prepareOutput, writeOutput } = outputTools;
 import reportTools from "./findings-report.cjs";
 const { writeLocalReport } = reportTools;
 
+import { createPiSandbox, sandboxOptionsFromEnv } from "./pi-sandbox.mjs";
+
 const run = promisify(execFile);
 const HERE = new URL(".", import.meta.url).pathname;
 const ROOT = resolve(HERE, "..");
@@ -142,6 +144,18 @@ export function resolveReviewer({ flag = null, model = null, env = {}, repoConfi
   return resolved;
 }
 
+/**
+ * pi flags that keep a review read-only and cut off the repo's own agent setup:
+ * no session file, no context files (AGENTS.md/CLAUDE.md), skills, extensions or
+ * MCP servers, project-local .pi/ ignored (--no-approve), read-only tools. Shared
+ * with run-local.mjs so both local pi paths isolate the reviewer the same way.
+ */
+export const PI_ISOLATION_ARGS = Object.freeze([
+  "--no-session",
+  "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
+  "--tools", "read,grep,find,ls",
+]);
+
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
 export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg }) {
   if (reviewer === "codex") {
@@ -158,12 +172,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
   if (reviewer === "pi") {
     // Read-only tools and nothing from the repo's own agent setup: no context
     // files, skills, extensions or MCP servers — the diff is the only input.
-    return ["pi", [
-      "-p", "--no-session",
-      "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp", "--no-approve",
-      "--tools", "read,grep,find,ls",
-      ...(model ? ["--model", model] : []),
-    ]];
+    return ["pi", ["-p", ...PI_ISOLATION_ARGS, ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -325,6 +334,18 @@ const outDir = isAbsolute(opt.out) ? opt.out : resolve(repo, opt.out);
 try { prepareOutput(join(outDir, "review-diff.patch")); }
 catch (e) { die(e.message); }
 
+// pi runs against a private, temporary config (retries and auto-compaction off,
+// routing floors from MODELS_CONFIG), never the user's ~/.pi/agent. One per run,
+// shared by the lens processes; deleted on exit, failure or signal.
+let childEnv = process.env;
+if (reviewer.reviewer === "pi") {
+  try {
+    const sandbox = createPiSandbox({ ...sandboxOptionsFromEnv(process.env, reviewer.model), cleanupOnExit: true });
+    for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
+    childEnv = sandbox.env(process.env);
+  } catch (e) { die(e.message); }
+}
+
 function prompt(key) {
   const lens = byKey.get(key);
   const persona = readFileSync(personaPath(repo, lensDir, key), "utf8").replace(/__PR_NUMBER__/g, "N/A (local)");
@@ -364,7 +385,7 @@ async function dispatch(key) {
     let stdout;
     try {
       const input = prompt(key);
-      const child = run(bin, args, { cwd: repo, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
       child.child.stdin.end(input);
       ({ stdout } = await child);
     } catch (e) {

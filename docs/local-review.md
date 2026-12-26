@@ -262,6 +262,28 @@ pi starts. `dispatch.mjs` takes the same chain in `--model` and the same
 `--max-attempts`. The full rules are in
 [model-selection.md §10](model-selection.md#10-fallback-chains).
 
+### Model-family independence
+
+Both runners check that a lens is not reviewed only by the author's model
+family (#218):
+
+```
+node scripts/run-local.mjs --author-model claude-opus-5-5 --family-policy require
+node scripts/dispatch.mjs --reviewer pi --model "anthropic/claude-sonnet-5,z-ai/glm-5.3" \
+  --author-model claude-opus-5-5 --family-policy require --diff my.patch --repo .
+```
+
+`--family-policy` is `off`, `warn` (default) or `require`, else
+`BPR_FAMILY_POLICY`. `--author-model` is `human` or model ids, else
+`BPR_AUTHOR_MODEL`. `dispatch.mjs` also reads `familyPolicy` and `authorModel`
+from your user config, but never from the repo's own config. `run-local.mjs`
+also reads the `Co-Authored-By:` trailers on `base..HEAD`. Those trailers can
+only add families to the author. Under `warn`, the summary has a **Model
+independence** section, and a reviewer of the author's family is marked "same
+family as the author". Under `require`, such a chain entry is skipped, and a lens
+with no independent entry fails closed. The full rules are in
+[model-selection.md §11](model-selection.md#11-model-family-independence).
+
 The output parser accepts bare JSON, one fenced block, or prose around exactly
 one fenced JSON block (#230); two or more fenced blocks are rejected rather than
 guessed between, and count as `invalid_output`.

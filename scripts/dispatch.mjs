@@ -47,6 +47,7 @@
 //                             [--model <id>] [--lens a,b] [--out <dir>]
 //                             [--lens-dir <dir>] [--repo <dir>] [--slots <n>]
 //                             [--max-attempts <n>] [--private-diagnostics]
+//                             [--family-policy off|warn|require] [--author-model <id|human>]
 //                             [--mode auto|code|documents] [--base <ref>]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
@@ -63,6 +64,13 @@
 // A lens that fails (provider error, invalid output) is reported in a Tooling
 // lane with a failure class, never as a finding; the raw error text is printed
 // only with --private-diagnostics, to this terminal, never into a report.
+//
+// Model-family independence (#218): --family-policy (else BPR_FAMILY_POLICY,
+// else the user config's "familyPolicy", else warn) and --author-model (else
+// BPR_AUTHOR_MODEL, else the user config's "authorModel"). Never from the repo
+// config: the repo under review is the author's. Under require, chain entries
+// of the author's family are skipped, and with none left every lens fails
+// closed; under warn the report says "same family as the author".
 //
 // Exit codes: 0 every lens returned a valid object and none blocked;
 //             1 a lens blocked (MUST FIX: BLOCK) or failed (INCOMPLETE);
@@ -87,6 +95,8 @@ import { changedLines, parseReviewOutput, reviewError } from "./review-output.mj
 import { isFatalChainError, LensChainError, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain } from "./lens-chain.mjs";
 import failureTools from "./reviewer-failure.cjs";
 const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
+import familyTools from "./model-family.cjs";
+const { applyFamilyPolicy, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 
 import { planReview, baseDocumentsConfig, repoReader } from "./document-review.mjs";
 
@@ -179,7 +189,7 @@ export function readConfig(path, exists = existsSync, read = (p) => readFileSync
   try { config = JSON.parse(read(path)); }
   catch (e) { throw new Error(`${path}: not valid JSON (${e.message})`); }
   if (config === null || typeof config !== "object" || Array.isArray(config)) throw new Error(`${path}: must be a JSON object`);
-  const unknown = Object.keys(config).filter((k) => !["reviewer", "model", "command", "documents"].includes(k));
+  const unknown = Object.keys(config).filter((k) => !["reviewer", "model", "command", "documents", "familyPolicy", "authorModel"].includes(k));
   if (unknown.length) throw new Error(`${path}: unknown key(s): ${unknown.join(", ")}`);
   return config;
 }
@@ -310,7 +320,10 @@ export function adjudicate(results) {
     if (!r.ok || why) {
       // Classified, not quoted: `why` may hold provider text (#216). It is kept
       // as a private diagnostic for the terminal, never for a report.
-      const failure = classifyFailure(r.ok ? { kind: "invalid_output" } : { kind: r.failure?.class, text: why });
+      // A lens that failed closed on model-family independence keeps its own class (#218).
+      const failure = r.independence && familyTools.INDEPENDENCE_CLASSES[r.independence.class]
+        ? { lane: "tooling", class: r.independence.class, summary: familyTools.INDEPENDENCE_CLASSES[r.independence.class] }
+        : classifyFailure(r.ok ? { kind: "invalid_output" } : { kind: r.failure?.class, text: why });
       // A local refusal (e.g. an output symlink) is this script's own text,
       // so the terminal note may name it; the report still never does.
       const note = `Tooling (${failure.class}): ${r.local ? why : failure.summary}`;
@@ -348,15 +361,15 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, familyPolicy: null, authorModel: null, printReviewer: false, privateDiagnostics: false };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
-  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts", "--mode", "--base"].includes(a)) {
+  else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts", "--mode", "--base", "--family-policy", "--author-model"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
-    opt[({ "--lens-dir": "lensDir", "--max-attempts": "maxAttempts" })[a] || a.slice(2)] = value;
+    opt[({ "--lens-dir": "lensDir", "--max-attempts": "maxAttempts", "--family-policy": "familyPolicy", "--author-model": "authorModel" })[a] || a.slice(2)] = value;
   }
   else if (a === "-h" || a === "--help") {
     console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n")
@@ -366,17 +379,17 @@ for (let i = 0; i < argv.length; i++) {
 }
 const repo = resolve(opt.repo);
 
-let reviewer, repoConfig;
+let reviewer, repoConfig, familySettings;
 try {
   const userDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   repoConfig = readConfig(join(repo, ".blind-peer-review/config.json"));
-  reviewer = resolveReviewer({
-    flag: opt.reviewer,
-    model: opt.model,
-    env: process.env,
-    repoConfig,
-    userConfig: readConfig(join(userDir, "blind-peer-review/config.json")),
-  });
+  const userConfig = readConfig(join(userDir, "blind-peer-review/config.json"));
+  reviewer = resolveReviewer({ flag: opt.reviewer, model: opt.model, env: process.env, repoConfig, userConfig });
+  // The repo under review may not choose how independence is checked (#218).
+  for (const k of ["familyPolicy", "authorModel"]) {
+    if (repoConfig?.[k] !== undefined) console.error(`dispatch: warning: the repo config's "${k}" is ignored: the repo under review cannot set it; use --${k === "familyPolicy" ? "family-policy" : "author-model"} or your user config`);
+  }
+  familySettings = localFamilySettings({ policyFlag: opt.familyPolicy, authorFlag: opt.authorModel, env: process.env, userConfig });
 } catch (e) { die(e.message); }
 
 // Routing floors for a pi reviewer: MODELS_CONFIG, else the user's own
@@ -404,6 +417,14 @@ try {
   chain = reviewer.model ? parseModelChain(reviewer.model, `model (from ${reviewer.source})`) : [];
 } catch (e) { die(e.message); }
 if (!chain.length) chain = [null];
+// Model-family independence (#218): one chain for every lens, so one check.
+const author = resolveAuthor({ declared: familySettings.declared });
+const family = applyFamilyPolicy(chain, author, { policy: familySettings.policy, reviewer: reviewer.reviewer });
+if (familySettings.policy !== "off") {
+  console.error(`dispatch: model independence: ${familySettings.policy} (${familySettings.sources.policy}); author ${describeAuthor(author)}`);
+  for (const w of family.warnings) console.error(`dispatch: warning: ${w}`);
+}
+if (familySettings.policy === "require") chain = family.run;
 
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
@@ -471,7 +492,8 @@ const reaper = createReaper({ warn: (m) => console.error(`dispatch: warning: ${m
 // exit, failure or signal, after the reviewer processes are stopped (the
 // reaper's cleanups run last-in, first-out and after every child is gone).
 let childEnv = process.env;
-if (reviewer.reviewer === "pi") {
+// A require block runs no reviewer, so there is no chain to sandbox (#218).
+if (reviewer.reviewer === "pi" && !family.blocked) {
   try {
     // Every model of the chain is checked against the floors (#212).
     const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, chain.filter(Boolean), { floors }));
@@ -609,6 +631,7 @@ if (chain.length > maxAttempts) console.log(`Fallback chain of ${chain.length}, 
 async function reviewLens(key, signal) {
   const tried = [];
   attempts.set(key, tried);
+  if (family.blocked) return { key, ok: false, why: `family_policy require: ${family.blocked.reason}`, local: true, failure: { class: family.blocked.class }, independence: family.blocked };
   const r = await runLensChain({
     chain, maxAttempts, signal,
     onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage, planned: Math.min(chain.length, maxAttempts) }),
@@ -636,7 +659,7 @@ async function reviewLens(key, signal) {
 function chainResult(key, r) {
   const o = lensOutcome(r, (v) => v.result.findings);
   const carried = o.carried.length ? { carriedFrom: [...new Set(o.carried.map((c) => c.attempt))] } : {};
-  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried };
+  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried, model: r.model };
   if (o.state === "BLOCK") {
     return { key, ok: true, ...carried, incomplete: r.class, leads: r.last?.value?.leads || [],
       result: { lens: byKey.get(key).name, summary: `MUST FIX carried from a failed attempt; the chain did not complete (${r.class}).`, findings: o.findings } };
@@ -665,10 +688,19 @@ const ledger = createLedger();
 for (const r of rows) {
   for (const a of attempts.get(r.key) || []) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, ...a });
 }
+const byResult = new Map(results.map((r) => [r.key, r]));
+// Model-family coverage (#218): the lenses that completed, by the model of
+// their final successful attempt. A gap is reported, never enforced.
+const independence = familySettings.policy === "off" ? null : {
+  policy: familySettings.policy, author,
+  coverage: coverage(rows.filter((r) => !family.blocked).map((r) => ({ lens: byKey.get(r.key).name, reviewer: reviewer.reviewer,
+    model: byResult.get(r.key).model ?? null, completed: r.verdict !== "FAILED" && !byResult.get(r.key).incomplete })), author),
+  blocked: family.blocked ? rows.map((r) => ({ lens: byKey.get(r.key).name, class: family.blocked.class })) : [],
+};
 try {
-  const byResult = new Map(results.map((r) => [r.key, r]));
   writeLocalReport(outDir, rows.map(({ diagnostic, ...r }) => ({ ...r, name: byKey.get(r.key).name,
-    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts() });
+    ...(byResult.get(r.key).independence ? { independence: byResult.get(r.key).independence } : {}),
+    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts(), independence });
 } catch (e) {
   console.error(`dispatch: warning: combined report could not be written: ${e.message}`);
 }
@@ -690,8 +722,12 @@ for (const r of rows) {
 }
 
 for (const line of ledgerLines(ledger.attempts())) console.log(line);
+if (independence) for (const line of renderIndependence(independence)) console.log(line);
+if (independence?.coverage.gap) console.error(`dispatch: warning: ${gapMessage(independence)} (reported, not enforced)`);
 console.log(`Verdict: ${verdict}`);
-console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family.`);
+console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). ` + (familySettings.policy === "off"
+  ? "Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family (family_policy off)."
+  : `Reviewer independence from the author: see the Model independence section above (family_policy ${familySettings.policy}).`));
 console.log(`Per-lens objects and combined review-summary.md in ${outDir}/`);
 process.exit(passed ? 0 : 1);
 

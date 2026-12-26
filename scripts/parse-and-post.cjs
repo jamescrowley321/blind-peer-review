@@ -225,7 +225,7 @@ async function run({ core, github, context, env }) {
  * Steps 3-8: render, post, verify, reconcile and clean up. Runs once per lens
  * job, for the final result only.
  */
-async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null, premarked = null }) {
+async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null, marker = null, premarked = null }) {
   const advisory = advisoryMode(env);
   if (advisory === null) { core.setFailed(ADVISORY_INVALID); return null; }
   const lensName = env.LENS_NAME;
@@ -262,7 +262,7 @@ async function postReview({ core, github, context, env, summary, findings, files
   // canonical parser rejects any stray line after a finding, which would leave
   // the gate's combined report unable to show an advisory review's findings.
   const advisoryNote = advisory ? "Advisory only: findings retain their severity; this review does not request changes or create inline threads. A merge gate still blocks on its MUST FIX findings." : "";
-  const body = renderReview(lensName, [summary, warning, advisoryNote].filter(Boolean).join('\n'), displayed);
+  const body = renderReview(lensName, [summary, warning, advisoryNote].filter(Boolean).join('\n'), displayed, { marker });
   // Map of path -> Set of changed line numbers (from unified-diff hunks).
   // Only count real added lines (`+`, not the `+++ ` file header) so the
   // anchor line is always a valid new-file line number >= 1.
@@ -517,6 +517,19 @@ async function runChainPost({ core, github, context, env }) {
   // final outcome (carried MUST FIX included) posts as COMMENT when advisory,
   // and the gate still blocks on its MUST FIX (gate.cjs, #203).
   if (advisoryMode(env) === null) { core.setFailed(ADVISORY_INVALID); return null; }
+  // Model-family independence (#218). Under require, a chain with no
+  // independent entry ran nothing: the lens fails closed with its class.
+  const family = require(__dirname + "/model-family.cjs");
+  let familyPolicy;
+  try { familyPolicy = family.parsePolicy(env.FAMILY_POLICY, "family_policy"); }
+  catch (e) { core.setFailed(`Lens "${lensName}" — ${e.message}`); return null; }
+  const block = String(env.INDEPENDENCE_BLOCK || "").trim();
+  if (block) {
+    const cls = Object.hasOwn(family.INDEPENDENCE_CLASSES, block) ? block : "family_unverified";
+    core.setFailed(`Lens "${lensName}" — model-family independence failed closed (${cls}): ${family.INDEPENDENCE_CLASSES[cls]} ` +
+      `${String(env.INDEPENDENCE_REASON || "").trim()}. Add a model of another family to this lens's chain, or declare the author with author_model.`);
+    return null;
+  }
   const records = chain.readChainAttempts(env.CHAIN_DIR);
   if (!records.length) {
     core.setFailed(env.JOB_STATUS === "cancelled"
@@ -571,6 +584,12 @@ async function runChainPost({ core, github, context, env }) {
   }
   if (o.incomplete) notes.push(`The chain did not complete (${result.class}): this review is the carried MUST FIX only.`);
   else if (result.attempts.length > 1) notes.push(`Reviewed by ${result.model}, attempt ${result.attempts.length} of the fallback chain (${tried}).`);
+  // Which model produced this review, for the gate's coverage (#218). Only a
+  // completed chain's final model counts; an incomplete one is marked so.
+  const reviewModel = o.incomplete ? (result.last?.model || null) : result.model;
+  const ind = family.independenceOf(reviewModel, family.authorFromJson(env.AUTHOR));
+  if (familyPolicy !== "off" && ind.status === "same_family") notes.push(`Model independence (${familyPolicy}): ${ind.reason}.`);
+  const marker = family.reviewMarker({ model: reviewModel, status: ind.status, completed: !o.incomplete });
   const own = o.incomplete ? "" : String(result.value?.summary || "");
   const summary = [own, ...notes].filter(Boolean).join("\n\n");
   // With carried findings, a listFiles failure must not throw again inside
@@ -579,7 +598,7 @@ async function runChainPost({ core, github, context, env }) {
   const marked = new Set(o.marked || []);
   const premarked = new Set(o.findings.flatMap((f, i) => (marked.has(chain.findingIdentity(f)) ? [i] : [])));
   const posted = await postReview({ core, github, context, env, summary, findings: o.findings,
-    files: files ?? (o.carried.length ? [] : null), premarked });
+    files: files ?? (o.carried.length ? [] : null), marker, premarked });
   if (o.incomplete) {
     core.setFailed(`Lens "${lensName}" — the fallback chain did not complete (${tried}); it BLOCKs on ${o.must} carried MUST FIX.`);
   }

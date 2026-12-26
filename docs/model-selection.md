@@ -939,3 +939,135 @@ name). As locally, a finding outside the changed lines is not
 `invalid_output`; it gets no inline comment, and the post step marks one whose
 repository location cannot be verified (#206). Both chains move on for parse,
 schema and provider failures, never for a location.
+
+## 11. Model-family independence
+
+"Blind" review assumes the reviewer does not share the author's blind spots.
+A change written by one model family and reviewed only by that family does not
+meet that assumption, and nothing used to stop it (#218). The check lives in
+`scripts/model-family.cjs`, and all three paths use it: the local runners, the
+CI lens job and the gate.
+
+**Families.** A model id maps to a family by its provider prefix, after the
+`openrouter/` prefix and any `:suffix` (`:free`, `:thinking`) are dropped:
+
+| Prefix | Family |
+|---|---|
+| `anthropic/` | `anthropic` |
+| `openai/` | `openai` |
+| `google/` | `google` |
+| `z-ai/`, `zhipuai/`, `thudm/` | `zhipu` |
+| `deepseek/` | `deepseek` |
+| `meta-llama/` | `meta` |
+| `mistralai/` | `mistral` |
+| `qwen/` | `qwen` |
+| `x-ai/` | `xai` |
+| `moonshotai/` | `moonshot` |
+| `minimax/`, `cohere/`, `amazon/`, `microsoft/` | the same name |
+
+Bare ids map by name, so the subscription id in `claude.yml`
+(`claude-opus-5-5`), Bedrock ids (`us.anthropic.claude-…`), `gpt-…`,
+`gemini-…`, `glm-…` and so on all have a family. Some ids get the explicit
+family `unknown` instead of a guess: an id the table does not cover, a router
+(`openrouter/auto`) and a host that serves several lineages (`nvidia/…`). Another
+version or size of the same family is the same family: `gemini-3.8-flash` and
+`gemini-3.8-pro` give one family, not two. `codex` with no `--model` counts as
+`openai`. Any other reviewer with no model id is `unknown`.
+
+**Who wrote the change.** The author is the union of two sources:
+
+- a **trusted declaration**: the action's `author_model` input, or locally
+  `--author-model` / `BPR_AUTHOR_MODEL` / the user config's `authorModel`. It
+  can be `human`, or model ids and family names separated by commas;
+- **AI provenance found in the PR**: `Co-Authored-By:` trailers on its
+  commits, the PR body's provenance section (a heading or label naming
+  "provenance"), an `Author-Model:` line, and "Generated with Claude Code".
+  Locally, `run-local.mjs` reads the trailers on `base..HEAD`.
+
+The PR's text is written by the author, so it is untrusted, and **it can only
+make the check stricter**. A family it names is added to the author's. Nothing
+it says removes a family, and **nothing it says makes an undeclared author
+known**. The author's status comes from the trusted declaration alone:
+
+- `declared`: the declaration names model ids or families, or names `human`
+  and the PR's provenance adds a family;
+- `human`: declared `human`, and nothing detected;
+- `unknown`: not declared. An unknown author is never assumed independent.
+  Families found in the PR still count against reviewers of those families
+  (`same_family`), but they never make a reviewer independent. A forged
+  `Co-Authored-By: Gemini` on a PR Claude wrote cannot make a Claude reviewer
+  count as independent.
+
+`Author-Model: human` in a PR body changes nothing. Only the trusted
+declaration can say `human`. Tools that can run any family (Copilot, Cursor
+Agent, Windsurf, Aider) add `unknown`. A provenance heading must be
+`## AI provenance` or `## Provenance`. A heading that only mentions the word
+does not count.
+
+**Policy.** `family_policy` (locally `--family-policy` / `BPR_FAMILY_POLICY` /
+the user config's `familyPolicy`):
+
+| Policy | Each lens | The report and gate |
+|---|---|---|
+| `off` | runs its chain as configured | nothing |
+| `warn` (default) | runs its chain as configured. A review by the author's family says "same family as the author" | a **Model independence** section: the author, each lens's model, family and status, and the coverage line |
+| `require` | **skips** every chain entry (#239, #252) that is the author's family or whose independence cannot be shown, and runs the next entry that is independent. With no such entry, the lens **fails closed** with class `same_family` or `family_unverified` and calls no model | as `warn`. A failed-closed lens is missing, so the gate fails. As a backstop, the gate also fails on any completed review that is not shown independent, for example from a lens job given another policy, or a review with no marker |
+
+A chain entry is *independent* when its family is known, is not one of the
+author's families, and the author is known (`declared` or `human`). Under `require`, an undeclared author therefore fails every lens
+closed (`family_unverified`). Declare the author in the workflow, or use
+`warn`.
+
+**Coverage.** A run should have completed reviews from at least **2 distinct
+families independent of the author**. With fewer, the section says **Coverage
+gap**, and the gate and local runners print a warning. The gap is reported,
+never enforced, under every policy. `require` is enforced per lens instead,
+because a run that reviews every lens with one model would otherwise never
+pass: a single `default_model`, or `dispatch.mjs` with its one chain for
+every lens. Only each lens's final successful attempt counts, meaning the
+model that produced the posted review. A lens that completed with an evidence
+gap still counts. A chain that ended on a carried MUST FIX without completing
+does not count.
+
+The report records the families in one line:
+
+```
+<!-- bpr-models:v1 author=anthropic reviewers=google,zhipu -->
+```
+
+`author` is the author's families, `human` or `unknown`. `reviewers` is every
+family that completed a review, including the author's own. Each lens review
+also carries `<!-- bpr-model:v1 model=… family=… independence=… complete=… -->`
+above its findings. The gate reads the model from that marker and works out the
+family again itself. It never trusts the family written in the marker. A
+review with no marker (posted by an older action) counts as completed by an
+`unknown` model.
+
+**Where the setting comes from.** In CI, the setting is a workflow input,
+never something read from the PR head. The **Resolve the author's model
+family** step reads `family_policy` and `author_model`, then reads the PR body
+and commits through the API, before the head is checked out. It passes on the
+policy and the author's families, and only words from a fixed list appear in
+what it passes. Pass the same `family_policy` and `author_model` to every lens
+job and to the gate:
+
+```yaml
+family_policy: require
+author_model: ${{ vars.BPR_AUTHOR_MODEL }}   # e.g. "human" for a human-only repo
+```
+
+Locally, `dispatch.mjs` ignores `familyPolicy` and `authorModel` in the repo's
+own `.blind-peer-review/config.json`, with a warning. That file belongs to the
+change's author, the same reason `command` is refused there.
+
+**For verifiers (#220, #237).** A second-model verifier or a claim verifier
+picks its model with the same functions, so it is independent of both the
+author and the first reviewer:
+
+```js
+const { resolveAuthor, addFamilies, applyFamilyPolicy } = require("./model-family.cjs");
+const author = resolveAuthor({ declared: "anthropic/claude-opus-5.5", untrustedText: prBodyAndCommits });
+// The first reviewer's family counts as the author's too: only ever wider.
+const { run, blocked } = applyFamilyPolicy(candidates, addFamilies(author, [reviewerModel]), { policy: "require" });
+// run: the candidates independent of both, in order. blocked: {class, reason} when none is.
+```

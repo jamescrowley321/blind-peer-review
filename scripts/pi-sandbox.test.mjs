@@ -298,9 +298,15 @@ test("run-local: pi gets a private agent dir with retries/compaction off; ~/.pi/
   // Project-local pi config can't turn retries back on, and the repo under
   // review can't add context files, skills, extensions or MCP servers, or widen
   // the read-only toolset: the same isolation dispatch.mjs --reviewer pi uses.
-  for (const flag of ["--no-approve", "--no-session", "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp"]) {
+  for (const flag of ["--no-approve", "--no-context-files", "--no-skills", "--no-extensions", "--no-mcp"]) {
     assert.ok(r.rec.argv.includes(flag), `run-local pi argv lacks ${flag}: ${r.rec.argv.join(" ")}`);
   }
+  // The session is persisted only into the attempt's private session dir (the
+  // attempt ledger reads it, #213), never pi's default session store.
+  assert.ok(!r.rec.argv.includes("--no-session"));
+  assert.ok(r.rec.argv.includes("--session-dir"), `run-local pi argv lacks --session-dir: ${r.rec.argv.join(" ")}`);
+  const sessionDir = r.rec.argv[r.rec.argv.indexOf("--session-dir") + 1];
+  assert.ok(sessionDir.startsWith(r.tmp), `session dir ${sessionDir} is not under the temp root`);
   assert.equal(r.rec.argv[r.rec.argv.indexOf("--tools") + 1], "read,grep,find,ls");
   // Gone afterwards.
   assert.equal(existsSync(r.rec.agent), false);

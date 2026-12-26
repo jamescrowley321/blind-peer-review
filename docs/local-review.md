@@ -208,6 +208,42 @@ terminal only. The per-lens files in `.blind-peer-review/out/` (for example
 `<key>.json` and `<key>.err` from `run-local.mjs`) still hold the original
 output, so treat that directory as private and don't post it.
 
+### Attempt ledger
+
+Every model attempt a lens makes is recorded in an attempt ledger: requested
+model, served model, pi's provider id, elapsed ms, cost in USD and outcome
+(`ok` or a failure class). It is the `ledger` array in `review-summary.json`, a
+collapsed **Attempt ledger** table in `review-summary.md`, and one console
+line. In CI it appears in each lens job's summary and, via a
+`bpr-attempt-ledger-<lens>` artifact, in the gate's summary, where it also names
+why a missing lens failed. The ledger is display only and never changes a
+verdict.
+
+- **Served model** comes from pi's `responseModel`, which pi sets when the
+  provider reports a model other than the one requested. A difference is
+  flagged as **MISMATCH**, and a line outside the collapsed table counts them.
+  A provider prefix (`openrouter/…`), a thinking suffix (`:high`) or a partial
+  id that pi resolved is not a mismatch; a glob pattern shows `unknown`.
+- **Elapsed** is `unknown` when the runner has no duration, never 0 ms.
+- **Cost** is labelled `reported` when pi marks it as the provider's billed
+  cost (`usage.cost.totalFromProvider`, from OpenRouter's `usage.cost`), and
+  `estimate` when pi priced it from its catalogue. It is `unknown` when it's
+  missing, and is never shown as 0.
+- **Endpoint** (OpenRouter's upstream provider) is not recorded by pi, so it
+  is always empty.
+
+To read these fields, the runners pass pi `--session-dir` with a private
+mode-0700 directory under the system temp dir, never inside the reviewed repo,
+and delete it after the run, even if reading it fails. Lenses run in parallel
+with read tools rooted at the repo, so a session written inside it could be read
+by another lens. If no such directory can be made (for example `TMPDIR` points
+into the repo), pi runs with `--no-session` and the served model and cost read
+`unknown`. In CI the gate reads only each expected lens's own
+`bpr-attempt-ledger-<lens>/<lens>.json`, and keeps only that lens's attempts. `run-local.mjs` therefore no
+longer leaves sessions in `~/.pi/agent/sessions/`. Reviewers other than pi
+(`codex`, `command`) record elapsed time and outcome, with unknown served model
+and cost.
+
 Report text is escaped for Markdown and bounded to 256 KiB. Long fields and
 omitted display entries are marked explicitly; the original per-lens files or
 GitHub reviews retain the complete findings.

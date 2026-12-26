@@ -350,7 +350,8 @@ written to `.blind-peer-review/`.
 claim and pre-screen support with NLI. `setup`
 downloads the weights at pinned commit SHAs; every other command is offline.
 Its scores are advisory: they rank evidence and never block or clear a finding.
-Without it, reviews run and note that local scoring was skipped. See
+No review flow calls it yet (claim checking, #233 / #237, will), so reviews
+run the same with or without it. See
 [`docs/local-evidence.md`](docs/local-evidence.md).
 
 ## Credits & provenance

@@ -95,8 +95,14 @@ error; do not fall back to another reviewer.
   ```
   node ${CLAUDE_PLUGIN_ROOT}/scripts/dispatch.mjs \
     --diff .blind-peer-review/out/review-diff.patch --repo . \
-    --lens "<selected keys joined by commas>" [--reviewer <name>] [--model <id>]
+    --lens "<selected keys joined by commas>" [--reviewer <name>] [--model <id>] \
+    [--author-model <id>]
   ```
+
+  Pass `--author-model` with your own model id when you, the host, wrote the
+  change in this session. The script then checks model-family independence
+  against it (`docs/model-selection.md` §11) and prints a **Model
+  independence** section. Report that section verbatim.
 
   It runs one reviewer process per lens, in parallel, each read-only, and writes
   `.blind-peer-review/out/<key>.json` per lens plus combined `review-summary.md`
@@ -155,6 +161,15 @@ End the summary with this line, verbatim:
 > Reviewed in-host: the lenses ran on the same model family that wrote this diff.
 > A same-family reviewer shares the author's blind spots. CI reviews with a
 > different family — see `docs/model-selection.md`.
+
+Then add one structured line that names the families: the host's family
+(`anthropic` for Claude), and the author's family from the change's AI
+provenance (its `Co-Authored-By:` trailers or provenance section), or
+`unknown` when it declares none:
+
+> Model independence: reviewer family `<host family>` (in-host), author family
+> `<family or unknown>` — <`same family as the author` | `independent` |
+> `unverified (author unknown)`>.
 
 This is a real limitation of the local path, not boilerplate. The lenses here are
 `Task` subagents of the host, so when you author in Claude Code, Claude is

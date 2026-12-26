@@ -8,7 +8,7 @@ const {
   FAMILIES, UNKNOWN, POLICIES, DEFAULT_POLICY, INDEPENDENCE_CLASSES,
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker,
-  renderIndependence, describeAuthor,
+  renderIndependence, describeAuthor, addFamilies,
 } = fam;
 
 test("the vocabulary is closed and frozen", () => {
@@ -282,4 +282,21 @@ test("renderIndependence says same family as the author, and the coverage gap, i
   assert.match(unknown, /Author: unknown \(undeclared; not assumed independent\)/);
   assert.equal(renderIndependence({ policy: "off", author, coverage: c }).length, 0);
   assert.equal(describeAuthor(resolveAuthor({ declared: "human" })), "human (declared)");
+});
+
+test("addFamilies widens the author for a verifier (#220, #237): never narrower, never more trusted", () => {
+  const author = resolveAuthor({ declared: "anthropic/claude-opus-5.5" });
+  const both = addFamilies(author, ["google/gemini-3.8-flash", "acme/widget"]);
+  assert.deepEqual(both.families, ["anthropic", "google", UNKNOWN]);
+  assert.equal(independenceOf("google/gemini-3.8-pro", both).status, "same_family");
+  assert.deepEqual(author.families, ["anthropic"], "the input is not changed");
+  // A human author with a reviewer added is no longer "human".
+  const human = addFamilies(resolveAuthor({ declared: "human" }), ["z-ai/glm-5.3"]);
+  assert.equal(human.status, "declared");
+  assert.equal(independenceOf("google/gemini-3.8-flash", human).status, "independent");
+  // An unknown author stays unknown: adding a reviewer does not make it known.
+  const unknown = addFamilies(resolveAuthor({}), ["z-ai/glm-5.3"]);
+  assert.equal(unknown.status, "unknown");
+  assert.equal(independenceOf("google/gemini-3.8-flash", unknown).status, "unverified");
+  assert.equal(independenceOf("z-ai/glm-5.3", unknown).status, "same_family");
 });

@@ -49,7 +49,8 @@
 // The same functions are used by the local runners (run-local.mjs,
 // dispatch.mjs), the CI lens job (ci-chain.mjs resolve, parse-and-post.cjs)
 // and the gate (gate.cjs). Second-model verification (#220) and claim
-// verification (#237) pick a verifier with independenceOf / applyFamilyPolicy.
+// verification (#237) pick a verifier with applyFamilyPolicy over
+// addFamilies(author, [firstReviewerModel]): independent of both.
 
 const UNKNOWN = "unknown";
 const FAMILIES = Object.freeze([
@@ -249,6 +250,20 @@ function resolveAuthor({ declared = "", untrustedText = "" } = {}) {
   const families = uniqSorted([...d.families, ...detected]);
   const status = d.families.length ? "declared" : families.length ? "detected" : d.human ? "human" : "unknown";
   return { status, families, human: status === "human", declared: [...d.families], detected };
+}
+
+/**
+ * The author with more families treated as its own: for a verifier (#220,
+ * #237) that must be independent of the author AND of the first reviewer.
+ * Only ever widens. An unknown author stays unknown; a human one becomes a
+ * declared set. The input is not changed.
+ */
+function addFamilies(author, models) {
+  const a = author || resolveAuthor({});
+  const added = (models || []).map((m) => familyOf(m));
+  const families = uniqSorted([...a.families, ...added]);
+  const status = a.status === "unknown" ? "unknown" : a.status === "human" ? (families.length ? "declared" : "human") : a.status;
+  return { ...a, families, status, human: status === "human" };
 }
 
 /** An author as passed between CI steps: JSON of {status, families}. Anything malformed is the unknown author. */
@@ -500,7 +515,7 @@ async function run({ core, github, context, env }) {
 module.exports = {
   FAMILIES, UNKNOWN, POLICIES, DEFAULT_POLICY, MIN_FAMILIES, STATUSES, INDEPENDENCE_CLASSES,
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
-  authorFromJson, authorToJson, describeAuthor,
+  authorFromJson, authorToJson, describeAuthor, addFamilies,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker, renderIndependence,
   gateIndependence, gapMessage, localFamilySettings, commitMessages,
   run,

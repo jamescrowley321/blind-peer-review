@@ -17,6 +17,7 @@ import {
   resolveCiChain, readChainAttempts, inert,
 } from "./ci-chain.mjs";
 import { probeClass } from "./provider-check.mjs";
+import { runGateStep } from "../evals/lib/harness.mjs";
 
 const require = createRequire(import.meta.url);
 const { runChainPost } = require("./parse-and-post.cjs");
@@ -251,7 +252,7 @@ function fakeGitHub({ files = [{ filename: "src/app.js", status: "modified", pat
         listFiles, listReviews, listReviewComments, get: async () => ({ data: { head: { sha: SHA } } }),
         createReview: async (args) => {
           calls.createReview.push(args);
-          const r = { id: reviews.length + 1, commit_id: args.commit_id, body: args.body, state: args.event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED", user: { login: "github-actions[bot]" } };
+          const r = { id: reviews.length + 1, submitted_at: "2026-01-01T00:00:00Z", commit_id: args.commit_id, body: args.body, state: args.event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED", user: { login: "github-actions[bot]" } };
           reviews.push(r);
           return { data: r };
         },
@@ -268,13 +269,13 @@ const fakeCore = () => {
 };
 const context = { repo: { owner: "o", repo: "r" }, payload: { pull_request: { number: 7, head: { sha: SHA } } } };
 
-async function post(records, { chain, limit = chain.length } = {}) {
+async function post(records, { chain, limit = chain.length, env = {} } = {}) {
   const d = tmp();
   try {
     for (const r of records) writeChainAttempt(d, r);
     const core = fakeCore();
     const { github, calls } = fakeGitHub();
-    await runChainPost({ core, github, context, env: { LENS_NAME: LENS, LENS_HEADING: HEADING, PR_NUMBER: "7", CHAIN: chain.join(","), LIMIT: String(limit), CHAIN_DIR: d, DISMISS_SUPERSEDED: "false", CLEANUP_AGENT_COMMENTS: "false" } });
+    await runChainPost({ core, github, context, env: { LENS_NAME: LENS, LENS_HEADING: HEADING, PR_NUMBER: "7", CHAIN: chain.join(","), LIMIT: String(limit), CHAIN_DIR: d, DISMISS_SUPERSEDED: "false", CLEANUP_AGENT_COMMENTS: "false", ...env } });
     return { core, calls };
   } finally { rmSync(d, { recursive: true, force: true }); }
 }
@@ -348,6 +349,61 @@ describe("posting the final outcome (runChainPost)", () => {
       assert.equal(calls.createReview[0].event, "REQUEST_CHANGES");
       assert.deepEqual(calls.createReview[0].comments, []);
     } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  // advisory_only (#203): the chain's one posted review is a COMMENT with no
+  // inline threads, and a merge gate still blocks on its MUST FIX, carried ones
+  // included.
+  test("advisory_only: the final outcome posts COMMENT, and the gate still blocks on a carried MUST FIX", async () => {
+    const { core, calls } = await post([
+      rec(1, "m/one", { env: envFor(schemaFail(must())), sessionText: session() }),
+      rec(2, "m/two", { env: envFor(review([])) }),
+    ], { chain: ["m/one", "m/two"], env: { ADVISORY_ONLY: "true" } });
+    assert.equal(core.failed, null);
+    assert.equal(calls.createReview.length, 1);
+    const posted = calls.createReview[0];
+    assert.equal(posted.event, "COMMENT");
+    assert.deepEqual(posted.comments, []);
+    assert.match(posted.body, /Advisory only/);
+    const onPr = { id: 1, commit_id: SHA, state: "COMMENTED", submitted_at: "2026-01-01T00:00:00Z", user: { login: "github-actions[bot]" }, body: posted.body };
+    const gate = await runGateStep({ expected: [LENS], reviews: [onPr], headSha: SHA });
+    assert.equal(gate.passed, false, "advisory_only turned a carried MUST FIX into a passing gate");
+    assert.match(gate.failed, /MUST FIX/);
+  });
+
+  test("advisory_only: an incomplete chain's carried BLOCK posts COMMENT, still fails the job and the gate", async () => {
+    const { core, calls } = await post([
+      rec(1, "m/one", { env: envFor(schemaFail(must())), sessionText: session() }),
+      rec(2, "m/two", { probeClass: "auth", env: envFor("") }),
+    ], { chain: ["m/one", "m/two"], env: { ADVISORY_ONLY: "true" } });
+    assert.equal(calls.createReview[0].event, "COMMENT");
+    assert.match(core.failed, /did not complete/);
+    const onPr = { id: 1, commit_id: SHA, state: "COMMENTED", submitted_at: "2026-01-01T00:00:00Z", user: { login: "github-actions[bot]" }, body: calls.createReview[0].body };
+    assert.equal((await runGateStep({ expected: [LENS], reviews: [onPr], headSha: SHA })).passed, false);
+  });
+
+  test("advisory_only: a fallback PASS posts COMMENT and passes the gate; an invalid value posts nothing", async () => {
+    const ok = await post([
+      rec(1, "m/one", { env: envFor(""), sessionText: session("error", "503") }),
+      rec(2, "m/two", { env: envFor(review([should()])) }),
+    ], { chain: ["m/one", "m/two"], env: { ADVISORY_ONLY: "true" } });
+    assert.equal(ok.calls.createReview[0].event, "COMMENT");
+    const onPr = { id: 1, commit_id: SHA, state: "COMMENTED", submitted_at: "2026-01-01T00:00:00Z", user: { login: "github-actions[bot]" }, body: ok.calls.createReview[0].body };
+    const gate = await runGateStep({ expected: [LENS], reviews: [onPr], headSha: SHA });
+    assert.equal(gate.passed, true, gate.failed);
+    for (const v of ["yes", "", "tru"]) {
+      const bad = await post([rec(1, "m/one", { env: envFor(review([must()])) })], { chain: ["m/one"], env: { ADVISORY_ONLY: v } });
+      assert.equal(bad.calls.createReview.length, 0, v);
+      assert.match(bad.core.failed, /advisory_only/);
+    }
+  });
+
+  test("advisory_only off: a carried MUST FIX still requests changes", async () => {
+    const { calls } = await post([
+      rec(1, "m/one", { env: envFor(schemaFail(must())), sessionText: session() }),
+      rec(2, "m/two", { env: envFor(review([])) }),
+    ], { chain: ["m/one", "m/two"], env: { ADVISORY_ONLY: "false" } });
+    assert.equal(calls.createReview[0].event, "REQUEST_CHANGES");
   });
 
   test("no record at all fails the job without posting", async () => {
@@ -627,6 +683,10 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
       const exprs = [...String(s.run).matchAll(/\$\{\{(.*?)\}\}/g)].map((m) => m[1].trim());
       for (const e of exprs) assert.equal(e, "github.action_path", `${s.name}: run: interpolates ${e}`);
     }
+  });
+
+  test("the post step passes advisory_only; no attempt step posts or reads it", () => {
+    assert.equal(byId.post.env.ADVISORY_ONLY, "${{ inputs.advisory_only }}");
   });
 
   test("model ids reach the attempt steps only from the chain step's outputs", () => {

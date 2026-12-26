@@ -98,6 +98,16 @@ function makeLensMatcher(lensName, rawHeading) {
 }
 
 /**
+ * advisory_only (#203): true, false, or null for anything else. An invalid
+ * value fails before anything is posted, on every posting path.
+ */
+function advisoryMode(env) {
+  const raw = String(env.ADVISORY_ONLY ?? "false").trim().toLowerCase();
+  return raw === "true" ? true : raw === "false" ? false : null;
+}
+const ADVISORY_INVALID = "advisory_only must be true or false; no review was posted.";
+
+/**
  * Steps 1-2: read one attempt's review (the submit_findings file, else the
  * agent's final message) and validate it. Posts nothing and fails nothing:
  * the caller decides (#240), so an attempt can be judged before anything is
@@ -205,6 +215,7 @@ function parseAgentReview({ core, env }) {
 }
 
 async function run({ core, github, context, env }) {
+  if (advisoryMode(env) === null) { core.setFailed(ADVISORY_INVALID); return null; }
   const got = parseAgentReview({ core, env });
   if (!got.ok) { core.setFailed(`Lens "${env.LENS_NAME}" — ${got.why}`); return null; }
   return postReview({ core, github, context, env, summary: got.summary, findings: got.findings });
@@ -215,6 +226,8 @@ async function run({ core, github, context, env }) {
  * job, for the final result only.
  */
 async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null }) {
+  const advisory = advisoryMode(env);
+  if (advisory === null) { core.setFailed(ADVISORY_INVALID); return null; }
   const lensName = env.LENS_NAME;
   const prNumber = Number(env.PR_NUMBER);
   const headSha = await resolveHeadSha({ github, context, env });
@@ -224,7 +237,7 @@ async function postReview({ core, github, context, env, summary, findings, files
   const matchesThisLens = makeLensMatcher(lensName, env.LENS_HEADING);
 
   // ── 3. Render the review body: `## <Lens Name>` + summary + bullets. ──
-  const event = findings.some((f) => f.severity === "MUST FIX") ? "REQUEST_CHANGES" : "COMMENT";
+  const event = !advisory && findings.some((f) => f.severity === "MUST FIX") ? "REQUEST_CHANGES" : "COMMENT";
 
   // ── 4. Build the inline comments: one per finding whose location maps to
   //    a real diff line (computed here, not by the model). Every path MUST
@@ -243,7 +256,11 @@ async function postReview({ core, github, context, env, summary, findings, files
   const displayed = findings.map((finding, index) => evidence[index].state === 'verified' ? finding : {
     ...finding, detail: `[UNVERIFIED LOCATION: ${evidence[index].reason}] ${finding.detail}`,
   });
-  const body = renderReview(lensName, [summary, warning].filter(Boolean).join('\n'), displayed);
+  // The advisory note goes in the summary, above the first finding block: the
+  // canonical parser rejects any stray line after a finding, which would leave
+  // the gate's combined report unable to show an advisory review's findings.
+  const advisoryNote = advisory ? "Advisory only: findings retain their severity; this review does not request changes or create inline threads. A merge gate still blocks on its MUST FIX findings." : "";
+  const body = renderReview(lensName, [summary, warning, advisoryNote].filter(Boolean).join('\n'), displayed);
   // Map of path -> Set of changed line numbers (from unified-diff hunks).
   // Only count real added lines (`+`, not the `+++ ` file header) so the
   // anchor line is always a valid new-file line number >= 1.
@@ -280,6 +297,10 @@ async function postReview({ core, github, context, env, summary, findings, files
     const cited = renderCitations(resolveCitations([f.detail]), String);
     comments.push({ path: loc.path, line: loc.line, body: `[${f.severity}] ${f.detail}\n\nFix: ${f.recommendation}` + (cited.length ? `\n\n${cited.join("\n")}` : "") });
   }
+
+  // Advisory findings remain in the body. Inline threads can independently
+  // block branches requiring conversation resolution, even on COMMENT reviews.
+  if (advisory) comments.length = 0;
 
   // ── 5. Post the review via Octokit (deterministic). ──
   core.info(`Posting review: event=${event}, ${comments.length} inline comment(s), body ${body.length} chars.`);
@@ -336,7 +357,7 @@ async function postReview({ core, github, context, env, summary, findings, files
   const rawDismiss = String(env.DISMISS_SUPERSEDED ?? "true").trim().toLowerCase();
   const TRUTHY = new Set(["true", "1", "yes", "on"]);
   const FALSY = new Set(["false", "0", "no", "off", ""]);
-  const dismissOn = TRUTHY.has(rawDismiss);
+  const dismissOn = !advisory && TRUTHY.has(rawDismiss);
   if (!TRUTHY.has(rawDismiss) && !FALSY.has(rawDismiss)) {
     core.warning(`Unrecognized dismiss_superseded value "${env.DISMISS_SUPERSEDED}" — treating as disabled (expected true/false).`);
   }
@@ -489,6 +510,11 @@ async function runChainPost({ core, github, context, env }) {
   const { describeFailure } = require(__dirname + "/reviewer-failure.cjs");
   const chain = await import(pathToFileURL(path.join(__dirname, "ci-chain.mjs")).href);
   const lensName = env.LENS_NAME;
+  // Checked first: an invalid advisory_only fails before anything is judged
+  // or posted. A valid one reaches postReview, the only posting path, so the
+  // final outcome (carried MUST FIX included) posts as COMMENT when advisory,
+  // and the gate still blocks on its MUST FIX (gate.cjs, #203).
+  if (advisoryMode(env) === null) { core.setFailed(ADVISORY_INVALID); return null; }
   const records = chain.readChainAttempts(env.CHAIN_DIR);
   if (!records.length) {
     core.setFailed(env.JOB_STATUS === "cancelled"

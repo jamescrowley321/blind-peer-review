@@ -895,6 +895,10 @@ action cannot loop over, so `action.yml` unrolls the chain:
    kept. A chain that ends with no valid review posts nothing and fails the job,
    naming each attempt. One that ends with a carried MUST FIX posts that BLOCK
    and fails the job, because the chain did not complete.
+   With `advisory_only: true` (#203), that one review is a COMMENT with no
+   inline threads, and that includes a carried MUST FIX or an incomplete
+   chain's BLOCK. A configured `mode: gate` still fails on its MUST FIX. The
+   validate steps post nothing, so no attempt can get around either rule.
 5. **Record attempt ledger** writes one row per attempt, with its requested
    model and outcome, to the lens's ledger artifact. The gate shows why a lens
    fell back.

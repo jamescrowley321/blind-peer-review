@@ -207,6 +207,11 @@ inputs:
     required: false
     default: 'false'
 
+  advisory_only:
+    description: "mode=lens: true posts COMMENT reviews with findings in the body and no inline threads. Never requests changes or dismisses prior reviews. A separately configured mode=gate still fails on any MUST FIX in an advisory review, so this input cannot turn a BLOCK into a passing gate; for a report-only pilot, omit mode=gate. Invalid values fail before posting."
+    required: false
+    default: 'false'
+
   dismiss_superseded:
     description: "mode=lens: when true (default), once the new review lands the lens dismisses its OWN prior reviews and collapses their inline comments as OUTDATED, so re-runs do not pile up stale noise. Includes prior reviews on the SAME commit: a lens that blocks on PR-body content is cleared by an edit, which changes no SHA, so the clearing run supersedes a review on the commit it is already on. The lens never dismisses the review it just posted, and only ever its own. Set to false to keep every historical review. Best-effort and cosmetic; needs pull-requests write (already required to post)."
     required: false
@@ -636,6 +641,10 @@ runs:
         LIMIT: ${{ steps.chain.outputs.limit }}
         CHAIN_DIR: ${{ runner.temp }}/bpr-chain
         JOB_STATUS: ${{ job.status }}
+        # advisory_only (#203) applies to the one review posted for the chain:
+        # COMMENT, no inline threads, no dismissals. The validate steps post
+        # nothing, so no attempt can bypass it.
+        ADVISORY_ONLY: ${{ inputs.advisory_only }}
         DISMISS_SUPERSEDED: ${{ inputs.dismiss_superseded }}
         CLEANUP_AGENT_COMMENTS: ${{ inputs.cleanup_agent_comments }}
       with:

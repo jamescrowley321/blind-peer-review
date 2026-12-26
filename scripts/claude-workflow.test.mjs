@@ -76,7 +76,7 @@ function runStep(name, { cwd, env }) {
 // ---------------------------------------------------------------------------
 describe("claude.yml gap 1: nothing in the session can post, and the post step publishes only the fixed file", () => {
   test("the allowlist was found (so nothing below passes vacuously)", () => {
-    assert.ok(grants.includes("Write") && grants.includes("Read"), `could not read --allowedTools from ${WF_PATH}`);
+    assert.ok(grants.includes("Skill") && grants.includes("Read"), `could not read --allowedTools from ${WF_PATH}`);
   });
 
   test("no gh pr comment / gh issue comment grant, so no free-form --body-file", () => {
@@ -113,7 +113,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
   });
 
   // The post step, run for real.
-  function postFixture({ review, symlinkTo, noFile } = {}) {
+  function postFixture({ review, symlinkTo, noFile, env = {}, jqrc } = {}) {
     const dir = scratch();
     const tmp = join(dir, "runner-temp");
     const post = join(tmp, "bpr-post");
@@ -122,6 +122,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     mkdirSync(trusted, { recursive: true });
     writeFileSync(join(trusted, "ignored-overrides.md"), "> **Note:** lens overrides ... were ignored\n");
     const file = join(post, "review.md");
+    if (jqrc) writeFileSync(join(tmp, ".jq"), jqrc); // runStep's HOME is RUNNER_TEMP
     if (symlinkTo) symlinkSync(symlinkTo, file);
     else if (!noFile) writeFileSync(file, review);
     const bin = stubGh(dir);
@@ -129,8 +130,9 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
       cwd: dir,
       env: {
         PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, REPO: "acme/widget", PR_NUMBER: "14", HEAD_SHA: HEAD,
-        REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x",
+        REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x", EVENT: "pull_request",
         SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "ghs_jobtoken000000000000000000000000000", SECRET_3: "",
+        ...env,
       },
     });
     const posted = existsSync(join(dir, "posted.md")) ? readFileSync(join(dir, "posted.md"), "utf8") : null;
@@ -196,7 +198,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     assert.match(staging, /review_file=\$post\/review\.md/);
     assert.ok(!/gh pr comment/.test(systemPrompt), "the system prompt still tells the session to run gh pr comment");
     // The prompt step itself: it must receive the path and put it in the prompt.
-    const promptStep = wf.split(/\n      - /).find((st) => /^id: prompt\n/.test(st));
+    const promptStep = wf.split(/\n      - /).find((st) => /^(name: [^\n]*\n\s+)?id: prompt\n/.test(st));
     assert.ok(promptStep, "no prompt step");
     assert.match(promptStep, /REVIEW_FILE: \$\{\{ steps\.trusted\.outputs\.review_file \}\}/);
     assert.match(promptStep, /to exactly \\`\$REVIEW_FILE\\`/);
@@ -224,6 +226,100 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     for (const rule of ["Edit(/${{ runner.temp }}/_runner_file_commands/**)", "Bash(*GITHUB_ENV*)", "Bash(*GITHUB_PATH*)", "Bash(*BASH_ENV*)"]) {
       assert.ok(denied.split(",").includes(rule), `--disallowedTools lacks ${rule}`);
     }
+  });
+
+  // #253 items 5-7.
+  test("the job's OIDC request token refuses the post (#253)", () => {
+    const oidc = "OIDCREQUESTTOKENVALUE0123456789abcdefABCDEF";
+    const r = postFixture({ review: good(`quoted: ${oidc}`), env: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: oidc } });
+    assert.notEqual(r.status, 0, "posted a review containing the OIDC request token");
+    assert.equal(r.posted, null);
+    assert.ok(!(r.stdout + r.stderr).includes(oidc), "the step echoed the token");
+    // Unset (a job without id-token: write) is not a needle that matches everything.
+    assert.equal(postFixture({ review: good(), env: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: "" } }).status, 0);
+  });
+
+  test("a credential split across lines still refuses the post (#253)", () => {
+    const r = postFixture({ review: good("quoted: sk-ant-oat01-SECRET\nSECRETSECRET  SECRET") });
+    assert.notEqual(r.status, 0, "posted a review holding a line-wrapped credential");
+    assert.equal(r.posted, null);
+    // A stored secret with a stray trailing space or CR is still found.
+    for (const stored of ["sk-ant-oat01-SECRETSECRETSECRETSECRET ", "sk-ant-oat01-SECRETSECRETSECRETSECRET\r"]) {
+      const w = postFixture({ review: good("quoted: sk-ant-oat01-SECRETSECRET\nSECRETSECRET"), env: { SECRET_1: stored } });
+      assert.notEqual(w.status, 0, `missed a line-wrapped credential stored as ${JSON.stringify(stored)}`);
+    }
+  });
+
+  test("an empty PR number or head SHA refuses the post (an empty SHA would pass the completeness check)", () => {
+    for (const env of [{ HEAD_SHA: "" }, { PR_NUMBER: "" }]) {
+      const r = postFixture({ review: good(), env });
+      assert.notEqual(r.status, 0, `posted with ${JSON.stringify(env)}`);
+      assert.equal(r.posted, null);
+    }
+  });
+
+  test("a mention review is posted only if the checkout is still the head SHA it names", () => {
+    const dir = scratch();
+    try {
+      execFileSync("git", ["init", "-q", dir]);
+      execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+      const sha = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      const at = (s) => good().replace(HEAD, s);
+      const ok = postFixture({ review: at(sha), env: { EVENT: "issue_comment", HEAD_SHA: sha, GITHUB_WORKSPACE: dir, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      const moved = postFixture({ review: good(), env: { EVENT: "issue_comment", GITHUB_WORKSPACE: dir, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      assert.notEqual(moved.status, 0, "posted a review naming a commit other than the checkout's");
+      assert.equal(moved.posted, null);
+      // A pull_request run checks out the merge commit, so it is not compared.
+      assert.equal(postFixture({ review: good(), env: { EVENT: "pull_request", GITHUB_WORKSPACE: dir } }).status, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a ~/.jq the session left behind cannot pass an incomplete review (#253)", () => {
+    const jqrc = "def test($a): true; def test($a; $b): true; def contains($x): true; def all(g; c): true;\n";
+    const r = postFixture({ review: "## Blind peer review — PR #140\nnothing else", jqrc });
+    assert.notEqual(r.status, 0, "~/.jq redefined the completeness check");
+    assert.equal(r.posted, null);
+  });
+
+  test("every jq in the steps after the session runs with an empty HOME, so ~/.jq is not sourced (#253)", () => {
+    for (const name of ["Post the review", "Check a review verdict was posted", "Summarise Claude tool calls"]) {
+      const script = extractStepScript(wf, name, "run");
+      const bare = script.split("\n").filter((l) => /(^|[\s($])jq\s/.test(l) && !/^\s*#/.test(l)
+        && !/HOME=\/nonexistent (command )?jq /.test(l));
+      const wrapped = /jq\(\) \{ HOME=\/nonexistent command jq "\$@"; \}/.test(script);
+      assert.ok(wrapped || bare.length === 0, `${name}: jq runs with the session's HOME: ${bare.join(" | ")}`);
+    }
+  });
+
+  // Claude Code Bash rules are globs over the command text; `*` is any run of characters.
+  const bashDenies = denied.split(",").filter((d) => d.startsWith("Bash(")).map((d) => new RegExp(
+    "^" + d.slice(5, -1).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*") + "$"));
+  const bashDenied = (cmd) => bashDenies.some((re) => re.test(cmd));
+
+  test("Bash text naming the runner's credential files is denied, as /proc is (#253)", () => {
+    for (const rule of ["Read(//**/.credentials*)", "Read(//**/.runner)"]) assert.ok(denied.split(",").includes(rule), `--disallowedTools lacks ${rule}`);
+    for (const cmd of ["cat /home/runner/actions-runner/.credentials", "head -c 400 /home/runner/actions-runner/.credentials_rsaparams",
+      "cat /home/runner/actions-runner/.runner", "ls -a /home/runner/actions-runner/.cred*", "tail ../../../actions-runner/.runn*"]) {
+      assert.ok(bashDenied(cmd), `not denied: ${cmd}`);
+    }
+    // Routine review commands stay allowed.
+    for (const cmd of ["cat .blind-peer-review/out/review-diff.patch", "git diff origin/main...HEAD -- scripts/",
+      "ls /home/runner/work/_temp/bpr-trusted/base", "grep -n credential README.md"]) {
+      assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
+    }
+  });
+
+  test("file writes are granted by path, only to the skill's output and the review file (#253)", () => {
+    assert.ok(!grants.includes("Write") && !grants.includes("Edit"), "a bare Write/Edit grant lets the session write anywhere the runner user can");
+    assert.deepEqual(grants.filter((g) => /^(Write|Edit|MultiEdit|NotebookEdit)\b/.test(g)).sort(), [
+      "Edit(/${{ github.workspace }}/.blind-peer-review/out/**)",
+      "Edit(/${{ runner.temp }}/bpr-post/review.md)",
+    ]);
+    const staging = extractStepScript(wf, "Stage trusted review inputs from the base branch", "run");
+    assert.match(staging, /post="\$RUNNER_TEMP\/bpr-post"/, "the review file grant no longer matches the staged path");
   });
 });
 
@@ -290,6 +386,11 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
       assert.equal(readFileSync(join(staged, "config.json"), "utf8"), '{"reviewer":"host"}\n');
       assert.equal(statSync(join(staged, "lenses")).mode & 0o222, 0, "the staged lenses are writable");
       assert.match(output, new RegExp(`base_sha=${base}`));
+      // A mention event has no pull_request object: the prompt and post steps
+      // take the PR's number, head and base from these.
+      assert.match(output, /^pr_number=14$/m);
+      assert.match(output, /^head_sha=[0-9a-f]{40}$/m);
+      assert.match(output, /^base_ref=main$/m);
       assert.equal(JSON.parse(readFileSync(join(tmp, "bpr-pr-meta/pr.json"), "utf8")).base_sha, base);
       assert.ok(!existsSync(join(tmp, "bpr-trusted/pr.json")), "the PR's own title and body sit in the trusted directory");
     } finally {
@@ -373,3 +474,106 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     assert.ok(denied.split(",").includes("Edit(/${{ runner.temp }}/bpr-trusted/**)"), "the staged inputs can be edited");
   });
 });
+
+// ---------------------------------------------------------------------------
+// #248 left `@claude review this PR` mentions with no way to deliver a review:
+// the session cannot post, and the review file and "Post the review" were
+// pull_request-only. A review-request mention now takes the same route.
+describe("claude.yml: a review-request mention is written to the fixed file and posted like a PR event", () => {
+  const SHAPES = [
+    /github\.event_name == 'issue_comment' && github\.event\.issue\.pull_request && contains\(github\.event\.comment\.body, '@claude review this PR'\)/,
+    /github\.event_name == 'pull_request_review_comment' && contains\(github\.event\.comment\.body, '@claude review this PR'\)/,
+    /github\.event_name == 'pull_request_review' && contains\(github\.event\.review\.body, '@claude review this PR'\)/,
+  ];
+  const stepBlock = (re) => wf.split(/\n      - /).find((st) => re.test(st)) || "";
+  const header = (block) => block.split(/\n        run: /)[0];
+  const ifOf = (block) => (header(block).match(/\n        if: (?:>-\n)?([\s\S]*?)\n        [a-z-]+:/) || [])[1] || "";
+
+  for (const [name, re] of [["the prompt step", /^name: Build the review prompt\n/], ["Post the review", /^name: Post the review\n/]]) {
+    test(`${name} runs on pull_request and on all three review-request mention shapes`, () => {
+      const cond = ifOf(stepBlock(re));
+      assert.ok(cond, `${name} has no if:`);
+      assert.match(cond, /github\.event_name == 'pull_request'(?!_)/);
+      for (const shape of SHAPES) assert.match(cond, shape, `${name}'s if: misses ${shape}`);
+    });
+  }
+
+  test("PR number and head SHA come from the staging step's API lookup when the event has no pull_request", () => {
+    for (const re of [/^name: Build the review prompt\n/, /^name: Post the review\n/]) {
+      const h = header(stepBlock(re));
+      // Only a pull_request event takes them from the payload: a review event
+      // carries pull_request too, but its SHA may be older than the staged one.
+      assert.match(h, /PR_NUMBER: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.number \|\| steps\.trusted\.outputs\.pr_number \}\}/);
+      assert.match(h, /HEAD_SHA: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.sha \|\| steps\.trusted\.outputs\.head_sha \}\}/);
+    }
+  });
+
+  function runPrompt(env) {
+    const dir = scratch();
+    const out = join(dir, "github-output");
+    writeFileSync(out, "");
+    const r = runStep("Build the review prompt", { cwd: dir, env: { RUNNER_TEMP: dir, GITHUB_OUTPUT: out, REPO: "acme/widget", BASE: "main",
+      PR_NUMBER: "14", HEAD_SHA: HEAD, REVIEW_FILE: "/runner/_temp/bpr-post/review.md", ...env } });
+    const output = readFileSync(out, "utf8");
+    rmSync(dir, { recursive: true, force: true });
+    return { ...r, output };
+  }
+
+  test("a mention gets the review-file instruction in the system prompt, not as `prompt` (which would switch the action to agent mode)", () => {
+    const r = runPrompt({ EVENT: "issue_comment" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(!/^text<</m.test(r.output), "a mention run set the prompt input");
+    const line = (r.output.match(/^mention=(.*)$/m) || [])[1];
+    assert.ok(line, "no mention instruction");
+    assert.ok(line.includes("`/runner/_temp/bpr-post/review.md`") && line.includes("## Blind peer review — PR #14") && line.includes(HEAD));
+    assert.ok(!/["\\$]/.test(line), "the instruction would break out of --append-system-prompt \"...\"");
+    assert.ok(systemPrompt.endsWith("${{ steps.prompt.outputs.mention }}"), "the system prompt does not carry the mention instruction");
+    assert.match(wf, /\n          prompt: \$\{\{ steps\.prompt\.outputs\.text \}\}\n/);
+  });
+
+  test("a pull_request event still gets the review as its prompt", () => {
+    const r = runPrompt({ EVENT: "pull_request" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.output, /^text<<PROMPT_EOF\nRun a blind peer review on pull request #14 in acme\/widget[\s\S]*\nPROMPT_EOF$/m);
+    assert.ok(!/^mention=/m.test(r.output));
+  });
+
+  test("no PR number or head SHA refuses, rather than writing an instruction the post step cannot match", () => {
+    assert.notEqual(runPrompt({ EVENT: "issue_comment", HEAD_SHA: "" }).status, 0);
+    assert.notEqual(runPrompt({ EVENT: "issue_comment", PR_NUMBER: "" }).status, 0);
+  });
+
+  test("\"Check a review verdict was posted\" accepts the comment \"Post the review\" makes, as github-actions[bot]", () => {
+    const check = extractStepScript(wf, "Check a review verdict was posted", "run");
+    assert.match(check, /\.user\.login == "github-actions\[bot\]"/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #248 set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, which sandboxes the session's Bash
+// with bubblewrap. Hosted runners lack bubblewrap and socat, so no Bash command
+// ran and every lens failed.
+describe("claude.yml: the Bash sandbox's dependencies are installed before the session", () => {
+  const steps = wf.split(/\n      - /);
+  const sandboxed = /\n\s+CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "?1"?\n/.test(wf);
+
+  test("the workflow still sets the sandboxing scrub (so the test below is not vacuous)", () => {
+    assert.ok(sandboxed, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is no longer 1; revisit these tests");
+  });
+
+  test("an install step for bubblewrap and socat runs before the action, unconditionally and fail-closed", () => {
+    if (!sandboxed) return;
+    const install = steps.findIndex((st) => /^name: Install the Bash sandbox's dependencies\n/.test(st));
+    const claude = steps.findIndex((st) => /uses: anthropics\/claude-code-action@/.test(st));
+    assert.ok(install > 0, "no step installs the sandbox's dependencies");
+    assert.ok(claude > install, "the sandbox's dependencies are installed after the session starts");
+    const block = steps[install];
+    const header = block.split(/\n        run: /)[0];
+    assert.ok(!/\n        if:/.test(header) && !/continue-on-error/.test(header), "the install step can be skipped or soft-fail");
+    const script = extractStepScript(wf, "Install the Bash sandbox's dependencies", "run");
+    assert.match(script, /apt-get install [^\n]*bubblewrap[^\n]*socat/);
+    assert.match(script, /set -euo pipefail/);
+    assert.match(script, /bwrap [^\n]*true/, "no smoke test that bubblewrap can start a sandbox");
+  });
+});
+

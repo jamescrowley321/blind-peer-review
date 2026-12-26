@@ -202,6 +202,12 @@ jobs:
           path: .review-plugin
           persist-credentials: false
 
+      # Pin the Node major instead of inheriting the runner image's default,
+      # which changes underneath us. Keep in step with package.json `engines`.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
       # When the review started: the check after the action looks only at
       # comments from then on.
       - id: started
@@ -225,7 +231,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - id: claude
-        uses: anthropics/claude-code-action@f27be6b65a4652f08a2ba3cff79114829b588967 # v1.0.252
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         # The lenses are eight subagents. Claude Code runs subagents in the
         # background by default, and two reviews (#148, #149) ended "finished
         # in 54s" with every lens still running and no verdict posted. This

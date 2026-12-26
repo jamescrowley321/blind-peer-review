@@ -184,23 +184,42 @@ const WORDS = [
   // that are also common first names (Devin) are left out.
   [/\b(?:copilot|cursor ?agent|windsurf|aider)\b/i, UNKNOWN],
 ];
-const SLUG_IN_TEXT = /\b[a-z0-9][a-z0-9.-]*\/[a-z0-9][a-z0-9._:-]*/gi;
-// Past this the text is cut: a cap on work, far above a PR body plus 250 commits.
-const MAX_TEXT = 16 * 1024 * 1024;
+// Hard caps on the untrusted text, all linear work (review of #259, CWE-1333).
+// The PR author controls every byte, so no regex here may backtrack over it:
+// slugs are found by splitting on whitespace, never by a greedy pattern.
+const MAX_TEXT = 4 * 1024 * 1024;      // all of it
+const MAX_MESSAGE = 64 * 1024;          // one commit message or the PR body (head + tail kept)
+const MAX_LINE = 4 * 1024;              // one line: a trailer or field is short
+const MAX_SECTION = 16 * 1024;          // one provenance section
+const MAX_TOKEN = 200;                  // a model id (SLUG's own bound)
+
+/** Keep the head and the tail: a trailer sits at the end of a commit message. */
+function capText(s, n) {
+  const t = String(s ?? "");
+  return t.length <= n ? t : `${t.slice(0, n / 2)}\n${t.slice(-n / 2)}`;
+}
+
+/** Every line cut to MAX_LINE, the whole to MAX_TEXT. */
+function capLines(text) {
+  const t = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
+  return t.split(/\r?\n/).map((l) => (l.length > MAX_LINE ? l.slice(0, MAX_LINE) : l));
+}
 
 function familiesInText(text) {
+  const t = text.length > MAX_SECTION ? text.slice(0, MAX_SECTION) : text;
   const out = [];
-  for (const [re, family] of WORDS) if (re.test(text)) out.push(family);
-  for (const m of text.match(SLUG_IN_TEXT) || []) {
-    const f = familyOf(m);
+  for (const [re, family] of WORDS) if (re.test(t)) out.push(family);
+  for (const raw of t.split(/\s+/)) {
+    if (!raw.includes("/") || raw.length > MAX_TOKEN + 8) continue;
+    const token = raw.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9]+$/, "");
+    const f = familyOf(token);
     if (f !== UNKNOWN) out.push(f);
   }
   return out;
 }
 
 /** The PR body's AI-provenance section(s): a heading naming provenance, up to the next heading of its level or higher; or a `Provenance:` label line. */
-function provenanceSections(text) {
-  const lines = text.split(/\r?\n/);
+function provenanceSections(lines) {
   const out = [];
   for (let i = 0; i < lines.length; i++) {
     const h = lines[i].match(/^\s{0,3}(#{1,6})\s+(.*)$/);
@@ -209,12 +228,14 @@ function provenanceSections(text) {
     if (h && /^[^A-Za-z0-9]*(?:ai[ -]?)?provenance\b/i.test(h[2])) {
       const level = h[1].length;
       const body = [h[2]];
-      for (let j = i + 1; j < lines.length; j++) {
+      let size = h[2].length, j = i + 1;
+      for (; j < lines.length; j++) {
         const n = lines[j].match(/^\s{0,3}(#{1,6})\s/);
         if (n && n[1].length <= level) break;
-        body.push(lines[j]);
+        if (size < MAX_SECTION) { body.push(lines[j]); size += lines[j].length + 1; }
       }
       out.push(body.join("\n"));
+      i = j - 1;
       continue;
     }
     const label = lines[i].match(/^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:ai[ -]?)?provenance(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.*)$/i);
@@ -231,13 +252,16 @@ function provenanceSections(text) {
  */
 function detectAuthorFamilies(text) {
   if (typeof text !== "string" || !text) return [];
-  const t = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
+  const lines = capLines(text);
   const out = [];
-  for (const m of t.matchAll(/^[ \t>]*co-authored-by:[ \t]*(.+)$/gim)) {
-    for (const [re, family] of WORDS) if (re.test(m[1])) out.push(family);
+  for (const line of lines) {
+    const m = line.match(/^[ \t>]*co-authored-by:[ \t]*(.+)$/i);
+    if (m) for (const [re, family] of WORDS) if (re.test(m[1])) out.push(family);
   }
-  for (const m of t.matchAll(/^[ \t>*_-]*author[- ]model(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+)$/gim)) {
-    for (const item of m[1].split(",").map((x) => x.trim().replace(/[`*_]/g, "")).filter(Boolean)) {
+  for (const line of lines) {
+    const m = line.match(/^[ \t>*_-]{0,8}author[- ]model(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+)$/i);
+    if (!m) continue;
+    for (const item of m[1].split(",").slice(0, 20).map((x) => x.trim().replace(/[`*_]/g, "")).filter(Boolean)) {
       const lower = item.toLowerCase();
       if (["human", "none", "n/a", "na", "-"].includes(lower)) continue;
       if (FAMILIES.includes(lower)) { out.push(lower); continue; }
@@ -247,8 +271,8 @@ function detectAuthorFamilies(text) {
       out.push(...(named.length ? named : [UNKNOWN]));
     }
   }
-  if (/generated (?:with|by) \[?claude code\b/i.test(t)) out.push("anthropic");
-  for (const section of provenanceSections(t)) out.push(...familiesInText(section));
+  if (lines.some((l) => /generated (?:with|by) \[?claude code\b/i.test(l))) out.push("anthropic");
+  for (const section of provenanceSections(lines)) out.push(...familiesInText(section));
   return uniqSorted(out);
 }
 
@@ -464,9 +488,11 @@ function localFamilySettings({ policyFlag = null, authorFlag = null, env = {}, u
 function commitMessages(repo, base) {
   if (!base || typeof base !== "string" || base.startsWith("-")) return null;
   try {
-    return require("node:child_process").execFileSync("git", ["-C", repo, "log", "--format=%B", `${base}..HEAD`, "--"], {
-      encoding: "utf8", maxBuffer: MAX_TEXT, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"],
+    // NUL-separated, so each message is capped on its own (head + tail: the trailers).
+    const out = require("node:child_process").execFileSync("git", ["-C", repo, "log", "--format=%B%x00", `${base}..HEAD`, "--"], {
+      encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"],
     });
+    return out.split("\0").map((m) => capText(m, MAX_MESSAGE)).join("\n\n");
   } catch { return null; }
 }
 
@@ -524,8 +550,14 @@ async function run({ core, github, context, env }) {
     const { owner, repo } = context.repo;
     const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
     const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: prNumber, per_page: 100 });
-    text = [pr.data?.body || "", ...commits.map((c) => c?.commit?.message || "")].join("\n\n");
-    if (commits.length >= 250) core.warning("the PR has 250 or more commits; GitHub lists only the first 250, so trailers on later commits were not read.");
+    text = [capText(pr.data?.body, MAX_MESSAGE), ...commits.map((c) => capText(c?.commit?.message, MAX_MESSAGE))].join("\n\n");
+    if (commits.length >= 250) {
+      // GitHub lists at most 250 commits: trailers past that are unread, and
+      // they could only have added families. require fails closed.
+      const msg = "the PR has 250 or more commits; GitHub lists only the first 250, so trailers on later commits were not read";
+      if (policy === "require") { core.setFailed(`family_policy require: ${msg}. Split the PR, or set family_policy to warn.`); return null; }
+      core.warning(`${msg}.`);
+    }
   } catch (e) {
     // The PR text can only add families. Without it the check would be less
     // strict than it should be, so require fails closed; warn says so.

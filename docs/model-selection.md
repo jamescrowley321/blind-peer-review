@@ -968,6 +968,13 @@ known**. The author's status comes from the trusted declaration alone:
   `Co-Authored-By: Gemini` on a PR Claude wrote cannot make a Claude reviewer
   count as independent.
 
+The PR text is read with bounded, linear work: each commit message and the
+body are cut to 64 KiB (the head and the tail are kept, because trailers sit at
+the end), each line to 4 KiB, each provenance section to 16 KiB, and all of it
+to 4 MiB. GitHub lists at most 250 commits, so trailers past the 250th cannot
+be read. Under `require` such a PR fails closed in the author step. Under
+`warn` it gets a warning.
+
 `Author-Model: human` in a PR body changes nothing. Only the trusted
 declaration can say `human`. Tools that can run any family (Copilot, Cursor
 Agent, Windsurf, Aider) add `unknown`. A provenance heading must be

@@ -247,6 +247,20 @@ describe("resolving the author in CI", () => {
     assert.deepEqual(JSON.parse(core.outputs.author), { status: "declared", families: ["zhipu"] });
   });
 
+  test("250 or more commits: require fails closed, warn warns (review of #259)", async () => {
+    const commits = Array.from({ length: 250 }, (_, i) => `c${i}`);
+    const req = fakeCore();
+    await fam.run({ core: req, github: fakeGitHub({ commits }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.match(req.failed || "", /require.*250/);
+    const warn = fakeCore();
+    await fam.run({ core: warn, github: fakeGitHub({ commits }).github, context, env: { FAMILY_POLICY: "warn", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.equal(warn.failed, null);
+    assert.ok(warn.warnings.some((w) => /250/.test(w)));
+    const few = fakeCore();
+    await fam.run({ core: few, github: fakeGitHub({ commits: commits.slice(0, 249) }).github, context, env: { FAMILY_POLICY: "require", AUTHOR_MODEL: "human", PR_NUMBER: "7" } });
+    assert.equal(few.failed, null);
+  });
+
   test("an invalid trusted input fails the step", async () => {
     const core = fakeCore();
     await fam.run({ core, github: fakeGitHub().github, context, env: { FAMILY_POLICY: "strict", PR_NUMBER: "7" } });
@@ -324,6 +338,12 @@ describe("action.yml wiring", () => {
     }
     assert.equal(byId("post").env.INDEPENDENCE_BLOCK, "${{ steps.chain.outputs.independence_block }}");
   });
+
+  test("a lens blocked under require skips the models.json floor check (review of #259)", () => {
+    const write = steps.find((s) => s.name.startsWith("Write pi models.json"));
+    assert.match(write.if, /inputs\.mode == 'lens'/);
+    assert.match(write.if, /steps\.chain\.outputs\.independence_block == ''/);
+  });
 });
 
 // ── local runners ────────────────────────────────────────────────────────────
@@ -397,6 +417,22 @@ describe("run-local.mjs", () => {
     assert.equal(r.report.independence.coverage.gap, true);
   });
 
+  test("require checks routing floors against the filtered chain only (review of #259)", (t) => {
+    const floor = (m) => JSON.stringify({ providers: { openrouter: { modelOverrides: { [m]: { compat: { openRouterRouting: { data_collection: "deny" } } } } } } });
+    // The floors cover only the independent model; the skipped one is never checked.
+    const r = runLocal(t, { args: ["--lens", "security", "--family-policy", "require", "--author-model", "claude-opus-5-5", "--model", "anthropic/claude-sonnet-5, google/gemini-3.8-flash"],
+      env: { MODELS_CONFIG: floor("google/gemini-3.8-flash") } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(r.calls, ["google/gemini-3.8-flash"]);
+    // Every entry blocked: the class is reported, not a floor error, and no pi runs.
+    const blocked = runLocal(t, { args: ["--lens", "security", "--family-policy", "require", "--author-model", "claude-opus-5-5", "--model", "anthropic/claude-sonnet-5"],
+      env: { MODELS_CONFIG: floor("google/gemini-3.8-flash") } });
+    assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+    assert.deepEqual(blocked.calls, []);
+    assert.doesNotMatch(blocked.stderr, /^error:/m, "no floor error hides the class");
+    assert.equal(blocked.report.tooling.find((x) => x.name === SECURITY).class, "same_family");
+  });
+
   test("an invalid policy or author is refused before pi starts", (t) => {
     const bad = runLocal(t, { args: ["--family-policy", "strict"] });
     assert.equal(bad.status, 2);
@@ -452,4 +488,16 @@ test("a lens that failed closed on independence shows its class in the Tooling l
   const report = buildReport([{ name: SECURITY, verdict: "FAILED", state: "FAILED", note: "x", independence: { class: "same_family" } }], { verdict: "INCOMPLETE" });
   assert.equal(report.tooling[0].class, "same_family");
   assert.match(renderReport(report), /\| same\\_family \|/);
+});
+
+// ── the in-host skill follows the code's rule (review of #259) ───────────────
+
+test("SKILL.md: an undeclared author can only yield same family or unverified, never independent", () => {
+  const skill = readFileSync(join(ROOT, "skills/check/SKILL.md"), "utf8");
+  const section = skill.slice(skill.indexOf("Then add one structured line"), skill.indexOf("This is a real limitation"));
+  assert.match(section, /undeclared/i);
+  assert.match(section, /never `independent`/);
+  assert.match(section, /`same family as the author`/);
+  assert.match(section, /`unverified \(author unknown\)`/);
+  assert.match(section, /untrusted/i);
 });

@@ -324,3 +324,32 @@ test("addFamilies widens the author for a verifier (#220, #237): never narrower,
   assert.equal(independenceOf("google/gemini-3.8-flash", unknown).status, "unverified");
   assert.equal(independenceOf("z-ai/glm-5.3", unknown).status, "same_family");
 });
+
+// ── review of #259: bounded work on hostile PR text ──────────────────────────
+
+test("hostile provenance text is scanned in linear time (ReDoS, CWE-1333)", () => {
+  const MB = 1024 * 1024;
+  const hostile = [
+    "## Provenance\n" + "a-".repeat(1.5 * MB),                 // no `/`: the old slug regex backtracked
+    "Provenance: " + "a.".repeat(1.5 * MB),
+    "Author-Model: " + "a-".repeat(1.5 * MB),
+    "Author-Model: " + ",".repeat(2 * MB),
+    "Co-Authored-By: " + "a-".repeat(1.5 * MB),
+    "\n".repeat(3 * MB) + " ".repeat(MB),
+    "## Provenance\n" + "x/".repeat(1.5 * MB),
+    ("## Provenance\n" + "a-".repeat(2000) + "\n").repeat(1000),
+  ];
+  for (const text of hostile) {
+    const t0 = performance.now();
+    detectAuthorFamilies(text);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 1500, `${JSON.stringify(text.slice(0, 20))}… took ${Math.round(ms)} ms`);
+  }
+});
+
+test("the caps keep what matters: trailers at the end of a huge message, a family named early in a long section", () => {
+  const huge = "feat: x\n\n" + "filler ".repeat(200_000) + "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+  assert.deepEqual(detectAuthorFamilies(huge), ["anthropic"]);
+  assert.deepEqual(detectAuthorFamilies("## AI provenance\nModel: z-ai/glm-5.3\n" + "y ".repeat(500_000)), ["zhipu"]);
+  assert.deepEqual(detectAuthorFamilies("## AI provenance\n(google/gemini-3.8-flash)."), ["google"], "a slug in punctuation still counts");
+});

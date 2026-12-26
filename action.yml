@@ -506,7 +506,10 @@ runs:
     #    baseUrl/endpoint/headers/apiKey (a secret-exfiltration path) is rejected
     #    loudly, regardless of how a caller sourced the input. ──
     - name: Write pi models.json (provider routing guardrails)
-      if: inputs.mode == 'lens'
+      # Skipped when family_policy require left this lens no model to run
+      # (#218): the floors would otherwise be checked for a model that never
+      # runs, and their error would hide the independence block.
+      if: inputs.mode == 'lens' && steps.chain.outputs.independence_block == ''
       shell: bash
       env:
         # The preset-resolved value: inputs.models_config when set, else the

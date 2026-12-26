@@ -286,7 +286,10 @@ const changed = changedLines(diff);
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
 // Every model any selected lens may run, each chain entry included (#212), and
 // only those: the fallback MODEL is not checked unless a lens uses it.
-const usedModels = [...new Set(lenses.flatMap((k) => models.chainFor(k)))];
+// Under family_policy require, only the entries that will run (#218): a
+// skipped same-family model is never floor-checked.
+const runChain = (k) => applyFamilyPolicy(models.chainFor(k), author, { policy: familySettings.policy }).run;
+const usedModels = [...new Set(lenses.flatMap(runChain))];
 // The floors come from MODELS_CONFIG, else the preset's own models_config, else
 // the user's own file, never from the repo under review (#238). The first that
 // is set wins whole, as an explicit models_config does in the action.
@@ -300,7 +303,7 @@ const floorSource = {
   user: floors.label,
 }[floors.source] || "";
 const floorNote = floorSource
-  ? `routing floors from ${floorSource}, checked for ${usedModels.join(", ")}`
+  ? `routing floors from ${floorSource}, checked for ${usedModels.join(", ") || "no model (every lens is blocked by family_policy require)"}`
   : "no routing floors: these requests carry none (set MODELS_CONFIG or write the user floors file to add them)";
 if (models.preset && !modelExplicit) {
   const show = (c) => (c.length > 1 ? `[${c.join(", ")}]` : c[0]);
@@ -311,7 +314,9 @@ if (models.preset && !modelExplicit) {
 }
 
 let sandbox;
-try {
+// Every lens blocked under require: no pi runs, so no sandbox or floor check.
+if (!usedModels.length) sandbox = { warnings: [], env: (e) => e, cleanup() {} };
+else try {
   // The floor is checked for every model in usedModels, before pi starts.
   sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, usedModels, { floors }));
   const box = sandbox;

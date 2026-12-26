@@ -76,6 +76,8 @@ inputs:
       the `model` input (pass the matrix entry's model), because `model` has
       a non-empty default and the lens job cannot see a config-job override.
       The job warns when `model` differs from the preset's model for the lens.
+      It also warns when the matrix entry carries a preset this lens job was
+      not given.
       An unknown name fails the job.
     required: false
     default: ''
@@ -239,6 +241,9 @@ runs:
         MODE: ${{ inputs.mode }}
         LENS: ${{ inputs.lens }}
         MODEL: ${{ inputs.model }}
+        # mode=lens only: the config job's preset on this matrix entry (empty
+        # outside a matrix), to warn when the lens job was not given it.
+        MATRIX_PRESET: ${{ matrix.preset }}
       run: node "${{ github.action_path }}/scripts/presets.mjs"
 
     - name: Resolve the lens matrix
@@ -377,7 +382,7 @@ runs:
     - name: Run adversarial lens
       id: pi
       if: inputs.mode == 'lens'
-      uses: shaftoe/pi-coding-agent-action@f7496a9aea9798c5d52d39096d98d5c5b16559b3 # v2.30.0
+      uses: shaftoe/pi-coding-agent-action@63671c46f45edadc66938a67fa13c590773f803f # v2.31.0
       with:
         github_token: ${{ inputs.github_token }}
         provider: ${{ inputs.provider }}

@@ -150,6 +150,8 @@ review is one attempt over the whole diff. Your own pi settings, extensions,
 `models.json` and saved logins are not used, so the key must be in the
 environment. Routing floors are covered [below](#routing-floors). A floor with
 no model pinned fails, since pi's default model can't be known to be covered.
+The floor is checked for every model the chosen lenses run (several under
+`--preset`, and every fallback-chain entry), and only for those.
 pi runs with read-only tools (`read,grep,find,ls`) and without the repo's
 context files, skills, extensions, MCP servers or project-local `.pi/`. The same
 applies to `dispatch.mjs --reviewer pi`.

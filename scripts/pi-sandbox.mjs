@@ -64,8 +64,9 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  * @param {object}  [opts]
  * @param {string}  [opts.modelsConfig]         raw models_config JSON ("" / undefined: none)
  * @param {string}  [opts.model]                model this run uses, for the floor check
- * @param {string[]} [opts.models]              every model this run may use (each lens's
- *                                              fallback chain, #212): each is checked
+ * @param {string[]} [opts.models]              every model this run may use (one per lens
+ *                                              under a preset, and every entry of each lens's
+ *                                              fallback chain, #212); checked with `model`
  * @param {boolean} [opts.allowUnflooredModel]  the CI `allow_unfloored_model` escape hatch
  * @param {string}  [opts.tmpRoot]              parent dir (default os.tmpdir())
  * @param {boolean} [opts.cleanupOnExit]        also delete on process exit and SIGINT/SIGTERM/SIGHUP
@@ -76,29 +77,31 @@ export function createPiSandbox({
   modelsConfig = "", model = "", models = [], allowUnflooredModel = false, tmpRoot = tmpdir(), cleanupOnExit = false,
 } = {}) {
   // Validate before touching the filesystem, so a rejected config leaves nothing.
-  // Every model the run may fall back to gets the same check as the first.
   const warnings = [];
+  // Every distinct model the run sends a request to. A floor is checked against
+  // each: one lens on an uncovered model is enough to send the diff unfloored.
+  const used = [...new Set([model, ...(models || [])].map((m) => (m || "").trim()).filter(Boolean))];
   if ((modelsConfig || "").trim()) {
     const config = validateModelsConfig(modelsConfig);
-    const pinned = [...new Set([model, ...models].map((m) => (m || "").trim()).filter(Boolean))];
     if (!allowUnflooredModel) {
       // complianceFloorGap has nothing to compare when no model is pinned, but
       // then pi runs its own default model, which no floor entry is known to
       // cover. Fail closed rather than send the diff with the floor unapplied.
       const floored = floorModelIds(config);
-      if (!pinned.length && floored.length) {
+      if (!used.length && floored.length) {
         throw new Error(
-          `MODELS_CONFIG sets a zdr/data_collection floor for ${floored.map((i) => `'${i}'`).join(", ")} ` +
+          `The routing floors (MODELS_CONFIG, or the preset's models_config) set a zdr/data_collection floor for ${floored.map((i) => `'${i}'`).join(", ")} ` +
           `but no model is pinned, so pi would run its default model with none of that floor ` +
           `in force. Pin the model (--model / MODEL / BPR_MODEL), or set ALLOW_UNFLOORED_MODEL=true ` +
           `to state that running unfloored is intended.`,
         );
       }
+      for (const m of used) {
+        const gap = complianceFloorGap(config, m);
+        if (gap) throw new Error(gap);
+      }
     }
-    // Every model the run may call (the whole fallback chain), not only the first.
-    for (const m of pinned) {
-      const gap = complianceFloorGap(config, m);
-      if (gap && !allowUnflooredModel) throw new Error(gap);
+    for (const m of used) {
       const warning = modelKeyMismatch(config, m);
       if (warning) warnings.push(warning);
     }

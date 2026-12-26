@@ -87,7 +87,11 @@ def _unlisted(home, entry):
     """
     d = model_dir(home, entry)
     extra = []
-    for root, dirs, files in os.walk(d, followlinks=False):
+
+    def fail(err):  # a directory that can be entered but not listed must not pass as empty
+        raise err
+
+    for root, dirs, files in os.walk(d, followlinks=False, onerror=fail):
         base = Path(root).relative_to(d)
         for name in sorted(dirs) + sorted(files):
             rel = (base / name).as_posix()
@@ -96,6 +100,21 @@ def _unlisted(home, entry):
         # Do not descend into directories already reported.
         dirs[:] = [n for n in dirs if (base / n).as_posix() not in extra]
     return sorted(extra)
+
+
+def _symlinked(home, entry):
+    """The first path component under `home` leading to the model directory that is a symlink, or None.
+
+    `home` itself may be a symlink (the user chose it). Below it, a symlink
+    would let whoever can write a shared home point setup's cleanup, or a
+    load, at a directory of their choosing.
+    """
+    p = Path(home)
+    for part in model_dir(home, entry).relative_to(home).parts:
+        p = p / part
+        if p.is_symlink():
+            return p
+    return None
 
 
 def _verify(home, entry):
@@ -127,6 +146,9 @@ def require(home, manifest, keys, verify=True):
     problems, dirs = [], {}
     for key in keys:
         entry = manifest["models"][key]
+        link = _symlinked(home, entry)
+        if link:
+            raise ModelsCorrupt(f"refusing to load {entry['repo_id']}: {link} is a symlink. Remove it, then run `{SETUP_HINT}`.")
         gone = _missing(home, entry)
         if gone:
             problems.append(f"{entry['repo_id']}@{entry['revision'][:12]} (missing or unreadable {_shown(gone)})")
@@ -171,13 +193,28 @@ def require(home, manifest, keys, verify=True):
     return dirs
 
 
+def _installed(home, entry):
+    """Cheap presence check for `status`: every file readable, a valid marker, nothing unlisted.
+
+    It does not re-hash (that is the load's job), so a file whose content
+    changed, or that turns unreadable mid-read, still shows as installed here
+    and is refused at load.
+    """
+    if _symlinked(home, entry) or _missing(home, entry):
+        return False
+    try:
+        return not _unlisted(home, entry)
+    except OSError:
+        return False
+
+
 def status(home, manifest):
     return {
         key: {
             "repo_id": e["repo_id"],
             "revision": e["revision"],
             "license": e["license"],
-            "installed": not _missing(home, e),
+            "installed": _installed(home, e),
         }
         for key, e in manifest["models"].items()
     }
@@ -208,12 +245,15 @@ def _sha256(path):
 def _remove_unlisted(home, entry):
     """Delete what `_unlisted` reports. Symlinks are unlinked, never followed."""
     d = model_dir(home, entry)
-    for rel in _unlisted(home, entry):
-        p = d / rel
-        if p.is_symlink() or not p.is_dir():
-            p.unlink(missing_ok=True)
-        else:
-            shutil.rmtree(p)
+    try:
+        for rel in _unlisted(home, entry):
+            p = d / rel
+            if p.is_symlink() or not p.is_dir():
+                p.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(p)
+    except OSError as e:
+        raise SetupError(f"could not remove files the manifest does not list from {d}: {e}") from e
 
 
 def setup(home, manifest, download=None):
@@ -224,6 +264,9 @@ def setup(home, manifest, download=None):
     report = []
     for key, e in manifest["models"].items():
         d = model_dir(home, e)
+        link = _symlinked(home, e)
+        if link:
+            raise SetupError(f"{key}: {link} is a symlink; refusing to download into or clean up through it. Remove it and re-run setup.")
         (d / MARKER).unlink(missing_ok=True)
         download(repo_id=e["repo_id"], revision=e["revision"], allow_patterns=list(e["files"]), local_dir=str(d))
         _remove_unlisted(home, e)

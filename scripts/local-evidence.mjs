@@ -262,7 +262,8 @@ export async function runLocalEvidence(subcommand, payload, opts = {}) {
   }
   if (!isObject || cliError) return fail("malformed_output", `local-evidence ${subcommand} did not return a JSON object`);
   if (subcommand === "nli") {
-    const problem = spansToUtf16(body, payload);
+    // Against what was actually sent, not the caller's (mutable) payload.
+    const problem = spansToUtf16(body, JSON.parse(input));
     if (problem) return fail("malformed_output", `local-evidence nli: ${problem}`);
   }
   return { available: true, ok: true, result: body };

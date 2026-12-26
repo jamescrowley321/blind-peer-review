@@ -81,7 +81,13 @@ Every other command is offline, in three layers:
   directory is listed. A file changed after `setup`, or any file, directory or
   symlink the manifest doesn't list (an index file, a `generation_config.json`,
   a stray `.bin`), for example in a shared `LOCAL_EVIDENCE_HOME`, is refused
-  with exit 3 and `models_corrupt`. Re-hashing costs about 0.7 s for the 715 MB
+  with exit 3 and `models_corrupt`, as is a symlink anywhere below
+  `LOCAL_EVIDENCE_HOME` on the way to a model directory (`setup` refuses those
+  too, so its cleanup can't be pointed elsewhere). A directory that can be
+  entered but not listed counts as unreadable. The check runs before each load,
+  so it is point-in-time: it doesn't stop a writer who swaps a file between
+  the check and the read. `status` checks presence, readability and unlisted
+  files, but doesn't re-hash. Re-hashing costs about 0.7 s for the 715 MB
   NLI weights.
   Models then load with `local_files_only=True`, `use_safetensors=True` and
   `trust_remote_code=False`, from the pinned directory only. The NLI model's

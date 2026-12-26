@@ -389,11 +389,10 @@ def test_an_unreadable_marker_or_model_dir_is_models_missing(tmp_path, monkeypat
         d.chmod(0o755)
 
 
-@needs_permissions
 def test_an_unreadable_file_mid_verify_is_models_missing(tmp_path, monkeypatch):
-    # Readable when presence is checked, unreadable when it is hashed.
-    m = _fake_manifest()
-    models.setup(tmp_path, m, download=_downloader([]))
+    # Readable when presence is checked, unreadable when it is hashed. No
+    # chmod involved, so this runs as root too.
+    m = _install_real_layout(tmp_path)
     real = models._sha256
 
     def flaky(path):
@@ -403,8 +402,13 @@ def test_an_unreadable_file_mid_verify_is_models_missing(tmp_path, monkeypatch):
     with pytest.raises(models.ModelsMissing, match="unreadable") as exc:
         models.require(tmp_path, m, ["nli"])
     assert not isinstance(exc.value, models.ModelsCorrupt)
+    code, body = run_cli(["nli"], [{"claim": "c", "passage": "p"}], monkeypatch, tmp_path)
+    assert (code, body["error"]["code"]) == (cli.EXIT_MODELS_MISSING, "models_missing")
+    # `status` does not hash, so it cannot see a read that fails only mid-hash.
+    assert models.status(tmp_path, m)["nli"]["installed"] is True
     monkeypatch.setattr(models, "_sha256", real)
-    models.require(tmp_path, m, ["nli"])
+    with pytest.raises(models.ModelsCorrupt):  # dummy bytes, so now a hash mismatch
+        models.require(tmp_path, m, ["nli"])
 
 
 # ── #245: only manifest files may sit in a model directory ──
@@ -435,6 +439,59 @@ def test_a_stray_symlink_or_directory_is_refused(tmp_path):
     (d / "empty-dir").mkdir()
     with pytest.raises(models.ModelsCorrupt, match="empty-dir"):
         models.require(tmp_path, m, ["nli"])
+
+
+def test_status_reports_a_model_with_unlisted_files_as_not_installed(tmp_path):
+    m = _fake_manifest()
+    models.setup(tmp_path, m, download=_downloader([]))
+    assert models.status(tmp_path, m)["nli"]["installed"] is True
+    (models.model_dir(tmp_path, m["models"]["nli"]) / "extra.json").write_text("{}")
+    assert models.status(tmp_path, m)["nli"]["installed"] is False
+
+
+@needs_permissions
+def test_a_directory_that_cannot_be_listed_is_not_taken_as_empty(tmp_path):
+    # 0o311: traversable (x) but not listable (no r). os.walk would skip it quietly.
+    m = _fake_manifest()
+    models.setup(tmp_path, m, download=_downloader([]))
+    d = models.model_dir(tmp_path, m["models"]["nli"])
+    hidden = d / ".cache" / "huggingface"
+    hidden.mkdir(parents=True)
+    (hidden / "x").write_text("x")
+    hidden.chmod(0o311)
+    try:
+        with pytest.raises(models.ModelsMissing, match="unreadable"):
+            models.require(tmp_path, m, ["nli"])
+        assert models.status(tmp_path, m)["nli"]["installed"] is False
+        with pytest.raises(models.SetupError, match="could not remove|unlisted|list"):
+            # setup's cleanup walk must fail loudly too, not skip it.
+            models._remove_unlisted(tmp_path, dict(m["models"]["nli"], files=[]))
+    finally:
+        hidden.chmod(0o755)
+
+
+@pytest.mark.parametrize("level", ["models", "repo", "revision"])
+def test_a_symlink_under_home_is_refused_and_setup_never_cleans_through_it(tmp_path, level):
+    home = tmp_path / "home"
+    m = _fake_manifest()
+    e = m["models"]["nli"]
+    d = models.model_dir(home, e)
+    link = {"models": home / "models", "repo": d.parent, "revision": d}[level]
+    victim = tmp_path / "victim"
+    target = victim
+    # Lay out the victim so the link resolves to a plausible model directory.
+    tail = d.relative_to(link)
+    (victim / tail).mkdir(parents=True)
+    canary = victim / tail / "canary.txt"
+    canary.write_text("keep me")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(models.SetupError, match="symlink"):
+        models.setup(home, m, download=_downloader([]))
+    assert canary.read_text() == "keep me"
+    with pytest.raises(models.ModelsCorrupt, match="symlink"):
+        models.require(home, m, ["nli"])
+    assert models.status(home, m)["nli"]["installed"] is False
 
 
 def test_huggingface_download_bookkeeping_is_allowed(tmp_path):
@@ -484,6 +541,9 @@ LICENSES = {"MIT", "Apache-2.0"}
 LABELS = {"contradiction", "entailment", "neutral"}
 # A run of 20+ token characters with no space: the shape of a key, not prose.
 _TOKENISH = r"[A-Za-z0-9+/=_\-]{20,}"
+# Identifiers (file names, repo ids) are hyphenated words, so for them the
+# key shape is 20+ letters and digits with no separator at all.
+_ID_TOKENISH = r"[A-Za-z0-9]{20,}"
 
 
 def manifest_schema_problems(m):
@@ -502,7 +562,8 @@ def manifest_schema_problems(m):
     for key, e in models_.items():
         if set(e) - allowed:
             problems.append(f"{key}: extra fields {sorted(set(e) - allowed)}")
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}", str(e.get("repo_id"))):
+        repo = str(e.get("repo_id"))
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}", repo) or re.search(_ID_TOKENISH, repo):
             problems.append(f"{key}: repo_id")
         if not re.fullmatch(r"[0-9a-f]{40}", str(e.get("revision"))):
             problems.append(f"{key}: revision")
@@ -515,7 +576,9 @@ def manifest_schema_problems(m):
         if not isinstance(labels, list) or not set(labels) <= LABELS or len(labels) != len(set(labels)):
             problems.append(f"{key}: labels")
         files = e.get("files")
-        if not isinstance(files, list) or not all(isinstance(f, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", f) for f in files):
+        if not isinstance(files, list) or not all(
+            isinstance(f, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", f) and not re.search(_ID_TOKENISH, f) for f in files
+        ):
             problems.append(f"{key}: files")
         sha = e.get("sha256")
         if not isinstance(sha, dict) or set(sha) != set(files or []):
@@ -548,6 +611,11 @@ def test_manifest_free_text_is_bounded():
         lambda m: m["models"]["nli"].__setitem__("license", "sk-proj-0123456789abcdef"),
         lambda m: m["models"]["nli"].__setitem__("labels", ["contradiction", "AKIAIOSFODNN7EXAMPLE"]),
         lambda m: m["models"]["nli"]["files"].append("AKIAIOSFODNN7EXAMPLE/key"),
+        # Token-shaped values with no "/" are caught by the token check itself.
+        lambda m: (m["models"]["nli"]["files"].append("hf_AbCdEfGhIjKlMnOpQrStUvWxYz.json"),
+                   m["models"]["nli"]["sha256"].__setitem__("hf_AbCdEfGhIjKlMnOpQrStUvWxYz.json", "0" * 64)),
+        lambda m: m["models"]["nli"].__setitem__("repo_id", "cross-encoder/ghp_0123456789abcdefghijABCDEFGHIJ"),
+        lambda m: m["models"]["nli"].__setitem__("repo_id", "AKIAIOSFODNN7EXAMPLE1/nli"),
         lambda m: m["models"]["nli"].__setitem__("role", "caf\u00e9 \u200b"),
         lambda m: m["models"]["nli"].__setitem__("max_tokens", "512"),
         lambda m: m.__setitem__("version", "hf_secret"),

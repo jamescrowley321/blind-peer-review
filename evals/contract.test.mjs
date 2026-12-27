@@ -2662,7 +2662,9 @@ describe("claude.yml: Write plus a by-path node grant needs a locked path (#189)
 
   test("dispatch.mjs is granted only to print the reviewer", () => {
     const d = nodeGrants.filter((g) => g.includes("dispatch.mjs"));
-    assert.deepEqual(d, [`${ABS}dispatch.mjs --print-reviewer`], "dispatch.mjs can run a reviewer from CI");
+    // Exact, with --repo fixed to the staged base inputs: a free --repo could
+    // read the PR's own .blind-peer-review/config.json.
+    assert.deepEqual(d, [`${ABS}dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base`], "dispatch.mjs can run a reviewer from CI, or read another repo's config");
   });
 
   test("the session is told to call the scripts by that absolute path", () => {

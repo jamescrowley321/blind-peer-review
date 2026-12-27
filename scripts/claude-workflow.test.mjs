@@ -133,6 +133,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
         REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x", EVENT: "pull_request",
         SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "ghs_jobtoken000000000000000000000000000", SECRET_3: "",
         REVIEW_MODE: "code", REVIEW_LENSES: LENS_ROWS.join(","),
+        REVIEW_UNSKIPPABLE: ["Cold Read", "Edge Cases", "Acceptance Criteria", "Security Review", "Policy & Provenance"].join(","),
         ...env,
       },
     });
@@ -201,7 +202,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     ...LENS_ROWS.map((l) => `| ${l} | ${ran.has(l) ? "PASS" : "(skipped: not selected in documents mode)"} |`),
     ...docs.map((l) => `| ${l} | PASS |`), "", "Verdict: **PASS**",
   ].join("\n");
-  const docsEnv = { REVIEW_MODE: "documents", REVIEW_LENSES: DOC_MODE_LENSES.join(",") };
+  const docsEnv = { REVIEW_MODE: "documents", REVIEW_LENSES: DOC_MODE_LENSES.join(","), REVIEW_UNSKIPPABLE: [...DOC_ROWS, "Security Review"].join(",") };
 
   test("a documents-mode review that lists the code lenses it skipped is posted (#256)", () => {
     const r = postFixture({ review: docsReview(), env: docsEnv });
@@ -226,6 +227,12 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     const mixed = { REVIEW_MODE: "mixed", REVIEW_LENSES: [...LENS_ROWS, ...DOC_ROWS].join(",") };
     assert.notEqual(postFixture({ review: good(), env: mixed }).status, 0, "a mixed review without document lenses was posted");
     assert.equal(postFixture({ review: good(DOC_ROWS.map((l) => `| ${l} | PASS |`).join("\n")), env: mixed }).status, 0);
+    // Any other wording of a skip, on a lens that never self-skips.
+    assert.notEqual(postFixture({ review: good().replace("| Cold Read | PASS |", "| Cold Read | (skipped) |") }).status, 0);
+    assert.notEqual(postFixture({ review: good().replace("| Edge Cases | PASS |", "| Edge Cases | Skipped: no surface |") }).status, 0);
+    // A surface-gated lens may self-skip, and a finding may quote the phrases.
+    assert.equal(postFixture({ review: good("Finding: the prompt says `(skipped: not selected in documents mode)`.")
+      .replace("| OWASP Web Top 10 | PASS |", "| OWASP Web Top 10 | PASS (self-skipped: no web surface) |") }).status, 0);
     // No staged set at all refuses.
     assert.notEqual(postFixture({ review: good(), env: { REVIEW_LENSES: "" } }).status, 0);
   });
@@ -369,7 +376,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
   // Base: a real security override, a symlink posing as a lens and a config.
   // Head: empties the security override, adds a cold_read override and
   // rewrites the config. The checkout is the head.
-  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true, event = "issue_comment", docsOnly = false } = {}) {
+  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true, event = "issue_comment", docsOnly = false, orphanCheckout = false } = {}) {
     const dir = scratch();
     const repo = join(dir, "repo");
     const tmp = join(dir, "runner-temp");
@@ -403,6 +410,15 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     writeFileSync(join(dir, "pr.json"), JSON.stringify({ number: 14, title: "t", body: null,
       head: { sha: git(repo, "rev-parse", "HEAD") }, base: { sha: base, ref: "main", repo: { full_name: "acme/widget" } },
       html_url: "https://github.com/acme/widget/pull/14" }));
+    if (orphanCheckout) {
+      // A mention on a PR whose base is not the default branch: the checkout
+      // (the default branch) does not contain the merge base at all.
+      git(repo, "checkout", "-q", "--orphan", "default");
+      git(repo, "rm", "-rqf", ".");
+      writeFileSync(join(repo, "README.md"), "default\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "-qm", "default");
+    }
     // The real API shape, so the step's own --jq filter runs; one entry is a
     // rename that moves an override away.
     writeFileSync(join(dir, "files.json"), JSON.stringify([
@@ -451,6 +467,8 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
         assert.equal(r.status, 0, r.stdout + r.stderr);
         assert.match(output, new RegExp(`^review_mode=${mode}$`, "m"));
         const staged = (output.match(/^review_lenses=(.*)$/m) || [])[1] || "";
+        const fixed = (output.match(/^review_unskippable=(.*)$/m) || [])[1] || "";
+        assert.ok(fixed.includes("Security Review") && !fixed.includes("Red Team") && !fixed.includes("OWASP LLM"), fixed);
         if (lenses) assert.equal(staged, lenses.join(","));
         else {
           assert.ok(staged.includes("Existing Work") && staged.includes("Security Review"), staged);
@@ -458,6 +476,14 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
         }
       } finally { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); }
     }
+  });
+
+  test("a mention is classified at the reviewed commit, not the default-branch checkout", () => {
+    const { dir, r, output } = stageFixture({ docsOnly: true, baseSymlink: false, orphanCheckout: true });
+    try {
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.match(output, /^review_mode=documents$/m, "classified against the checkout instead of the PR head");
+    } finally { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); }
   });
 
   test("the merge base the helper grants are pinned to is staged, for a PR event and a mention", () => {
@@ -750,15 +776,19 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
     `Bash(node ${SC}/scope-diff.mjs --base ${MB})`,
     `Bash(node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --base ${MB})`,
     `Bash(node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base ${MB})`,
-    `Bash(node ${SC}/dispatch.mjs --print-reviewer:*)`,
+    `Bash(node ${SC}/dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base)`,
   ];
-  const bashDenies = denied.split(",").filter((d) => d.startsWith("Bash(")).map((d) => new RegExp(
-    "^" + d.slice(5, -1).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*") + "$"));
-  const bashDenied = (cmd) => bashDenies.some((re) => re.test(cmd));
   const W = "/home/runner/work/repo/repo"; // what ${{ github.workspace }} expands to
+  const T = "/home/runner/work/_temp"; // ... and ${{ runner.temp }}
   const S = `${W}/.review-plugin/scripts`;
   const O = `${W}/.blind-peer-review/out`;
   const SHA = "0123456789abcdef0123456789abcdef01234567";
+  // GitHub expands the expressions before the CLI sees a rule or a command.
+  const expand = (x) => x.replaceAll("${{ github.workspace }}", W).replaceAll("${{ runner.temp }}", T)
+    .replaceAll("${{ steps.trusted.outputs.merge_base }}", SHA);
+  const bashDenies = expand(denied).split(",").filter((d) => d.startsWith("Bash(")).map((d) => new RegExp(
+    "^" + d.slice(5, -1).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*") + "$"));
+  const bashDenied = (cmd) => bashDenies.some((re) => re.test(cmd));
 
   test("the node grants are exactly these four, with --base pinned (no trailing wildcard)", () => {
     // A free --base lets `--base HEAD` make the PR its own base: its own
@@ -787,7 +817,7 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
     }
     // And the grants themselves, as written in the workflow.
     for (const g of NODE_GRANTS) {
-      const cmd = g.slice(5, -1).replace(/:\*$/, "");
+      const cmd = expand(g.slice(5, -1).replace(/:\*$/, ""));
       assert.ok(!bashDenied(cmd), `a grant is shadowed by a denial: ${cmd}`);
     }
   });
@@ -813,9 +843,9 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `node --require=${O}/x.cjs ${S}/scope-diff.mjs --base ${SHA}`,
       `node --experimental-loader ${O}/x.mjs ${S}/scope-diff.mjs --base ${SHA}`,
       `NODE_OPTIONS=--import=${O}/x.mjs node ${S}/scope-diff.mjs --base ${SHA}`,
-      // (these two rules hold an unexpanded expression, so match it as written)
-      `node ${OUT}/x.mjs`,
-      "node ${{ runner.temp }}/bpr-post/x.mjs",
+      `node ${O}/x.mjs`,
+      `node ${T}/bpr-post/x.mjs`,
+      "node .blind-peer-review/out/x.mjs", "node ./.blind-peer-review/out/x.mjs", "node ~/x.mjs", "node $HOME/x.mjs",
     ]) {
       assert.ok(bashDenied(cmd), `not denied: ${cmd}`);
     }

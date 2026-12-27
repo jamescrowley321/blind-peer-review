@@ -20,7 +20,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, symlinkSync, chmodSync, realpathSync, rmSync, statSync } from "node:fs";
+import { cpSync, mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, symlinkSync, chmodSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -661,5 +661,187 @@ describe("claude.yml: the Bash sandbox's masks stay out of the scope, and the sa
     // The action's `settings` input writes user settings, which --settings
     // outranks; it must not reappear carrying a looser sandbox either.
     assert.doesNotMatch(wf, /\n          settings:/, "the action's settings input is set; check it keeps the sandbox mandatory");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Plugin v3.14 chooses code, documents or mixed mode (review-mode.cjs) and
+// builds source context (source-context.mjs). The session has no grant for
+// either, so "Precompute the review mode and source context" runs them as the
+// runner before the session. It must never fail the job: on any error the
+// session falls back to the code-lens review.
+describe("claude.yml: the review mode is precomputed outside the session, and never breaks a run", () => {
+  const STEP = "Precompute the review mode and source context";
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8",
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
+  const CODE = ["cold read", "edge case", "acceptance", "security", "red team", "policy", "owasp web", "owasp llm"];
+
+  // The checkout is the base (as on a mention, before the action checks out
+  // the PR), so a step that diffed the working tree would see nothing.
+  function modeFixture({ files, baseRef = "main", originRef = true, unrelated = false, plugin = ROOT } = {}) {
+    const dir = scratch();
+    const ws = join(dir, "ws");
+    const tmp = join(dir, "tmp");
+    const trusted = join(tmp, "bpr-trusted");
+    const meta = join(tmp, "bpr-pr-meta");
+    mkdirSync(ws); mkdirSync(trusted, { recursive: true }); mkdirSync(meta);
+    git(ws, "init", "-q", "-b", "main");
+    writeFileSync(join(ws, "README.md"), "# Widget\n\nSee the guide.\n");
+    writeFileSync(join(ws, "app.js"), "export const x = 1;\n");
+    git(ws, "add", "-A"); git(ws, "commit", "-qm", "base");
+    const base = git(ws, "rev-parse", "HEAD");
+    git(ws, "checkout", "-q", unrelated ? "--orphan" : "-b", "feature");
+    if (unrelated) git(ws, "rm", "-rqf", ".");
+    for (const [p, c] of Object.entries(files)) { mkdirSync(dirname(join(ws, p)), { recursive: true }); writeFileSync(join(ws, p), c); }
+    git(ws, "add", "-A"); git(ws, "commit", "-qm", "head");
+    const head = git(ws, "rev-parse", "HEAD");
+    git(ws, "checkout", "-q", "main");
+    if (originRef) git(ws, "update-ref", `refs/remotes/origin/${baseRef}`, base);
+    // A copy, not a symlink: an ESM script run through a symlink does not see itself as main.
+    for (const d of plugin ? ["scripts", "lenses"] : []) cpSync(join(plugin, d), join(ws, ".review-plugin", d), { recursive: true });
+    writeFileSync(join(meta, "pr.json"), JSON.stringify({ number: 14, body: "Adds a guide." }));
+    writeFileSync(join(trusted, "ignored-overrides.md"), "");
+    chmodSync(trusted, 0o555);
+    const out = join(dir, "github-output");
+    writeFileSync(out, "");
+    const r = runStep(STEP, { cwd: ws, env: { RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_WORKSPACE: ws,
+      EVENT: "issue_comment", REPO: "acme/widget", TRUSTED_DIR: trusted, META: meta,
+      BASE_REF: baseRef, BASE_SHA: base, HEAD_SHA: head } });
+    const output = readFileSync(out, "utf8");
+    const get = (k) => (output.match(new RegExp(`^${k}=(.*)$`, "m")) || [])[1];
+    const modeDir = join(trusted, "mode");
+    const read = (f) => (existsSync(join(modeDir, f)) ? readFileSync(join(modeDir, f), "utf8") : null);
+    const writable = (p) => (statSync(p).mode & 0o222) !== 0;
+    const res = { ...r, mode: get("mode"), lenses: get("lenses"), json: read("review-mode.json"), context: read("source-context.md"),
+      trustedWritable: writable(trusted), modeWritable: existsSync(modeDir) && (writable(modeDir) || writable(join(modeDir, "review-mode.json"))) };
+    chmodSync(trusted, 0o755);
+    if (existsSync(modeDir)) execFileSync("chmod", ["-R", "u+w", modeDir]);
+    rmSync(dir, { recursive: true, force: true });
+    return res;
+  }
+
+  test("it runs before the session, only on review runs, with no if: of its own beyond the prompt step's", () => {
+    const steps = wf.split(/\n      - /);
+    const at = steps.findIndex((s) => s.startsWith(`name: ${STEP}\n`));
+    const stage = steps.findIndex((s) => /name: Stage trusted review inputs from the base branch/.test(s));
+    const claude = steps.findIndex((s) => /uses: anthropics\/claude-code-action@/.test(s));
+    assert.ok(at > stage && claude > at, "the precompute step is not between staging and the session");
+    const ifOf = (s) => (s.match(/\n        if: >-\n([\s\S]*?)\n        env:/) || [])[1];
+    const prompt = steps.find((s) => s.startsWith("name: Build the review prompt\n"));
+    assert.ok(ifOf(steps[at]) && ifOf(steps[at]) === ifOf(prompt), "the precompute step's if: differs from the prompt step's");
+    assert.ok(!/continue-on-error/.test(steps[at].split(/\n        run: /)[0]));
+  });
+
+  test("the session gets no grant for the helpers it no longer runs", () => {
+    assert.ok(!/review-mode|source-context/.test(allowed), "a helper the runner now runs is granted to the session");
+  });
+
+  test("a code PR: code mode, the eight code lenses, staged read-only", () => {
+    const r = modeFixture({ files: { "app.js": "export const x = 2;\n" } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(r.mode, "code");
+    assert.deepEqual(JSON.parse(r.lenses), CODE);
+    assert.equal(JSON.parse(r.json).mode, "code");
+    assert.equal(r.context, null);
+    assert.ok(!r.trustedWritable && !r.modeWritable, "the staged mode is writable");
+  });
+
+  test("a documents PR, diffed at the PR head and not the checkout: document lenses and a source context", () => {
+    const r = modeFixture({ files: { "docs/guide.md": "# Guide\n\nThe **widget** does one thing.\n" } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(r.mode, "documents");
+    const lenses = JSON.parse(r.lenses);
+    for (const l of ["decision consistency", "terms", "requirements quality", "evidence", "plain language", "existing work", "security"]) {
+      assert.ok(lenses.includes(l), `${l} is not selected`);
+    }
+    assert.match(r.context ?? "", /Status: ok/, r.stdout);
+    assert.ok(!r.trustedWritable && !r.modeWritable, "the staged mode is writable");
+  });
+
+  for (const baseRef of ["feat+x@y", "rel/ünï-cødé", "a..b"]) {
+    test(`a base branch named ${JSON.stringify(baseRef)} does not fail the step`, () => {
+      const r = modeFixture({ files: { "docs/guide.md": "# Guide\n" }, baseRef, originRef: !baseRef.includes("..") });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(r.mode, "documents", r.stdout);
+    });
+  }
+
+  test("a deleted base branch falls back to the base SHA", () => {
+    const r = modeFixture({ files: { "app.js": "export const x = 3;\n" }, originRef: false });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(r.mode, "code");
+  });
+
+  test("unrelated histories, or a failing helper, warn and leave mode unknown, never a failed step", () => {
+    for (const r of [modeFixture({ files: { "a.md": "# A\n" }, unrelated: true }), modeFixture({ files: { "a.md": "# A\n" }, plugin: null })]) {
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(r.mode, "unknown");
+      assert.equal(r.lenses, "");
+      assert.equal(r.json, null, "a half-staged mode was left behind");
+      assert.match(r.stdout, /::warning::Review mode not precomputed/);
+      assert.ok(!r.trustedWritable);
+    }
+  });
+
+  function runPrompt(env) {
+    const dir = scratch();
+    const out = join(dir, "github-output");
+    writeFileSync(out, "");
+    const modeDir = join(dir, "mode");
+    mkdirSync(modeDir);
+    writeFileSync(join(modeDir, "review-mode.json"), "{}");
+    writeFileSync(join(modeDir, "source-context.md"), "Status: ok\n");
+    const r = runStep("Build the review prompt", { cwd: dir, env: { RUNNER_TEMP: dir, GITHUB_OUTPUT: out, REPO: "acme/widget", BASE: "main",
+      PR_NUMBER: "14", HEAD_SHA: HEAD, REVIEW_FILE: "/runner/_temp/bpr-post/review.md", EVENT: "issue_comment", MODE_DIR: modeDir, ...env } });
+    const line = (readFileSync(out, "utf8").match(/^mention=(.*)$/m) || [])[1] || "";
+    rmSync(dir, { recursive: true, force: true });
+    return { ...r, line, modeDir };
+  }
+
+  test("the session is pointed at the staged mode and source context, and told not to run the helpers", () => {
+    const r = runPrompt({ MODE: "documents" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.line.includes(`\`${r.modeDir}/review-mode.json\``) && r.line.includes(`\`${r.modeDir}/source-context.md\``));
+    assert.match(r.line, /Do NOT run review-mode\.cjs or source-context\.mjs/);
+    assert.ok(!/["\\$]/.test(r.line), "the instruction would break out of --append-system-prompt \"...\"");
+    const u = runPrompt({ MODE: "unknown" });
+    assert.match(u.line, /could not be computed[\s\S]*code mode[\s\S]*Do NOT run review-mode\.cjs/);
+    assert.ok(!u.line.includes("review-mode.json"));
+  });
+
+  function post(review, lenses) {
+    const dir = scratch();
+    const tmp = join(dir, "tmp");
+    mkdirSync(join(tmp, "bpr-post"), { recursive: true });
+    mkdirSync(join(tmp, "bpr-trusted"));
+    const file = join(tmp, "bpr-post", "review.md");
+    writeFileSync(file, review);
+    const bin = stubGh(dir);
+    const r = runStep("Post the review", { cwd: dir, env: { PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, REPO: "acme/widget",
+      PR_NUMBER: "14", HEAD_SHA: HEAD, REVIEW_FILE: file, TRUSTED_DIR: join(tmp, "bpr-trusted"), GH_TOKEN: "x", EVENT: "pull_request",
+      SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "", SECRET_3: "", LENSES: lenses } });
+    const posted = existsSync(join(dir, "posted.md"));
+    rmSync(dir, { recursive: true, force: true });
+    return { ...r, posted };
+  }
+  const review = (rows) => ["## Blind peer review — PR #14", `head \`${HEAD}\``, "", "| Lens | Result |", "|---|---|",
+    ...rows.map((l) => `| ${l} | PASS |`), "", "Verdict: **PASS**"].join("\n");
+  const DOCS = ["Decision Consistency", "Terms", "Requirements Quality", "Evidence", "Plain Language", "Existing Work",
+    "Security Review", "Red Team", "OWASP LLM Top 10"];
+  const DOCS_LENSES = JSON.stringify(["decision consistency", "terms", "requirements quality", "evidence", "plain language",
+    "existing work", "security", "red team", "owasp llm"]);
+
+  test("the post step requires the selected lenses: a documents review posts, and one missing a document lens does not", () => {
+    assert.ok(post(review(DOCS), DOCS_LENSES).posted, "a complete documents-mode review was refused");
+    assert.ok(!post(review(DOCS.filter((l) => l !== "Existing Work")), DOCS_LENSES).posted, "a review missing a selected lens was posted");
+    assert.ok(!post(review(DOCS), "").posted, "with no precomputed mode, the eight code lenses are no longer required");
+    assert.ok(post(review(LENS_ROWS), "").posted);
+  });
+
+  test("\"Check a review verdict was posted\" uses the same selected lenses", () => {
+    const check = extractStepScript(wf, "Check a review verdict was posted", "run");
+    assert.match(check, /--argjson lenses "\$lenses"/);
+    assert.match(check, /all\(\$lenses\[\];/);
   });
 });

@@ -27,7 +27,9 @@ push, rather than after a bot has commented on your PR.
 the model that wrote the diff — Claude reviewing Claude, sharing the author's
 blind spots. Pass `--reviewer codex`, `--reviewer pi` or any agent CLI — or set
 it once in a config file — and the skill dispatches to that reviewer instead, one
-process per lens. See [`docs/local-review.md`](docs/local-review.md).
+process per lens. See [`docs/local-review.md`](docs/local-review.md). In-host,
+each MUST FIX (up to 5) is re-read by a fresh verifier subagent; a REFUTED one
+is marked disputed but still blocks.
 
 ## The other harnesses
 

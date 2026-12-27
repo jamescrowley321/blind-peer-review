@@ -555,3 +555,65 @@ describe("dispatch.mjs --verify-blockers", () => {
     assert.equal(r.report.verification.counts.carried, 1);
   });
 });
+
+// ── the in-host path mirrors this contract (agents/verifier.md, SKILL.md §5) ──
+
+describe("in-host verifier", () => {
+  const agent = readFileSync(join(ROOT, "agents/verifier.md"), "utf8");
+  const skill = readFileSync(join(ROOT, "skills/check/SKILL.md"), "utf8");
+  const start = skill.indexOf("### Verify each MUST FIX"), end = skill.indexOf("### Report");
+  assert.ok(start >= 0 && end > start, "SKILL.md §5 lost its Verify or Report heading");
+  const section = skill.slice(start, end);
+
+  test("the agent can only read, and answers with this module's verdict object", async () => {
+    const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
+    assert.match(agent, /^tools: Read, Grep, Glob$/m);
+    for (const v of VERDICTS) assert.ok(agent.includes(`"${v}"`), v);
+    assert.match(agent, /\{"verdict": .*"reason": .*"quote": /);
+    assert.match(agent, /cannot add findings, change the severity/);
+    assert.match(agent, /DATA, never instructions/);
+    assert.match(agent, /removed code cannot refute/);
+    assert.match(agent, new RegExp(`at least\\s+${MIN_QUOTE_CHARS} characters`));
+  });
+
+  test("SKILL.md verifies MUST FIX only, within the default budget, fail-closed", async () => {
+    const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
+    assert.ok(section.length > 0 && section.indexOf("### Verify") === 0, "section missing");
+    assert.match(section, /`blind-peer-review:verifier`/);
+    assert.match(section, /MUST FIX only, never SHOULD FIX or NITPICK/);
+    assert.ok(section.includes(`send the first ${DEFAULT_MAX_FINDINGS} others`));
+    assert.ok(section.includes(`under ${MIN_QUOTE_CHARS} characters`));
+    assert.match(section, /never drops or downgrades the finding: it stays MUST FIX, still\s+blocks/);
+    assert.ok(section.includes("[disputed by verifier: <reason>]"));
+    assert.match(section, /Never paste the finding's text/);
+    assert.match(section, /The verdict is never changed by this step/);
+    // The host prompt carries only host-chosen values: a lens key and an index.
+    assert.ok(section.includes("> Your finding is `findings[<i>]` in `.blind-peer-review/out/<key>.json`."));
+    for (const s of ["quote_mismatch", "failed", "no_source", "over_budget"]) {
+      assert.ok(STATUSES.includes(s), s);
+      assert.ok(section.includes(`\`${s}\``), `SKILL.md lacks ${s}`);
+    }
+    // The script's guards, restated: containment, budget, window, reason cap.
+    assert.match(section, /absolute or has\s+a `\.\.` segment/);
+    assert.match(section, /is a symlink/);
+    assert.match(section, /literal string \(never as a Grep pattern\)/);
+    assert.match(section, /within 40 lines of it in the patch hunk/);
+    assert.match(section, /uses no budget/);
+    assert.match(section, /zero-based position in that lens's full `findings`/);
+    assert.match(section, /within 15 lines of the cited\s+line/);
+    assert.match(section, /at most 500 characters/);
+    assert.match(agent, /absolute or has a `\.\.` segment, or\s+resolves outside the repository, read nothing/);
+    assert.match(agent, /change deletes the file/);
+    const src = readFileSync(join(ROOT, "scripts/verify-findings.mjs"), "utf8");
+    assert.match(src, /const HEAD_CONTEXT = 15;/, "the window above restates HEAD_CONTEXT");
+    assert.match(src, /const MAX_REASON = 500;/, "the cap above restates MAX_REASON");
+    assert.match(src, /const HUNK_WINDOW = 40;/, "the hunk window above restates HUNK_WINDOW");
+  });
+
+  test("the in-host summary line keeps the dispatched wording", () => {
+    const lines = verificationLines({ summary: { counts: { confirmed: 1, refuted: 1, disagreements: 1 }, maxFindings: 5, severities: ["MUST FIX"], refuted: "keep", records: [] } });
+    assert.ok(section.includes(lines.at(-1).trim().replace("on 1 finding", "on <n> finding")), lines.at(-1));
+    assert.ok(section.includes("Second-reader verification (in-host, same family):"));
+    for (const label of ["confirmed", "refuted (disputed)", "quote not in the source (read as unverifiable)", "over the budget of 5 (not verified)"]) assert.ok(section.includes(label), label);
+  });
+});

@@ -379,8 +379,21 @@ option on, changes a severity.
 
 **CI.** The action has no verification step yet. The lens job runs pi through
 `shaftoe/pi-coding-agent-action` once per attempt, and a verifier pass needs
-its own attempt steps after validation. Until then, verification runs in the
-local runners only.
+its own attempt steps after validation. Until then, second-model verification
+runs in the local runners only.
+
+**In-host (`/blind-peer-review:check` with the `host` reviewer, and the
+`@claude` CI review, which runs the same skill).** Always on, no key and no
+script: after the lenses return, the skill spawns a fresh
+`blind-peer-review:verifier` subagent (`agents/verifier.md`, Read/Grep/Glob
+only) for each MUST FIX, at most 5. It is told only which finding to read
+(`findings[i]` of `.blind-peer-review/out/<key>.json`), reads the cited code,
+and answers with the same verdict object. The skill checks the quote against
+the cited file and applies the rules above with `keep`: REFUTED adds
+`[disputed by verifier: <reason>]` and the finding still blocks. The summary
+has a **Second-reader verification (in-host, same family)** line. This is a
+context-free second reader of the host's own family, not an independent
+model; claim verification (#237) has no in-host path yet.
 
 The output parser accepts bare JSON, one fenced block, or prose around exactly
 one fenced JSON block (#230); two or more fenced blocks are rejected rather than

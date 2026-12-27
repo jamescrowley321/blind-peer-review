@@ -1103,3 +1103,8 @@ const author = resolveAuthor({ declared: "anthropic/claude-opus-5.5", untrustedT
 const { run, blocked } = applyFamilyPolicy(candidates, addFamilies(author, [reviewerModel]), { policy: "require" });
 // run: the candidates independent of both, in order. blocked: {class, reason} when none is.
 ```
+
+The in-host skill and the `@claude` CI review are the exception: their verifier
+is a fresh `blind-peer-review:verifier` subagent of the host's own family, a
+context-free second reader rather than an independent model
+([local-review.md](local-review.md#second-model-verification-of-blocking-findings)).

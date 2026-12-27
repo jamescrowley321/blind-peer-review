@@ -200,6 +200,13 @@ the reason, if the file:
   opened, so it can't hang the run);
 - lies inside the repo under review.
 
+On Windows the file is **refused by default**. `fstat` reports every file
+there as 0666, there is no POSIX owner, and ACLs are not read, so whether
+someone else can write the file cannot be checked. If only you can write it,
+set `BPR_ALLOW_UNCHECKED_FLOORS_FILE=1` to use it (exactly `1`). Each run then
+warns that the file's write permissions were not checked. Or set
+`MODELS_CONFIG` instead.
+
 A directory above the file, up to `$HOME`, that is world-writable gets a
 warning, not a failure: anyone who can write it could delete the file, and a
 missing file means no floors. A group-writable directory is not warned about:
@@ -208,7 +215,11 @@ group has other members cannot be checked portably. If yours does, run
 `chmod g-w` on the directories above the file.
 
 The user file is read only when it is the source that applies, so a broken
-file doesn't stop a run that sets `MODELS_CONFIG`.
+file doesn't stop a run that sets `MODELS_CONFIG`. If the file exists but
+`MODELS_CONFIG` or a preset's `models_config` takes priority, the run warns
+that the file is not used, because the floors in it may be stricter than the
+ones applied. An invalid `MODELS_CONFIG` stops the run, and
+`dispatch.mjs --print-reviewer` exits non-zero on one.
 
 **Floors are never read from the repo under review.** A branch must not be able
 to weaken the routing of its own review. This is the same rule that stops a repo
@@ -239,14 +250,16 @@ node scripts/run-local.mjs --model "a/b, c/d" --max-attempts 2
 ```
 
 If a model returns a provider error, times out, is rate-limited, or prints
-something that is not a valid review (not JSON, a schema failure, a finding
-whose `file:line` is outside the changed lines), the lens moves to the next
-model. An exhausted budget or a bad key stops the lens and cancels the lenses
+something that is not a valid review (not JSON, or a schema failure), the lens
+moves to the next model. A finding whose `file:line` is outside the changed
+lines is not a failure: it keeps its severity and is marked
+`[UNVERIFIED LOCATION: outside-changed-lines]`, as in CI. An exhausted budget or a bad key stops the lens and cancels the lenses
 still queued. The first valid review is final; a valid MUST FIX is never
 retried. At most `--max-attempts` (else `BPR_MAX_ATTEMPTS`, else 3) attempts run
 per lens, all inside the lens's one slot. Each attempt is printed
 (`! attempt 1/2 bad/model: exit 1, provider_error`) and is a row in the attempt
-ledger. Every model of every chain is checked against the routing floors before
+ledger. A verdict from a fallback says so in the terminal and the combined
+report: `PASS (fallback: c/d, attempt 2 of 2, after provider_error on a/b)`. Every model of every chain is checked against the routing floors before
 pi starts. `dispatch.mjs` takes the same chain in `--model` and the same
 `--max-attempts`. The full rules are in
 [model-selection.md §10](model-selection.md#10-fallback-chains).

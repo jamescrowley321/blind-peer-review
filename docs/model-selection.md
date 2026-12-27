@@ -794,7 +794,7 @@ failure classes of the Tooling lane (`scripts/reviewer-failure.cjs`):
 | Provider error (5xx, 400 for a rejected model id, 404 no allowed provider) | `provider_error` | tries the next model |
 | Timed out or killed | `timeout` | tries the next model |
 | Rate-limited | `rate_limit` | tries the next model |
-| Not JSON, several fenced blocks, a schema failure, a finding whose `file:line` is outside the changed lines (and no MUST FIX inside them) | `invalid_output` | tries the next model, carrying any MUST FIX inside the change |
+| Not JSON, several fenced blocks, a schema failure | `invalid_output` | tries the next model, carrying any MUST FIX it reported |
 | Failed for a reason the classifier does not recognise | `unknown` | tries the next model |
 | Budget, credits or quota exhausted | `quota` | **stops, and cancels the queued lenses** |
 | Missing or rejected key | `auth` | **stops, and cancels the queued lenses** |
@@ -803,15 +803,16 @@ failure classes of the Tooling lane (`scripts/reviewer-failure.cjs`):
 The first valid result is final. A valid MUST FIX is never retried in the hope
 that another model returns a PASS.
 
-**A MUST FIX is never lost to a later attempt.** A MUST FIX at a location
-inside the change, from any attempt, is kept:
+**A MUST FIX is never lost to a later attempt.** A MUST FIX from any attempt
+is kept, wherever it points:
 
-- A review whose only fault is a finding outside the changed lines, and that
-  still has a MUST FIX inside them, is a valid BLOCK review of its in-diff
-  findings. The chain stops there. The out-of-diff findings are dropped from it
-  and listed as leads.
-- An attempt that fails for another reason (a schema failure, for example) but
-  holds well-formed MUST FIX findings inside the change carries them forward.
+- A finding outside the changed lines does not make a review invalid. It keeps
+  its severity and is marked `[UNVERIFIED LOCATION: outside-changed-lines]`
+  (below). So an out-of-diff MUST FIX in a valid review BLOCKs the lens, and
+  the chain stops there like any valid MUST FIX.
+- An attempt that fails (a schema failure, for example) but holds well-formed
+  MUST FIX findings carries them forward, an out-of-diff one marked the same
+  way.
   **A later PASS cannot clear a carried MUST FIX**: the lens BLOCKs on it. A
   chain that ends with no valid review at all (exhausted, stopped, cancelled,
   or fatal) also BLOCKs on a carried MUST FIX, with a note that the chain did
@@ -833,10 +834,18 @@ its outcome.
 appears in the change. A finding whose path is not in the diff, or whose line no
 hunk of that file shows (added or context lines; old-side lines for a deleted
 file; for a hunk that only deletes lines, the new-side line where the removed
-lines were), is outside the change. If the review has no MUST FIX inside the
-change it is `invalid_output` and the lens moves on, its findings kept as
-non-blocking leads; otherwise it is a BLOCK as above. A location that is not `path:line` (for example the
-PR description) is not judged.
+lines were), is outside the change. It follows the rule CI applies to an
+unverified location (#201, #206): it keeps its severity, its detail is
+prefixed `[UNVERIFIED LOCATION: outside-changed-lines]`, and the combined report
+lists it under **Evidence gap**. A location never moves the chain on and never
+fails a lens: one out-of-diff NITPICK in a one-model lens is a PASS with that
+NITPICK, and an out-of-diff MUST FIX is a BLOCK. A location that is not
+`path:line` (for example the PR description) is not judged. Before it is
+judged, a location is normalised (#254): a trailing `:col` is dropped, as are
+`./` and a git prefix (`a/`, `b/`, or `c/`, `i/`, `w/`, `o/` under
+`diff.mnemonicPrefix`); backslashes are separators; git's quoted paths
+(`"caf\303\251.js"`) are unquoted, in the diff's headers too; and an absolute
+path is read against the repo root, else matched on a `/` boundary.
 
 **Routing floors apply to every entry.** Each chain entry must be covered by the
 `models_config` floors, the same rule as §8 for a single model:
@@ -886,13 +895,22 @@ action cannot loop over, so `action.yml` unrolls the chain:
    the chain. Its 404 (a model unavailable to the account) skips the agent run
    for that model and moves on. So does any non-success when
    `require_successful_probe` is true, or a routing floor the probe cannot
-   verify for that model. Each attempt has its own `submit_findings` file.
+   verify for that model. `require_successful_probe` must be exactly `true` or
+   `false`: a typo such as `True` or `yes` fails the step instead of meaning
+   non-strict. A provider check that crashes stops the chain at any attempt;
+   its validate step does not run, so the crash is never read as `unknown` and
+   moved past. Each attempt has its own `submit_findings` file, and its
+   provider check removes that file before the agent can run, so nothing
+   written there earlier in the job is read as this attempt's review. When the
+   last attempt failed for a standing reason (a 404, or a routing floor the
+   check could not verify), the failure says a re-run will not help.
 4. **Post the lens review** replays the recorded attempts through
    `runLensChain` and `lensOutcome` (`scripts/ci-chain.mjs`), so CI follows the
    local runners' rules, and posts **one** review for the final outcome. A
-   MUST FIX carried from a failed attempt counts only if it is inside the PR's
-   changed lines. If the PR's files cannot be read, every carried MUST FIX is
-   kept. A chain that ends with no valid review posts nothing and fails the job,
+   MUST FIX carried from a failed attempt is kept wherever it points; one
+   outside the PR's changed lines is marked
+   `[UNVERIFIED LOCATION: outside-changed-lines]`, as locally. If the PR's files
+   cannot be read, no location is judged. A chain that ends with no valid review posts nothing and fails the job,
    naming each attempt. One that ends with a carried MUST FIX posts that BLOCK
    and fails the job, because the chain did not complete.
    With `advisory_only: true` (#203), that one review is a COMMENT with no
@@ -903,12 +921,35 @@ action cannot loop over, so `action.yml` unrolls the chain:
    model and outcome, to the lens's ledger artifact. The gate shows why a lens
    fell back.
 
+**A verdict from a fallback is labelled.** When a lens's final review came from
+an attempt after the first, the verdict says so, in the local combined report
+(`review-summary.md` and `.json`, and the terminal) and in CI (the lens job's
+ledger summary, and the gate's log and combined report):
+
+```
+PASS (fallback: google/gemini-3.8-flash, attempt 2 of 3, after provider_error on z-ai/glm-5.2)
+```
+
+When the lens BLOCKs only on a MUST FIX carried from a failed attempt (§10),
+and the attempt that completed raised none of its own, the label credits the
+attempt that raised it, not the model that passed:
+
+```
+BLOCK (carried MUST FIX from attempt 1: z-ai/glm-5.2; attempt 2 google/gemini-3.8-flash passed)
+```
+
+In CI, a MUST FIX that a failed attempt carries and the valid review repeats
+word for word is one finding: it is posted and counted once.
+
+It is display only and never changes a verdict. It is read from the attempt
+ledger, so a gate whose ledgers are not downloaded shows no label.
+
 One difference from the local runners: the CI validator keeps its existing,
 more tolerant parser (prose around the JSON, extra fields, the lens matched by
-name), and it does not treat a finding outside the changed lines as
-`invalid_output`. Such a finding simply gets no inline comment, as before. So a
-CI chain moves on for parse, schema and provider failures, not for location
-failures.
+name). As locally, a finding outside the changed lines is not
+`invalid_output`; it gets no inline comment, and the post step marks one whose
+repository location cannot be verified (#206). Both chains move on for parse,
+schema and provider failures, never for a location.
 
 ## 11. Model-family independence
 

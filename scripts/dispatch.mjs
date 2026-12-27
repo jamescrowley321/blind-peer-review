@@ -55,8 +55,8 @@
 // from --slots, else BPR_SLOTS, else 3. The pool size is printed first.
 //
 // --model may be a fallback chain, "a/b,c/d" (#212): a provider error, a
-// timeout, a rate limit or an invalid review (bad JSON, a schema failure, a
-// finding outside the changed lines) moves the lens to the next model, up to
+// timeout, a rate limit or an invalid review (bad JSON or a schema failure)
+// moves the lens to the next model, up to
 // --max-attempts (else BPR_MAX_ATTEMPTS, else 3); an exhausted budget or a bad
 // key stops the lens and cancels the lenses still queued. The first valid
 // review is final. Every attempt is in the attempt ledger.
@@ -101,7 +101,7 @@ const { applyFamilyPolicy, coverage, describeAuthor, gapMessage, localFamilySett
 import { planReview, baseDocumentsConfig, repoReader } from "./document-review.mjs";
 
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
+const { createLedger, fallbackLabel, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 /**
  * execFile's contract (stdout on success; an error with code, killed, signal
@@ -332,9 +332,8 @@ export function adjudicate(results) {
       continue;
     }
     const mustFix = r.result.findings.filter((f) => f.severity === "MUST FIX");
-    // Findings outside the changed lines were dropped from the review (#239):
-    // flagged as leads, never adjudicated.
-    const leads = salvageLeads({ findings: r.outside || [] });
+    // Findings outside the changed lines stay in the review, severity kept and
+    // marked [UNVERIFIED LOCATION] (#201). Leads come only from a failed attempt.
     const carried = r.carriedFrom?.length ? `, MUST FIX carried from attempt ${r.carriedFrom.join(", ")}` : "";
     const incomplete = r.incomplete ? `; the chain did not complete (${r.incomplete})` : "";
     rows.push({
@@ -342,7 +341,7 @@ export function adjudicate(results) {
       verdict: mustFix.length ? "BLOCK" : "PASS",
       note: `${r.result.findings.length} finding(s), ${mustFix.length} MUST FIX${carried}${incomplete}`,
       mustFix,
-      ...(leads.length || r.leads?.length ? { leads: [...leads, ...(r.leads || [])] } : {}),
+      ...(r.leads?.length ? { leads: r.leads } : {}),
     });
   }
   // BLOCK only from a completed lens's MUST FIX; a failure alone is
@@ -594,7 +593,7 @@ async function dispatch(key, model, meta = {}) {
     }
     // One parser for both runners (#230): bare JSON, or exactly one fenced
     // block with or without prose around it, then the findings contract.
-    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name, changed });
+    const parsed = parseReviewOutput(text, { lens: byKey.get(key).name, changed, root: repo });
     const value = parsed.ok ? parsed.review : parsed.parsed;
     if (value !== null && value !== undefined) writeOutput(join(outDir, `${key}.json`), `${JSON.stringify(value, null, 2)}\n`);
     rmSync(lastMsg, { force: true });
@@ -602,7 +601,7 @@ async function dispatch(key, model, meta = {}) {
       return { key, ok: false, why: value == null ? `final message is not a review (${parsed.why})` : parsed.why,
         failure: { class: parsed.class }, leads: salvageLeads(value), carried: parsed.carried || [] };
     }
-    return { key, ok: true, result: parsed.review, outside: parsed.outside || [] };
+    return { key, ok: true, result: parsed.review };
   } finally {
     try {
       if (started !== undefined) {
@@ -635,10 +634,12 @@ async function reviewLens(key, signal) {
   if (family.blocked) return { key, ok: false, why: `family_policy require: ${family.blocked.reason}`, local: true, failure: { class: family.blocked.class }, independence: family.blocked };
   const r = await runLensChain({
     chain, maxAttempts, signal,
-    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage }),
+    onAttempt: ({ attempt, requestedModel, outcome, elapsedMs, usage, mustFix }) => tried.push({ attempt, requestedModel, outcome, elapsedMs, usage, mustFix, planned: Math.min(chain.length, maxAttempts) }),
     attempt: async (model) => {
       const meta = {};
       const result = await dispatch(key, model, meta);
+      // MUST FIX findings this attempt raised, or carries: the ledger credits a carried BLOCK to it.
+      meta.mustFix = result.ok ? result.result.findings.filter((f) => f.severity === "MUST FIX").length : (result.carried || []).length;
       if (result.ok) return { ok: true, value: result, meta };
       // A provider failure pi reported in its session beats an unclassified exit.
       let cls = result.failure?.class || "unknown";
@@ -707,7 +708,11 @@ try {
 }
 const w = Math.max(...rows.map((r) => byKey.get(r.key).name.length));
 console.log("");
-for (const r of rows) console.log(`  ${byKey.get(r.key).name.padEnd(w)}  ${r.verdict.padEnd(6)}  ${r.note}`);
+for (const r of rows) {
+  // A verdict from a fallback attempt says so (#254), as the report does.
+  const fb = r.verdict === "FAILED" ? "" : fallbackLabel(ledger.forLens(r.key));
+  console.log(`  ${byKey.get(r.key).name.padEnd(w)}  ${r.verdict.padEnd(6)}  ${r.note}${fb ? `; ${fb}` : ""}`);
+}
 console.log("");
 if (opt.privateDiagnostics) {
   for (const r of rows.filter((x) => x.diagnostic)) console.error(`[private diagnostics: ${byKey.get(r.key).name}]\n${r.diagnostic}\n`);

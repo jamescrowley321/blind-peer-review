@@ -16,7 +16,7 @@ import {
   CI_MAX_ATTEMPTS, attemptsLine, changedFromPrFiles, ciOutcome, judgeAttempt, parseModelsInput, replayChain,
   resolveCiChain, readChainAttempts, inert,
 } from "./ci-chain.mjs";
-import { probeClass } from "./provider-check.mjs";
+import { probe, probeClass } from "./provider-check.mjs";
 import { runGateStep } from "../evals/lib/harness.mjs";
 
 const require = createRequire(import.meta.url);
@@ -198,12 +198,16 @@ describe("the chain's outcome (replayed through runLensChain and lensOutcome)", 
     assert.equal(o.incomplete, false);
   });
 
-  test("a carried MUST FIX outside the change is dropped; with no files, every one is kept", async () => {
+  test("a carried MUST FIX outside the change keeps its severity, marked [UNVERIFIED LOCATION] (#201, as locally)", async () => {
     const bad = JSON.stringify({ lens: LENS, summary: "s", findings: [must("src/other.js:99"), { severity: "X" }] });
     const records = [rec(1, "m/one", { env: envFor(bad), sessionText: session() }), rec(2, "m/two", { env: envFor(review([])) })];
     const r = await replayChain(records, { chain: ["m/one", "m/two"], limit: 2 });
-    assert.equal(ciOutcome(r, CHANGED).state, "PASS");
-    assert.equal(ciOutcome(r, null).state, "BLOCK", "unknown files: losing a blocker is the failure to avoid");
+    const o = ciOutcome(r, CHANGED);
+    assert.equal(o.state, "BLOCK", "a later PASS cannot clear it, wherever it points");
+    assert.match(o.findings[0].detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
+    const unknown = ciOutcome(r, null);
+    assert.equal(unknown.state, "BLOCK", "unknown files: losing a blocker is the failure to avoid");
+    assert.doesNotMatch(unknown.findings[0].detail, /UNVERIFIED/, "with no files nothing is judged");
   });
 
   test("a file GitHub sent no patch for counts as changed on every line", () => {
@@ -334,6 +338,68 @@ describe("posting the final outcome (runChainPost)", () => {
     assert.equal(calls.createReview.length, 0);
     assert.match(core.failed, /unavailable to this account \(404\).*Re-running will not help/);
     assert.doesNotMatch(core.failed, /Re-run this job to retry/);
+  });
+
+  test("a carried MUST FIX outside the PR's files is posted with exactly one [UNVERIFIED LOCATION] mark", async () => {
+    const { calls } = await post([
+      rec(1, "m/one", { env: envFor(schemaFail(must("src/other.js:99"))), sessionText: session() }),
+      rec(2, "m/two", { env: envFor(review([])) }),
+    ], { chain: ["m/one", "m/two"] });
+    const [posted] = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
+    assert.equal(posted.detail, "[UNVERIFIED LOCATION: outside-changed-lines] a real bug");
+  });
+
+  test("the same out-of-diff MUST FIX from a failed attempt and the valid one is posted once and counted once", async () => {
+    const same = must("src/other.js:99");
+    const records = [rec(1, "m/one", { env: envFor(schemaFail(same)), sessionText: session() }), rec(2, "m/two", { env: envFor(review([same])) })];
+    const o = ciOutcome(await replayChain(records, { chain: ["m/one", "m/two"], limit: 2 }), CHANGED);
+    assert.equal(o.must, 1);
+    assert.equal(o.findings.length, 1);
+    // The ledger rows say which attempt raised a MUST FIX, for the gate's label.
+    assert.deepEqual(records.map((r) => r.ledger.mustFix), [1, 1]);
+    assert.equal(rec(1, "m/one", { env: envFor(review([])) }).ledger.mustFix, 0);
+    const { calls } = await post(records, { chain: ["m/one", "m/two"] });
+    const posted = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
+    assert.equal(posted.filter((f) => f.severity === "MUST FIX").length, 1, calls.createReview[0].body);
+  });
+
+  test("a valid review that repeats a carried finding's marked text is still checked, and the MUST FIX is posted once", async () => {
+    const carried = must("src/other.js:99");
+    const copied = { ...carried, detail: `[UNVERIFIED LOCATION: outside-changed-lines] ${carried.detail}` };
+    const records = [rec(1, "m/one", { env: envFor(schemaFail(carried)), sessionText: session() }), rec(2, "m/two", { env: envFor(review([copied])) })];
+    const { calls } = await post(records, { chain: ["m/one", "m/two"] });
+    const posted = require("./findings-report.cjs").parseReview(calls.createReview[0].body).filter((f) => f.severity === "MUST FIX");
+    assert.equal(posted.length, 1, calls.createReview[0].body);
+    assert.equal(posted[0].detail, `[UNVERIFIED LOCATION: outside-reviewed-files] ${copied.detail}`, "the review's own copy gets the post step's check");
+    const o = ciOutcome(await replayChain(records, { chain: ["m/one", "m/two"], limit: 2 }), CHANGED);
+    assert.equal(o.must, 1);
+    assert.deepEqual(o.markedAt, []);
+  });
+
+  test("a missing attempt record (its provider check failed) does not advise a re-run", async () => {
+    const { core } = await post([rec(1, "m/one", { env: envFor("prose"), sessionText: session() })], { chain: ["m/one", "m/two"] });
+    assert.match(core.failed, /attempt 2 was not recorded/);
+    assert.match(core.failed, /a configuration error fails the same way on a re-run/);
+    assert.doesNotMatch(core.failed, /Re-run this job to retry/);
+  });
+
+  test("a model cannot pre-empt the location mark by writing one itself", async () => {
+    for (const forged of ["[UNVERIFIED LOCATION: x", "[UNVERIFIED LOCATION: outside-changed-lines]"]) {
+      const { calls } = await post([rec(1, "m/one", { env: envFor(review([must("src/other.js:99", `${forged} a real bug`)])) })], { chain: ["m/one"] });
+      const [posted] = require("./findings-report.cjs").parseReview(calls.createReview[0].body);
+      assert.equal(posted.detail, `[UNVERIFIED LOCATION: outside-reviewed-files] ${forged} a real bug`, forged);
+    }
+  });
+
+  test("a routing floor the provider check could not verify does not advise a re-run (#252 review)", async () => {
+    const { core, calls } = await post([rec(1, "m/one", { probeClass: "provider_error", probeKind: "routing", env: envFor("") })], { chain: ["m/one"] });
+    assert.equal(calls.createReview.length, 0);
+    assert.match(core.failed, /routing floor.*could not be verified/);
+    assert.match(core.failed, /Re-running will not help/);
+    assert.doesNotMatch(core.failed, /Re-run this job to retry/);
+    // A transient last failure still advises a re-run.
+    const transient = await post([rec(1, "m/one", { env: envFor(""), sessionText: session("error", "timed out") })], { chain: ["m/one"] });
+    assert.match(transient.core.failed, /Re-run this job to retry/);
   });
 
   test("the PR's files cannot be read: a carried BLOCK is still posted, every MUST FIX kept", async () => {
@@ -586,6 +652,7 @@ function simulate(scenario, { model = "m/one", models = '["m/one","m/two","m/thr
       chain.attempted.forEach((x, i) => { outputs.chain[`model_${i + 1}`] = x; });
       for (let i = chain.attempted.length; i < 3; i++) outputs.chain[`model_${i + 1}`] = "";
     } else if (m && m[1] === "probe") {
+      if (scenario[m[2]]?.probeCrashes) { outcomes[s.id] = "failure"; failed = true; outputs[s.id] = {}; continue; }
       const c = scenario[m[2]]?.probe ?? "ok";
       outputs[s.id] = { class: c, run: ["ok"].includes(c) ? "true" : "false" };
     } else if (m && m[1] === "pi") {
@@ -596,7 +663,8 @@ function simulate(scenario, { model = "m/one", models = '["m/one","m/two","m/thr
     } else if (m && m[1] === "validate") {
       const n = Number(m[2]);
       const r = judgeAttempt({ attempt: n, limit: chain.limit, model: chain.attempted[n - 1],
-        probeClass: outputs[`probe_${n}`]?.class, piOutcome: outcomes[`pi_${n}`], sessionText: scenario[n]?.session ?? "",
+        // As the CLI reads it: an unset PROBE_CLASS is "unknown".
+        probeClass: outputs[`probe_${n}`]?.class || "unknown", piOutcome: outcomes[`pi_${n}`], sessionText: scenario[n]?.session ?? "",
         env: envFor(outputs[`pi_${n}`]?.response ?? "") });
       outputs[s.id] = { class: r.class, advance: r.advance ? "true" : "false" };
     }
@@ -630,6 +698,14 @@ describe("action.yml gating (the shipped if: expressions, evaluated)", () => {
       assert.deepEqual(attemptSteps(simulate({ 1: { response: "x", session: session() }, 2: { probe: c } })),
         ["probe_1", "pi_1", "validate_1", "probe_2", "validate_2"], c);
     }
+  });
+
+  test("a crashed provider check stops the chain at every attempt, not only the first (#252 review)", () => {
+    assert.deepEqual(attemptSteps(simulate({ 1: { probeCrashes: true } })), ["probe_1"]);
+    assert.deepEqual(attemptSteps(simulate({ 1: { response: "x", session: session() }, 2: { probeCrashes: true } })),
+      ["probe_1", "pi_1", "validate_1", "probe_2"], "attempt 2's crash is not judged as unknown and advanced past");
+    assert.deepEqual(attemptSteps(simulate({ 1: { response: "x", session: session() }, 2: { response: "x", session: session() }, 3: { probeCrashes: true } })),
+      ["probe_1", "pi_1", "validate_1", "probe_2", "pi_2", "validate_2", "probe_3"]);
   });
 
   test("a chain of one runs one attempt, however it fails", () => {
@@ -666,6 +742,25 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
 
   test("every uses: in action.yml is pinned to a full commit SHA", () => {
     for (const s of steps.filter((x) => x.uses)) assert.match(s.uses, /@[0-9a-f]{40}(\s|$)/, s.name);
+  });
+
+  test("every validate step is gated on its own provider check having succeeded", () => {
+    for (const n of [1, 2, 3]) assert.match(byId[`validate_${n}`].if, new RegExp(`steps\\.probe_${n}\\.outcome == 'success'`), `validate_${n}`);
+  });
+
+  test("each validate step reads its own provider check's kind (routing)", () => {
+    for (const n of [1, 2, 3]) assert.equal(byId[`validate_${n}`].env.PROBE_KIND, `\${{ steps.probe_${n}.outputs.kind }}`, `validate_${n}`);
+  });
+
+  test("each attempt's provider check clears that attempt's findings file, before its agent runs", () => {
+    for (const n of [1, 2, 3]) {
+      assert.equal(byId[`probe_${n}`].env.FINDINGS_PATH, byId[`pi_${n}`].env.ADVERSARIAL_FINDINGS_PATH, `probe_${n}`);
+    }
+  });
+
+  test("the ledger step is given the chain's attempt limit", () => {
+    const ledger = steps.find((s) => s.name === "Record attempt ledger");
+    assert.equal(ledger.env.LIMIT, "${{ steps.chain.outputs.limit }}");
   });
 
   test("attempt N+1 is gated on attempt N's validated advance output", () => {
@@ -724,5 +819,60 @@ describe("action.yml: the unrolled attempts stay pinned and injection-free", () 
   test("the example caller passes the matrix entry's chain to mode=lens", () => {
     const example = readFileSync(join(ROOT, "examples", "caller-workflow.yml"), "utf8");
     assert.match(example, /^\s+models: \$\{\{ toJSON\(matrix\.models\) \}\}\s*$/m);
+  });
+});
+
+// ── provider-check.mjs in a chain (PROBE_CHAIN=true), offline ────────────────
+
+describe("provider-check.mjs in a fallback-chain attempt", () => {
+  const PROBE = join(ROOT, "scripts", "provider-check.mjs");
+  // No OPENROUTER_API_KEY: the check stops before any network call.
+  const run = (env) => {
+    const d = tmp();
+    const out = join(d, "out");
+    writeFileSync(out, "");
+    const r = spawnSync(process.execPath, [PROBE], { encoding: "utf8",
+      env: { PATH: process.env.PATH, PROBE_CHAIN: "true", LENS_MODEL: "m/one", GITHUB_OUTPUT: out, ...env(d) } });
+    const outputs = Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").filter(Boolean).map((l) => l.split("=")));
+    rmSync(d, { recursive: true, force: true });
+    return { ...r, outputs };
+  };
+
+  test("require_successful_probe must be exactly true or false: a typo fails the step, it is never non-strict", () => {
+    for (const v of ["True", "yes", "1", "TRUE", " true", "on"]) {
+      const r = run(() => ({ REQUIRE_SUCCESSFUL_PROBE: v }));
+      assert.notEqual(r.status, 0, v);
+      assert.match(r.stdout + r.stderr, /require_successful_probe must be true or false/, v);
+      assert.notEqual(r.outputs.run, "true", `${v}: the agent must not run`);
+    }
+    for (const v of ["true", "false", ""]) {
+      const r = run(() => ({ REQUIRE_SUCCESSFUL_PROBE: v }));
+      assert.equal(r.status, 0, `${v}: ${r.stdout}${r.stderr}`);
+      assert.equal(r.outputs.class, "auth", "then the missing key is reported as before");
+    }
+  });
+
+  test("the attempt's findings file is removed before anything else, so no earlier write can be read as this attempt's", () => {
+    const d = tmp();
+    try {
+      const f = join(d, "adversarial-findings-2.json");
+      writeFileSync(f, review([must()]));
+      const r = run(() => ({ FINDINGS_PATH: f }));
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(existsSync(f), false);
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  });
+
+  test("a routing floor that misses the model: probe() says routing, before any network call", async () => {
+    const floor = JSON.stringify({ providers: { openrouter: { modelOverrides: { "m/other": { compat: { openRouterRouting: { zdr: true, data_collection: "deny" } } } } } } });
+    const r = await probe({ model: "m/one", key: "k", modelsConfig: floor, fetchImpl: () => assert.fail("no network call") });
+    assert.equal(r.routing, true);
+    assert.deepEqual(probeClass(r), { class: "provider_error", run: false });
+  });
+
+  test("a findings path that cannot be cleared fails the step", () => {
+    const r = run((d) => ({ FINDINGS_PATH: d }));
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout + r.stderr, /findings file/);
   });
 });

@@ -314,15 +314,17 @@ test("a finding must point into the change: a path in the diff and a line its hu
   assert.equal(changedLines("diff --git a/x b/x\n"), null);
 });
 
-test("a review with a finding outside the changed lines is invalid_output, its findings kept as leads", () => {
+test("a finding outside the changed lines keeps its severity, marked [UNVERIFIED LOCATION], and the review is valid (#201)", () => {
   const review = { lens: "Security Review", summary: "", findings: [{ severity: "MUST FIX", location: "elsewhere.js:3", detail: "d", recommendation: "r" }] };
   const r = parseReviewOutput(JSON.stringify(review), { lens: "Security Review", changed: changedLines(DIFF) });
-  assert.equal(r.ok, false);
-  assert.equal(r.class, "invalid_output");
-  assert.match(r.why, /outside the changed lines/);
-  assert.deepEqual(r.parsed, review);
-  assert.equal(parseReviewOutput(JSON.stringify({ ...review, findings: [{ ...review.findings[0], location: "add.js:2" }] }),
-    { lens: "Security Review", changed: changedLines(DIFF) }).ok, true);
+  assert.equal(r.ok, true, r.why);
+  assert.deepEqual(r.review.findings, [{ severity: "MUST FIX", location: "elsewhere.js:3", detail: "[UNVERIFIED LOCATION: outside-changed-lines] d", recommendation: "r" }]);
+  assert.deepEqual(r.outside, [{ index: 0, location: "elsewhere.js:3" }]);
+  // The same marker CI's post step uses, so the report lists it as an evidence gap.
+  assert.equal(failureTools.evidenceGapOf(r.review.findings[0]), "UNVERIFIED LOCATION: outside-changed-lines");
+  const inside = parseReviewOutput(JSON.stringify({ ...review, findings: [{ ...review.findings[0], location: "add.js:2" }] }),
+    { lens: "Security Review", changed: changedLines(DIFF) });
+  assert.deepEqual(inside.review.findings[0].detail, "d", "a finding inside the change is not marked");
 });
 
 // ── end to end: run-local.mjs and dispatch.mjs with a stub pi ─────────────────
@@ -387,18 +389,49 @@ test("run-local: a provider error on the first model falls back to the next, and
   const r = runLocal(t, { args: ["--lens", "security", "--model", "bad/model, good/model"],
     plan: { "bad/model": INVALID_MODEL, "good/model": { stdout: review([MUST]) } } });
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stdout, /BLOCK\s+Security Review \(1 MUST FIX\)/);
+  assert.match(r.stdout, /BLOCK\s+Security Review \(1 MUST FIX; fallback/);
   assert.deepEqual(r.calls.map((c) => c.model), ["bad/model", "good/model"]);
   assert.deepEqual(r.report.ledger.map((a) => [a.attempt, a.requestedModel, a.outcome]), [[1, "bad/model", "provider_error"], [2, "good/model", "ok"]]);
   assert.match(r.stdout, /attempt 1\/2 bad\/model: exit 1, provider_error/);
+  // The verdict came from a fallback: the report and the terminal say so.
+  const label = "fallback: good/model, attempt 2 of 2, after provider_error on bad/model";
+  assert.equal(r.report.lenses[0].fallback, label);
+  assert.ok(r.stdout.includes(`BLOCK  Security Review (1 MUST FIX; ${label})`), r.stdout);
+  const md = readFileSync(join(r.repo, ".blind-peer-review/out/review-summary.md"), "utf8");
+  assert.ok(md.includes("| BLOCK (fallback: good/model, attempt 2 of 2, after provider\\_error on bad/model) |"), md);
 });
 
-test("run-local: invalid output and a finding outside the diff each advance the chain", (t) => {
+test("run-local: invalid output advances the chain; an out-of-diff MUST FIX is a valid BLOCK that stops it", (t) => {
   const r = runLocal(t, { args: ["--lens", "security", "--model", "m/prose, m/outside, m/good"],
     plan: { "m/prose": { stdout: "I could not finish." }, "m/outside": { stdout: review([{ ...MUST, location: "nowhere.js:9" }]) }, "m/good": { stdout: review() } } });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(r.calls.map((c) => c.model), ["m/prose", "m/outside"], "the out-of-diff MUST FIX is final: m/good never runs");
+  assert.deepEqual(r.report.ledger.map((a) => a.outcome), ["invalid_output", "ok"]);
+  assert.equal(r.report.verdict, "BLOCK");
+  const [issue] = r.report.groups.flatMap((g) => g.issues);
+  assert.equal(issue.severity, "MUST FIX");
+  assert.match(issue.detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
+  assert.deepEqual(r.report.leads, []);
+});
+
+test("run-local: one out-of-diff NITPICK no longer fails a single-model lens", (t) => {
+  const r = runLocal(t, { args: ["--lens", "security", "--model", "m/only"], plan: { "m/only": { stdout: review([OUT_NIT]) } } });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(r.calls.map((c) => c.model), ["m/prose", "m/outside", "m/good"]);
-  assert.deepEqual(r.report.ledger.map((a) => a.outcome), ["invalid_output", "invalid_output", "ok"]);
+  assert.match(r.stdout, /PASS\s+Security Review/);
+  assert.equal(r.report.verdict, "PASS");
+  assert.deepEqual(r.report.groups.flatMap((g) => g.issues.map((i) => [g.location, i.severity])), [["elsewhere.js:3", "NITPICK"]]);
+  assert.deepEqual(r.report.evidenceGaps.map((g) => g.location), ["elsewhere.js:3"]);
+});
+
+test("run-local: an out-of-diff MUST FIX carried from a failed attempt survives a later PASS", (t) => {
+  const broken = { ...review([{ ...MUST, location: "nowhere.js:9" }]), extra: "not in the contract" };
+  const r = runLocal(t, { args: ["--lens", "security", "--model", "m/broken, m/pass"],
+    plan: { "m/broken": { stdout: broken }, "m/pass": { stdout: review() } } });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(r.calls.map((c) => c.model), ["m/broken", "m/pass"]);
+  assert.equal(r.report.verdict, "BLOCK");
+  assert.deepEqual(r.report.groups.map((g) => g.location), ["nowhere.js:9"]);
+  assert.match(r.report.groups[0].issues[0].detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
 });
 
 test("run-local: a valid MUST FIX from the first model is final", (t) => {
@@ -480,11 +513,60 @@ test("dispatch --reviewer pi: the same chain, the same fallback", (t) => {
   assert.deepEqual(calls(log).map((c) => c.model), ["bad/model", "good/model"]);
   const report = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
   assert.deepEqual(report.ledger.map((a) => [a.requestedModel, a.outcome]), [["bad/model", "provider_error"], ["good/model", "ok"]]);
+  const label = "fallback: good/model, attempt 2 of 2, after provider_error on bad/model";
+  assert.equal(report.lenses[0].fallback, label);
+  assert.match(r.stdout, /PASS\s+0 finding\(s\), 0 MUST FIX; fallback/);
+  assert.ok(r.stdout.includes(`0 MUST FIX; ${label}`), r.stdout);
   rmSync(log);
   const quota = run("m/a,m/b", { "m/a": { exit: 1, stderr: "402 Payment Required" }, "m/b": { stdout: review() } });
   assert.equal(quota.status, 1);
   assert.deepEqual(calls(log).map((c) => c.model), ["m/a"]);
   assert.match(quota.stdout, /Tooling \(quota\)/);
+});
+
+test("dispatch --reviewer pi: a chain whose floors cover only the first model fails before pi starts, unless ALLOW_UNFLOORED_MODEL", (t) => {
+  const repo = repoWithChange(t);
+  const log = join(repo, "calls.log");
+  writeFileSync(join(repo, "diff.patch"), spawnSync("git", ["diff", "main"], { cwd: repo, encoding: "utf8" }).stdout);
+  writeFileSync(join(repo, "pi"), readFileSync(stubPi(repo)));
+  chmodSync(join(repo, "pi"), 0o755);
+  const run = (env) => spawnSync(process.execPath, [join(ROOT, "scripts/dispatch.mjs"), "--repo", repo, "--diff", "diff.patch",
+    "--lens", "security", "--reviewer", "pi", "--model", "m/a,m/b"], {
+    encoding: "utf8",
+    env: { PATH: `${repo}:${process.env.PATH}`, HOME: repo, TMPDIR: tmpdir(), XDG_CONFIG_HOME: join(repo, "xdg"), STUB_LOG: log,
+      STUB_PLAN: JSON.stringify({ "m/a": { stdout: review() } }), MODELS_CONFIG: floorFor("m/a"), ...env },
+  });
+  const gap = run({});
+  assert.notEqual(gap.status, 0, gap.stdout + gap.stderr);
+  assert.match(gap.stderr, /'m\/b'/, "the uncovered fallback is named");
+  assert.equal(calls(log).length, 0, "pi never started");
+  const allowed = run({ ALLOW_UNFLOORED_MODEL: "true" });
+  assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+  assert.match(allowed.stderr, /warning:.*m\/b/);
+  assert.deepEqual(calls(log).map((c) => c.model), ["m/a"]);
+});
+
+test("dispatch --reviewer pi: an out-of-diff MUST FIX BLOCKs, kept at its severity and marked", (t) => {
+  const repo = repoWithChange(t);
+  const log = join(repo, "calls.log");
+  writeFileSync(join(repo, "diff.patch"), spawnSync("git", ["diff", "main"], { cwd: repo, encoding: "utf8" }).stdout);
+  writeFileSync(join(repo, "pi"), readFileSync(stubPi(repo)));
+  chmodSync(join(repo, "pi"), 0o755);
+  const r = spawnSync(process.execPath, [join(ROOT, "scripts/dispatch.mjs"), "--repo", repo, "--diff", "diff.patch",
+    "--lens", "security", "--reviewer", "pi", "--model", "m/outside,m/pass"], {
+    encoding: "utf8",
+    env: { PATH: `${repo}:${process.env.PATH}`, HOME: repo, TMPDIR: tmpdir(), XDG_CONFIG_HOME: join(repo, "xdg"), STUB_LOG: log,
+      STUB_PLAN: JSON.stringify({ "m/outside": { stdout: review([{ ...MUST, location: "nowhere.js:9" }]) }, "m/pass": { stdout: review() } }) },
+  });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(calls(log).map((c) => c.model), ["m/outside"], "a valid out-of-diff MUST FIX is final");
+  assert.match(r.stdout, /BLOCK\s+1 finding\(s\), 1 MUST FIX/);
+  const report = JSON.parse(readFileSync(join(repo, ".blind-peer-review/out/review-summary.json"), "utf8"));
+  assert.equal(report.verdict, "BLOCK");
+  assert.deepEqual(report.leads, []);
+  const [issue] = report.groups.flatMap((g) => g.issues);
+  assert.equal(issue.severity, "MUST FIX");
+  assert.match(issue.detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
 });
 
 // ── a valid MUST FIX is never lost to a later attempt (review of #239) ────────
@@ -499,27 +581,27 @@ test("dispatch --reviewer pi: the same chain, the same fallback", (t) => {
 const OUT_NIT = { severity: "NITPICK", location: "elsewhere.js:3", detail: "style", recommendation: "tidy" };
 const IN_MUST = { severity: "MUST FIX", location: "add.js:2", detail: "subtracts", recommendation: "add" };
 
-test("an in-diff MUST FIX plus an out-of-diff finding is a valid BLOCK review; only the out-of-diff finding is dropped", () => {
+const MARKED_NIT = { ...OUT_NIT, detail: `[UNVERIFIED LOCATION: outside-changed-lines] ${OUT_NIT.detail}` };
+
+test("an in-diff MUST FIX plus an out-of-diff finding is a valid BLOCK review that keeps both, the out-of-diff one marked", () => {
   const out = { lens: "Security Review", summary: "", findings: [IN_MUST, OUT_NIT] };
   const r = parseReviewOutput(JSON.stringify(out), { lens: "Security Review", changed: changedLines(DIFF) });
   assert.equal(r.ok, true, r.why);
-  assert.deepEqual(r.review.findings, [IN_MUST]);
-  assert.deepEqual(r.outside, [OUT_NIT]);
+  assert.deepEqual(r.review.findings, [IN_MUST, MARKED_NIT]);
 });
 
-test("out-of-diff findings with no in-diff MUST FIX stay invalid_output (the chain advances), with nothing to carry", () => {
+test("out-of-diff findings with no in-diff MUST FIX are a valid review too: the chain does not advance on location", () => {
   const out = { lens: "Security Review", summary: "", findings: [{ ...IN_MUST, severity: "SHOULD FIX" }, OUT_NIT] };
   const r = parseReviewOutput(JSON.stringify(out), { lens: "Security Review", changed: changedLines(DIFF) });
-  assert.equal(r.ok, false);
-  assert.equal(r.class, "invalid_output");
-  assert.deepEqual(r.carried, []);
+  assert.equal(r.ok, true, r.why);
+  assert.deepEqual(r.review.findings, [{ ...IN_MUST, severity: "SHOULD FIX" }, MARKED_NIT]);
 });
 
-test("a schema-invalid attempt carries its well-formed in-diff MUST FIX findings, and only those", () => {
+test("a schema-invalid attempt carries every well-formed MUST FIX, an out-of-diff one marked", () => {
   const out = { lens: "Security Review", summary: "", extra: 1, findings: [IN_MUST, { ...IN_MUST, location: "elsewhere.js:3" }, { ...IN_MUST, severity: "SHOULD FIX" }, { severity: "MUST FIX", location: "add.js:2" }] };
   const r = parseReviewOutput(JSON.stringify(out), { lens: "Security Review", changed: changedLines(DIFF) });
   assert.equal(r.ok, false);
-  assert.deepEqual(r.carried, [IN_MUST]);
+  assert.deepEqual(r.carried, [IN_MUST, { ...IN_MUST, location: "elsewhere.js:3", detail: `[UNVERIFIED LOCATION: outside-changed-lines] ${IN_MUST.detail}` }]);
   assert.deepEqual(parseReviewOutput("not json", { lens: "Security Review", changed: changedLines(DIFF) }).carried, []);
 });
 
@@ -559,9 +641,10 @@ test("run-local: an out-of-diff finding plus a valid MUST FIX, then a passing mo
   assert.match(r.stdout, /BLOCK\s+Security Review \(1 MUST FIX\)/);
   assert.equal(r.report.verdict, "BLOCK");
   const issues = r.report.groups.flatMap((g) => g.issues.map((i) => [g.location, i.severity]));
-  assert.deepEqual(issues, [["add.js:2", "MUST FIX"]]);
-  // The out-of-diff finding is flagged as a lead, never adjudicated.
-  assert.deepEqual(r.report.leads.map((l) => l.location), ["elsewhere.js:3"]);
+  assert.deepEqual(issues, [["add.js:2", "MUST FIX"], ["elsewhere.js:3", "NITPICK"]]);
+  // The out-of-diff finding keeps its severity, marked as an unverified location (#201).
+  assert.deepEqual(r.report.leads, []);
+  assert.deepEqual(r.report.evidenceGaps.map((g) => g.location), ["elsewhere.js:3"]);
 });
 
 test("run-local: a MUST FIX carried from a failed attempt survives a later PASS", (t) => {
@@ -573,6 +656,12 @@ test("run-local: a MUST FIX carried from a failed attempt survives a later PASS"
   assert.equal(r.report.verdict, "BLOCK");
   assert.deepEqual(r.report.groups.map((g) => g.location), ["add.js:2"]);
   assert.match(r.stdout, /carried from attempt 1/);
+  // The BLOCK is credited to the attempt that raised the MUST FIX, not the one that passed.
+  const label = "carried MUST FIX from attempt 1: m/broken; attempt 2 m/pass passed";
+  assert.equal(r.report.lenses[0].fallback, label);
+  assert.ok(r.stdout.includes(`BLOCK  Security Review (1 MUST FIX; ${label})`), r.stdout);
+  const md = readFileSync(join(r.repo, ".blind-peer-review/out/review-summary.md"), "utf8");
+  assert.ok(md.includes(`| BLOCK (${label}) |`), md);
 });
 
 test("run-local: every attempt fails after a valid MUST FIX: the lens BLOCKs with the MUST FIX, never PASS or bare INCOMPLETE", (t) => {
@@ -602,7 +691,9 @@ test("dispatch --reviewer pi: the same carry-forward rule", (t) => {
   assert.equal(mixed.status, 1, mixed.stdout + mixed.stderr);
   assert.deepEqual(calls(log).map((c) => c.model), ["m/mixed"]);
   assert.equal(summary().verdict, "BLOCK");
-  assert.deepEqual(summary().leads.map((l) => l.location), ["elsewhere.js:3"]);
+  assert.deepEqual(summary().leads, []);
+  assert.deepEqual(summary().groups.map((g) => g.location), ["add.js:2", "elsewhere.js:3"]);
+  assert.match(summary().groups[1].issues[0].detail, /^\[UNVERIFIED LOCATION: outside-changed-lines\] /);
   rmSync(log);
   const broken = { ...review([MUST]), extra: "not in the contract" };
   const carried = run("m/broken,m/pass", { "m/broken": { stdout: broken }, "m/pass": { stdout: review() } });

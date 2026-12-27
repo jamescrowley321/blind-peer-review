@@ -2,7 +2,7 @@
 const { writeOutput } = require("./safe-output.cjs");
 const { resolveCitations, renderCitations } = require("./citations.cjs");
 const { classifyFailure, isFailedRow, evidenceGapOf, salvageLeads } = require("./reviewer-failure.cjs");
-const { normalizeAttempt, summarizeLedger } = require("./attempt-ledger.cjs");
+const { normalizeAttempt, summarizeLedger, fallbackLabel, fallbackLabels } = require("./attempt-ledger.cjs");
 const { INDEPENDENCE_CLASSES, renderIndependence } = require("./model-family.cjs");
 const path = require("node:path");
 const SEVERITIES = ["MUST FIX", "SHOULD FIX", "NITPICK"];
@@ -115,8 +115,8 @@ function buildReport(entries, { verdict, context = "", ledger = null, independen
       }
       continue;
     }
-    // A completed lens may still carry leads: findings it reported outside the
-    // changed lines, dropped from its review and never adjudicated (#239).
+    // A completed lens may still carry leads: what a failed attempt of its
+    // fallback chain reported, never adjudicated (#239).
     for (const lead of salvageLeads({ findings: entry.leads || [] })) leads.push({ lens: entry.name, ...lead });
     for (const f of entry.findings || []) {
       const label = evidenceGapOf(f);
@@ -134,6 +134,8 @@ function buildReport(entries, { verdict, context = "", ledger = null, independen
   return {
     verdict, context,
     lenses: entries.map((e) => ({ key: e.key, name: e.name, verdict: e.verdict, ...(e.state ? { state: e.state } : {}),
+      // The verdict came from a fallback attempt (attempt > 1): say which.
+      ...(fallbackOf(e, ledger) ? { fallback: fallbackOf(e, ledger) } : {}),
       note: isFailedRow(e) ? `Tooling (${failureOf(e).class}): not a finding` : e.note || "" })),
     tooling, evidenceGaps, leads,
     // The attempt ledger (#213): every model attempt, allowlisted fields only.
@@ -147,6 +149,15 @@ function buildReport(entries, { verdict, context = "", ledger = null, independen
       return { location, issues: sorted, ...(shared.length ? { shared } : {}) };
     }),
   };
+}
+
+// A completed lens's fallback label, from its own ledger rows: matched by key
+// locally, and by the trusted display name at the gate (readLedgerDir sets it
+// from the expected-lens list, never from the file).
+function fallbackOf(entry, ledger) {
+  if (!ledger || !ledger.length || !["PASS", "BLOCK"].includes(entry.verdict)) return "";
+  const rows = ledger.filter((a) => (entry.key ? a.lens === entry.key : a.lensName === entry.name));
+  return fallbackLabel(rows);
 }
 
 // Several lenses overlap on security (#118). Their wording differs, so exact
@@ -168,7 +179,10 @@ function renderReport(report) {
   const lines = ["## Combined peer review", "", `Verdict: **${display(report.verdict, 100)}**`, ""];
   if (report.context) lines.push(display(report.context).replace(/\n/g, " "), "");
   lines.push("| Lens | Verdict | Review state | Note |", "| --- | --- | --- | --- |");
-  for (const row of report.lenses) lines.push(`| ${display(row.name, 500).replace(/\n/g, " ")} | ${display(row.verdict, 100)} | ${display(row.state || "local")} | ${display(row.note, 1000).replace(/\n/g, " ")} |`);
+  for (const row of report.lenses) {
+    const verdict = display(row.verdict, 100) + (row.fallback ? ` (${display(row.fallback, 1000).replace(/\n/g, " ")})` : "");
+    lines.push(`| ${display(row.name, 500).replace(/\n/g, " ")} | ${verdict} | ${display(row.state || "local")} | ${display(row.note, 1000).replace(/\n/g, " ")} |`);
+  }
   lines.push("");
   const one = (v, n) => display(v, n).replace(/\n/g, " ");
   const tooling = report.tooling || [], gaps = report.evidenceGaps || [], leads = report.leads || [];
@@ -176,7 +190,8 @@ function renderReport(report) {
     lines.push("## Tooling", "", "These lenses did not complete because of a provider or format failure. A failure is not a finding: it never blocks on its own, but the review stays INCOMPLETE, not passed, until the lens is re-run.", "",
       "| Lens | Failure | Meaning |", "| --- | --- | --- |", ...tooling.map((t) => `| ${one(t.name, 500)} | ${display(t.class, 50)} | ${display(t.summary, 500)} |`), "");
   }
-  if (report.ledger && report.ledger.length) lines.push(...renderLedger(report.ledger), "");
+  // The fallback labels are already in the verdict column above.
+  if (report.ledger && report.ledger.length) lines.push(...renderLedger(report.ledger, { fallbacks: false }), "");
   if (report.independence) lines.push(...renderIndependence(report.independence), "");
   let bytes = Buffer.byteLength(lines.join("\n"));
   let omitted = 0, omittedShared = 0, omittedGaps = 0, omittedLeads = 0;
@@ -209,7 +224,7 @@ function renderReport(report) {
     for (const g of gaps) if (!fits([`- ${one(g.lens, 500)} at <code>${encodeCode(String(g.location).slice(0, 2000))}</code>: ${display(g.label, 100)}`])) omittedGaps++;
   }
   if (leads.length) {
-    fits(["", "## Leads from failed reviews", "", "Reported by an attempt that then failed, or at a location outside the changed lines. Leads are non-blocking and were never adjudicated; they are not findings. Re-run the lens to confirm them.", ""]);
+    fits(["", "## Leads from failed reviews", "", "Reported by an attempt that then failed. Leads are non-blocking and were never adjudicated; they are not findings. Re-run the lens to confirm them.", ""]);
     for (const l of leads) {
       const block = [`- ${one(l.lens, 500)}, reported as ${display(l.severity, 20)} at <code>${encodeCode(String(l.location).slice(0, 2000))}</code>`, "",
         ...display(l.detail).split("\n").map((x) => `  > ${x}`), "", "  Fix:", "", ...display(l.recommendation).split("\n").map((x) => `  > ${x}`), ""];
@@ -227,13 +242,17 @@ function renderReport(report) {
 // stated outside the <details>, so collapsing never hides it. Missing cost
 // reads "unknown", never 0. Every cell goes through display().
 const MAX_LEDGER_ROWS = 200;
-function renderLedger(attempts) {
+function renderLedger(attempts, { fallbacks = true } = {}) {
   const rows = (attempts || []).map(normalizeAttempt);
   if (!rows.length) return [];
   const t = summarizeLedger(rows);
   const cell = (v, n = 200) => (v === null || v === undefined || v === "" ? "unknown" : display(v, n).replace(/\n/g, " "));
   const usd = (c) => c.usd === null ? "unknown" : `${c.source === "estimate" ? "~" : ""}$${c.usd.toFixed(6)}`;
   const lines = [];
+  // Outside the <details>, like a mismatch: a verdict from a fallback model is
+  // not to be read as the first model's.
+  const fb = fallbacks ? fallbackLabels(rows) : [];
+  if (fb.length) lines.push("**The final review came from a fallback model:**", "", ...fb.map((f) => `- ${cell(f.lensName || f.lens, 500)}: ${cell(f.label, 1000)}`), "");
   if (t.mismatches) lines.push(`**Served model differs from the requested model in ${t.mismatches} attempt(s).** See the attempt ledger.`, "");
   lines.push("<details>", `<summary>Attempt ledger: ${t.attempts} attempt(s), ${t.failed} failed, cost ${usd(t.cost)} (${t.cost.source})${t.mismatches ? `, ${t.mismatches} served-model mismatch(es)` : ""}</summary>`, "",
     "| Lens | Attempt | Requested model | Served model | Match | Provider | Elapsed | Cost (USD) | Cost source | Outcome |",

@@ -33,9 +33,8 @@
 //
 // Each lens runs a fallback chain of models (#212): --model / MODEL, or the
 // preset's lens_models, may list several ("a/b, c/d"). A provider error, a
-// timeout, a rate limit or an output that is not a valid review (bad JSON, a
-// schema failure, a finding outside the changed lines) moves to the next
-// model; an exhausted budget or a bad key stops the lens and cancels the
+// timeout, a rate limit or an output that is not a valid review (bad JSON or
+// a schema failure) moves to the next model; an exhausted budget or a bad key stops the lens and cancels the
 // lenses still queued. The first valid review is final: a valid MUST FIX is
 // never retried. Every model of every chain must be covered by the routing
 // floors, and every attempt is in the attempt ledger.
@@ -79,7 +78,7 @@ import { localModelChooser } from "./presets.mjs";
 import familyTools from "./model-family.cjs";
 const { applyFamilyPolicy, commitMessages, scanProvenance, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 import ledgerTools from "./attempt-ledger.cjs";
-const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
+const { createLedger, fallbackLabel, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LENS_DIR = join(ROOT, "lenses");
@@ -502,24 +501,24 @@ async function reviewLens(key, log, signal) {
     // Adjudicate on the parsed severity, never on the text. A lens that writes
     // "no MUST FIX findings" is a pass, and substring matching would block it.
     // One parser for both runners (#230): bare JSON, or exactly one fenced
-    // block with or without prose around it, then the findings contract, then
-    // every finding inside the changed lines (#212).
-    const result = parseReviewOutput(out, { lens: name, changed });
+    // block with or without prose around it, then the findings contract. A
+    // finding outside the changed lines keeps its severity, marked (#201).
+    const result = parseReviewOutput(out, { lens: name, changed, root: repo });
     if (!result.ok) {
       // pi can exit 0 after a provider error; its session then says which.
       const failureClass = outcomeFromPiSession(session) || result.class;
       log(`  ! ${label}: ${join(OUT, `${key}.json`)} is not a valid review (${failureClass})`);
       diagnose(name, `${result.why}\n${out}`);
-      // Its in-diff MUST FIX findings are carried: no later attempt can drop them.
+      // Its MUST FIX findings are carried: no later attempt can drop them.
       const carried = result.carried || [];
-      if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX inside the change carried forward`);
-      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta };
+      if (carried.length) log(`  ! ${label}: ${carried.length} MUST FIX carried forward`);
+      return { ok: false, class: failureClass, note: failureClass, leads: salvageLeads(result.parsed), carried, meta: { ...meta, mustFix: carried.length } };
     }
-    if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines dropped to leads`);
-    return { ok: true, value: { review: result.review, outside: result.outside || [] }, meta };
+    if (result.outside?.length) log(`  ! ${label}: ${result.outside.length} finding(s) outside the changed lines, kept and marked [UNVERIFIED LOCATION]`);
+    return { ok: true, value: { review: result.review }, meta: { ...meta, mustFix: result.review.findings.filter((f) => f.severity === "MUST FIX").length } };
   };
 
-  const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push(a) });
+  const r = await runLensChain({ chain, maxAttempts, signal, attempt, onAttempt: (a) => tried.push({ ...a, planned }) });
   // The model of the final successful attempt, for model-family coverage (#218).
   return { ...lensVerdict(key, name, r, log), model: r.ok ? r.model : null, completed: Boolean(r.ok) };
 }
@@ -533,8 +532,7 @@ function lensVerdict(key, name, r, log) {
     ? `${o.carried.length} MUST FIX carried from attempt ${[...new Set(o.carried.map((c) => c.attempt))].join(", ")}` : "";
   if (r.ok) {
     log(`  → ${join(OUT, `${key}.json`)} (${o.must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""}${carriedNote ? `; ${carriedNote}` : ""})`);
-    const leads = r.value.outside?.length ? { leads: salvageLeads({ findings: r.value.outside }) } : {};
-    return { key, name, state: o.state, must: o.must, findings: o.findings, ...leads };
+    return { key, name, state: o.state, must: o.must, findings: o.findings };
   }
   if (r.cancelled) log(`  ! run cancelled: no further attempts`);
   else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s)${o.state === "BLOCK" ? "" : " — lens FAILED"}`);
@@ -597,13 +595,15 @@ console.log(`\nDone. Findings in ${OUT}/. Review MUST FIX items before pushing.`
 
 // Fail closed: a MUST FIX blocks, and so does a lens whose review could not be
 // read. A review nobody could parse has not passed.
-console.log("\n── verdict ──");
-for (const v of verdicts) {
-  const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX)`;
-  console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
-}
 for (const v of verdicts) {
   for (const a of lensAttempts.get(v.key) || []) ledger.record({ lens: v.key, lensName: v.name, reviewer: "pi", ...a });
+}
+console.log("\n── verdict ──");
+for (const v of verdicts) {
+  // A verdict from a fallback attempt says so (#254), as the report does.
+  const fb = v.state === "FAILED" ? "" : fallbackLabel(ledger.forLens(v.key));
+  const detail = v.state === "FAILED" ? ` (${v.note})` : ` (${v.must} MUST FIX${fb ? `; ${fb}` : ""})`;
+  console.log(`  ${v.state.padEnd(6)} ${v.name}${detail}`);
 }
 for (const line of ledgerLines(ledger.attempts())) console.log(line);
 const blocked = verdicts.filter((v) => v.state !== "PASS");

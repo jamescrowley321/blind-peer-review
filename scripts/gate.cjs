@@ -17,7 +17,7 @@
 const { buildReport, renderReport, parseReview } = require(__dirname + "/findings-report.cjs");
 const { headSha: resolveHeadSha } = require(__dirname + "/head-sha.cjs");
 const { combinedVerdict } = require(__dirname + "/reviewer-failure.cjs");
-const { readLedgerDir, lensKeysFor } = require(__dirname + "/attempt-ledger.cjs");
+const { readLedgerDir, lensKeysFor, fallbackLabel } = require(__dirname + "/attempt-ledger.cjs");
 const { gateIndependence, gapMessage, notIndependent } = require(__dirname + "/model-family.cjs");
 
 async function run({ core, github, context, env }) {
@@ -91,18 +91,25 @@ async function run({ core, github, context, env }) {
   try { independence = gateIndependence({ policy: env.FAMILY_POLICY, author: env.AUTHOR, expected: EXPECTED, reviews: latestByLens }); }
   catch (e) { core.setFailed(e.message); return; }
 
+  // Ledger files the lens jobs of this run uploaded (#213), for this head
+  // only. Display only: they name why a lens failed or fell back and what each
+  // attempt cost, but never change a verdict or the setFailed calls below.
+  // Each artifact is bound to its expected lens by key; see readLedgerDir.
+  let ledger = [];
+  try { ledger = env.LEDGER_DIR ? readLedgerDir(env.LEDGER_DIR, { headSha, lenses: lensKeysFor(EXPECTED) }) : []; }
+  catch (e) { core.warning(`Attempt ledgers could not be read: ${e.message}`); }
+  const fallbackFor = (lens) => fallbackLabel(ledger.filter((a) => a.lensName === lens));
+
   core.info(`Lenses on ${headSha.slice(0, 12)}: ${latestByLens.size} / ${EXPECTED.length} (requesting changes: ${blocked.length})`);
-  for (const [lens, r] of latestByLens) core.info(`  ${r.state.padEnd(18)} ## ${lens}`);
+  for (const [lens, r] of latestByLens) {
+    const fb = fallbackFor(lens);
+    core.info(`  ${r.state.padEnd(18)} ## ${lens}${fb ? ` (${fb})` : ""}`);
+  }
   if (missing.length) core.info(`  MISSING: ${missing.join(", ")}`);
 
   // Display the exact reviews selected above. The summary cannot adjudicate or
   // change their GitHub state, even when a body is unreadable or dismissed.
   try {
-    // Ledger files the lens jobs of this run uploaded (#213), for this head
-    // only. Display only: they name why a lens failed and what each attempt
-    // cost, but never change a verdict or the setFailed calls below.
-    // Each artifact is bound to its expected lens by key; see readLedgerDir.
-    const ledger = env.LEDGER_DIR ? readLedgerDir(env.LEDGER_DIR, { headSha, lenses: lensKeysFor(EXPECTED) }) : [];
     const lastFailure = (name) => ledger.filter((a) => a.lensName === name && a.outcome !== "ok").at(-1)?.outcome;
     const entries = EXPECTED.map((name) => {
       const review = latestByLens.get(name);

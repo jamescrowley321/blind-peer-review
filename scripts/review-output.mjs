@@ -16,12 +16,24 @@
 // in a finding's text never starts a line and is never taken for a fence.
 //
 // The extracted value is then validated against the findings contract
-// (reviewError, the local mirror of contracts/review.schema.json) and, when the
-// caller passes the diff's changed lines, every finding's `file:line` must
-// point into the change (#212: "a `file:line` that appears in the change you
-// reviewed"). Anything that fails a step is classified `invalid_output` (#216). The reason
-// (`why`) is this module's own text and may name a JSON parse error, which
-// can quote model output: callers keep it for --private-diagnostics only.
+// (reviewError, the local mirror of contracts/review.schema.json). Anything
+// that fails a step is classified `invalid_output` (#216). The reason (`why`)
+// is this module's own text and may name a JSON parse error, which can quote
+// model output: callers keep it for --private-diagnostics only.
+//
+// When the caller passes the diff's changed lines, a finding whose `file:line`
+// does not point into the change keeps its severity and is marked
+// `[UNVERIFIED LOCATION: outside-changed-lines]`, the rule CI applies (#201,
+// #206). A location never makes a review invalid: an out-of-diff MUST FIX
+// still BLOCKs, and an out-of-diff NITPICK never fails a lens.
+
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const { markUnverifiedLocation } = require("./location-evidence.cjs");
+
+/** The reason a finding outside the changed lines is marked with. */
+export const OUTSIDE_CHANGE = "outside-changed-lines";
 
 const OPEN = /^ {0,3}```[ \t]*([A-Za-z0-9_+-]*)[ \t]*$/;
 const CLOSE = /^ {0,3}```[ \t]*$/;
@@ -63,9 +75,20 @@ export function changedLines(diffText) {
   const byPath = new Map();
   let oldPath = null, newPath = null;
   let oldLeft = 0, newLeft = 0;
-  const strip = (p) => (p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p);
-  // A header path may be followed by a tab and a timestamp (diff -u).
-  const headerPath = (line) => line.slice(4).split("\t")[0].trim();
+  // A header path may be quoted by git, or followed by a tab and a timestamp (diff -u).
+  const headerPath = (line) => {
+    const rest = line.slice(4);
+    const quoted = rest.match(/^"(?:[^"\\]|\\.)*"/);
+    return quoted ? unquoteGitPath(quoted[0]) : rest.split("\t")[0].trim();
+  };
+  // The prefix is a/ and b/, or c/ i/ w/ o/ with diff.mnemonicPrefix. With
+  // --no-prefix a top-level directory could look like one; rangesFor also
+  // strips a finding's prefix, so such a path still matches.
+  const add = (path, range) => {
+    const key = stripPrefix(path);
+    if (!byPath.has(key)) byPath.set(key, []);
+    if (range) byPath.get(key).push(range);
+  };
   for (const line of String(diffText ?? "").split("\n")) {
     if (oldLeft > 0 || newLeft > 0) {
       const c = line[0];
@@ -85,29 +108,90 @@ export function changedLines(diffText) {
     newLeft = Number(m[4] ?? 1);
     if (!newPath && !oldPath) continue;
     const deleted = newPath === "/dev/null";
-    const path = strip(deleted ? oldPath : newPath);
+    const path = deleted ? oldPath : newPath;
     const start = Number(deleted ? m[1] : m[3]);
     const count = Number((deleted ? m[2] : m[4]) ?? 1);
-    if (!byPath.has(path)) byPath.set(path, []);
-    if (count > 0) byPath.get(path).push([start, start + count - 1]);
-    else if (!deleted) byPath.get(path).push(start > 0 ? [start, start + 1] : [1, 1]);
+    if (count > 0) add(path, [start, start + count - 1]);
+    else if (!deleted) add(path, start > 0 ? [start, start + 1] : [1, 1]);
+    else add(path, null);
   }
   return byPath.size ? byPath : null;
 }
 
+// git's diff prefixes: a/ and b/, or with diff.mnemonicPrefix c/ (commit),
+// i/ (index), w/ (worktree), o/ (object).
+const PREFIX = /^[abciow]\//;
+const stripPrefix = (p) => p.replace(PREFIX, "");
+
 /**
- * Findings whose `path:line` (or `path:start-end`) is not in the change. A
+ * A path as git quotes it ("caf\303\251.js", "sp ace", "q\"x") back to text:
+ * C-style escapes and octal bytes, decoded as UTF-8. Anything not wrapped in
+ * double quotes is returned unchanged.
+ */
+export function unquoteGitPath(p) {
+  const s = String(p ?? "");
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  const ESC = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+  const bytes = [];
+  const body = s.slice(1, -1);
+  for (let i = 0; i < body.length;) {
+    if (body[i] === "\\") {
+      const oct = body.slice(i + 1, i + 4);
+      if (/^[0-3][0-7]{2}$/.test(oct)) { bytes.push(parseInt(oct, 8)); i += 4; continue; }
+      if (Object.hasOwn(ESC, body[i + 1])) { bytes.push(ESC[body[i + 1]]); i += 2; continue; }
+    }
+    const ch = String.fromCodePoint(body.codePointAt(i));
+    bytes.push(...Buffer.from(ch, "utf8"));
+    i += ch.length;
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+const slashes = (p) => String(p).replace(/\\/g, "/");
+const ABSOLUTE = /^(?:\/|[A-Za-z]:\/)/;
+
+/**
+ * The changed-lines ranges for a finding's path, however the model spelled
+ * it: git-quoted, with backslashes, `./`, an a/ or b/ (or mnemonic) prefix,
+ * absolute under `root`, or absolute anywhere (matched on a `/` boundary).
+ */
+function rangesFor(rawPath, changed, root) {
+  let p = rawPath.trim();
+  if (p.startsWith('"')) p = unquoteGitPath(p);
+  // A backslash is a separator only in a location that is not git-quoted:
+  // the quoted form has already turned its escapes into text.
+  if (!rawPath.trim().startsWith('"')) p = slashes(p);
+  // Under the root: made relative. Anything else absolute (another spelling
+  // of the root, a Windows drive in another case) is matched on a / boundary below.
+  if (root) {
+    const r = slashes(root).replace(/\/+$/, "");
+    if (p.startsWith(`${r}/`)) p = p.slice(r.length + 1);
+  }
+  while (p.startsWith("./")) p = p.slice(2);
+  for (const key of [p, stripPrefix(p)]) if (changed.has(key)) return changed.get(key);
+  if (ABSOLUTE.test(p)) {
+    let best = null;
+    for (const key of changed.keys()) if (p.endsWith(`/${key}`) && (!best || key.length > best.length)) best = key;
+    if (best) return changed.get(best);
+  }
+  return null;
+}
+
+/**
+ * Findings whose `path:line` (or `path:start-end`, either with a trailing
+ * `:col`) is not in the change. The path is normalised first (rangesFor). A
  * location that is not of that form (the PR body, a bare path) is not judged.
+ * @param {{root?: string}} [opts]  the repo root, for absolute locations
  * @returns {Array<{index: number, location: string}>}
  */
-export function findingsOutsideDiff(findings, changed) {
+export function findingsOutsideDiff(findings, changed, { root } = {}) {
   if (!changed) return [];
   const out = [];
   for (const [index, f] of (findings || []).entries()) {
-    const m = String(f?.location ?? "").trim().match(/^(.+?):(\d+)(?:-(\d+))?$/);
+    const m = String(f?.location ?? "").trim().match(/^(.+?):(\d+)(?:-(\d+))?(?::\d+)?$/);
     if (!m) continue;
     const [lo, hi] = [Number(m[2]), Number(m[3] ?? m[2])];
-    const ranges = changed.get(m[1].replace(/^\.\//, ""));
+    const ranges = rangesFor(m[1], changed, root);
     const inside = ranges && ranges.some(([a, b]) => lo <= b && hi >= a);
     if (!inside) out.push({ index, location: f.location });
   }
@@ -115,19 +199,30 @@ export function findingsOutsideDiff(findings, changed) {
 }
 
 /**
- * The well-formed MUST FIX findings of a review that failed validation, whose
- * location is inside the change (or is not a `path:line` to judge). A failed
- * attempt carries these forward so that no later attempt can drop them: see
- * lens-chain.mjs, "carried MUST FIX". Only the four contract fields are kept.
+ * `findings` with each one outside the change marked
+ * `[UNVERIFIED LOCATION: outside-changed-lines]`, severity unchanged (#201).
+ * @returns {{findings: object[], outside: Array<{index: number, location: string}>}}
+ */
+export function markOutsideDiff(findings, changed, opts = {}) {
+  const outside = findingsOutsideDiff(findings, changed, opts);
+  const out = new Set(outside.map((x) => x.index));
+  return { findings: (findings || []).map((f, i) => (out.has(i) ? markUnverifiedLocation(f, OUTSIDE_CHANGE) : f)), outside };
+}
+
+/**
+ * The well-formed MUST FIX findings of a review that failed validation. A
+ * failed attempt carries these forward so that no later attempt can drop them:
+ * see lens-chain.mjs, "carried MUST FIX". One outside the change is carried
+ * too, marked as an unverified location, like any other (#201). Only the four
+ * contract fields are kept.
  * @returns {Array<{severity: "MUST FIX", location: string, detail: string, recommendation: string}>}
  */
-export function carriedMustFix(parsed, changed) {
+export function carriedMustFix(parsed, changed, opts = {}) {
   const findings = parsed && typeof parsed === "object" && Array.isArray(parsed.findings) ? parsed.findings : [];
   const wellFormed = findings.filter((f) => f && typeof f === "object" && f.severity === "MUST FIX" &&
-    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()));
-  const outside = new Set(findingsOutsideDiff(wellFormed, changed).map((x) => x.index));
-  return wellFormed.filter((_, i) => !outside.has(i))
+    ["location", "detail", "recommendation"].every((k) => typeof f[k] === "string" && f[k].trim()))
     .map((f) => ({ severity: f.severity, location: f.location, detail: f.detail, recommendation: f.recommendation }));
+  return markOutsideDiff(wellFormed, changed, opts).findings;
 }
 
 /** Every fenced block in `text`: { tag, body }, or { unclosed: true } for a fence that never closes. */
@@ -167,37 +262,22 @@ export function extractReviewJson(text) {
 /**
  * Extract and validate one lens's review.
  * @param {string} text  the reviewer's final output
- * @param {{lens?: string, changed?: Map|null}} [opts]  the lens name the review
- *   must declare; the diff's changedLines(), to require findings inside it
- * @returns {{ok: true, review: object, outside: object[]}
+ * @param {{lens?: string, changed?: Map|null, root?: string}} [opts]  the lens
+ *   name the review must declare; the diff's changedLines(), to mark findings
+ *   outside it; the repo root, to read absolute locations against
+ * @returns {{ok: true, review: object, outside: Array<{index: number, location: string}>}
  *         | {ok: false, class: "invalid_output", why: string, parsed: unknown, carried: object[]}}
  *   `parsed` is the JSON value when it parsed but failed validation (for
- *   salvageLeads), else null. `outside` holds the findings dropped from a
- *   valid review for pointing outside the change (leads, never adjudicated).
- *   `carried` holds a failed review's well-formed in-diff MUST FIX findings.
- *
- * Out-of-diff findings: if the review is otherwise valid and still has a MUST
- * FIX inside the change, it is a valid review of its in-diff findings (a
- * BLOCK). Otherwise it is invalid_output and the chain moves on.
+ *   salvageLeads), else null. `outside` names the findings of a valid review
+ *   that point outside the change: they stay in the review, severity kept,
+ *   marked `[UNVERIFIED LOCATION: outside-changed-lines]` (#201). `carried`
+ *   holds a failed review's well-formed MUST FIX findings, marked the same way.
  */
-export function parseReviewOutput(text, { lens, changed = null } = {}) {
+export function parseReviewOutput(text, { lens, changed = null, root } = {}) {
   const got = extractReviewJson(text);
   if (!got.ok) return { ok: false, class: "invalid_output", why: got.why, parsed: null, carried: [] };
   const why = reviewError(got.json, lens);
-  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed) };
-  const outside = findingsOutsideDiff(got.json.findings, changed);
-  if (outside.length) {
-    const out = new Set(outside.map((x) => x.index));
-    const inside = got.json.findings.filter((_, i) => !out.has(i));
-    // A schema-valid review with a MUST FIX inside the change is a valid BLOCK:
-    // the out-of-diff findings are dropped from it (and flagged as leads by the
-    // caller), never allowed to void the MUST FIX and move the chain on.
-    if (inside.some((f) => f.severity === "MUST FIX")) {
-      return { ok: true, review: { ...got.json, findings: inside }, outside: got.json.findings.filter((_, i) => out.has(i)) };
-    }
-    return { ok: false, class: "invalid_output", parsed: got.json, carried: [],
-      why: `finding ${outside[0].index} location ${JSON.stringify(outside[0].location)} is outside the changed lines` +
-        (outside.length > 1 ? ` (and ${outside.length - 1} more)` : "") };
-  }
-  return { ok: true, review: got.json, outside: [] };
+  if (why) return { ok: false, class: "invalid_output", why, parsed: got.json, carried: carriedMustFix(got.json, changed, { root }) };
+  const { findings, outside } = markOutsideDiff(got.json.findings, changed, { root });
+  return { ok: true, review: outside.length ? { ...got.json, findings } : got.json, outside };
 }

@@ -15,7 +15,7 @@
 const { renderReview } = require(__dirname + "/findings-report.cjs");
 const { headSha: resolveHeadSha } = require(__dirname + "/head-sha.cjs");
 const { resolveCitations, renderCitations } = require(__dirname + "/citations.cjs");
-const { inspectLocations, locationWarning, mayAnchorInline } = require(__dirname + "/location-evidence.cjs");
+const { inspectLocations, locationWarning, mayAnchorInline, markUnverifiedLocation } = require(__dirname + "/location-evidence.cjs");
 
 // ── Lens identity ──
 //
@@ -225,7 +225,7 @@ async function run({ core, github, context, env }) {
  * Steps 3-8: render, post, verify, reconcile and clean up. Runs once per lens
  * job, for the final result only.
  */
-async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null, marker = null }) {
+async function postReview({ core, github, context, env, summary, findings, files: knownFiles = null, marker = null, premarked = null }) {
   const advisory = advisoryMode(env);
   if (advisory === null) { core.setFailed(ADVISORY_INVALID); return null; }
   const lensName = env.LENS_NAME;
@@ -253,9 +253,11 @@ async function postReview({ core, github, context, env, summary, findings, files
   if (warning) core.warning(`${evidence.filter(item => item.state !== 'verified').length} findings have unverified repository locations.`);
   // Keep model findings/severity unchanged. Location uncertainty is visible,
   // including in combined reports that parse finding details but not summaries.
-  const displayed = findings.map((finding, index) => evidence[index].state === 'verified' ? finding : {
-    ...finding, detail: `[UNVERIFIED LOCATION: ${evidence[index].reason}] ${finding.detail}`,
-  });
+  // `premarked`: indices the caller has already marked (a carried MUST FIX the
+  // chain marked outside the change), so one finding carries one mark. Known
+  // from where the finding came from, never read from its (model) text.
+  const displayed = findings.map((finding, index) => evidence[index].state === 'verified' || premarked?.has(index) ? finding :
+    markUnverifiedLocation(finding, evidence[index].reason));
   // The advisory note goes in the summary, above the first finding block: the
   // canonical parser rejects any stray line after a finding, which would leave
   // the gate's combined report unable to show an advisory review's findings.
@@ -495,8 +497,8 @@ async function postReview({ core, github, context, env, summary, findings, files
  * nothing; this replays their records through lens-chain.mjs's rules
  * (ci-chain.mjs) and posts ONE review, for the final outcome:
  *
- *   PASS / BLOCK   the first valid review, plus any MUST FIX inside the change
- *                  carried from an earlier failed attempt (a later PASS cannot
+ *   PASS / BLOCK   the first valid review, plus any MUST FIX carried from an
+ *                  earlier failed attempt (a later PASS cannot
  *                  clear it)
  *   BLOCK, incomplete
  *                  no attempt produced a valid review but one carried a MUST
@@ -540,9 +542,9 @@ async function runChainPost({ core, github, context, env }) {
   const result = await chain.replayChain(records, { chain: models, limit: Number.isSafeInteger(limit) && limit > 0 ? limit : undefined });
   const tried = chain.attemptsLine(result);
 
-  // Carried MUST FIX findings count only inside the change. The files are
-  // read once here and handed to postReview. If they cannot be read, every
-  // carried MUST FIX is kept: losing a blocker is the failure to avoid.
+  // Every carried MUST FIX is kept; one outside the change is marked as an
+  // unverified location (#201). The files are read once here and handed to
+  // postReview. If they cannot be read, no location is judged.
   let files = null;
   if (result.carried?.length || result.ok) {
     try {
@@ -554,21 +556,27 @@ async function runChainPost({ core, github, context, env }) {
     }
   }
   // pulls.listFiles stops at 3000 files: past that, a carried MUST FIX on an
-  // unlisted file cannot be placed, so every one is kept.
-  const o = chain.ciOutcome(result, files && files.length < 3000 ? chain.changedFromPrFiles(files) : null);
+  // unlisted file cannot be placed, so none is marked.
+  const o = chain.ciOutcome(result, files && files.length < 3000 ? chain.changedFromPrFiles(files) : null, { root: env.GITHUB_WORKSPACE });
   if (result.attempts.length > 1) core.info(`Fallback chain: ${tried}.`);
 
   if (o.state === "FAILED") {
     const last = result.last || {};
     const cls = result.class || "unknown";
-    // A last attempt the provider check refused (a 404: the model is not
-    // available to this account) will not change on a re-run either.
-    const permanent = /provider check/.test(String(last.why || "")) && /unavailable to this account/.test(String(last.why || ""));
+    // A last attempt the provider check refused for a standing reason (a 404:
+    // the model is not available to this account; a routing floor it could
+    // not verify: a configuration error) will not change on a re-run either.
+    // An attempt with no record: a step of it failed before it was judged,
+    // which a re-run repeats when that step failed on a configuration error.
+    const unrecorded = /was not recorded/.test(String(last.why || ""));
+    const permanent = Boolean(last.permanent) ||
+      (/provider check/.test(String(last.why || "")) && /unavailable to this account/.test(String(last.why || "")));
     const reason = chain.stoppedFatally(result)
       ? `the chain stopped on ${cls}: ${describeFailure(cls)} No other model can fix it, so re-running will not help until that is fixed.`
       : `no model in the chain produced a valid review (${tried || "no attempt ran"}). ${describeFailure(cls)}` +
         (last.why ? ` Last attempt: ${String(last.why).replace(/\s*Re-run this job to retry\.?\s*$/, "").replace(/\.$/, "")}.` : "") +
-        (permanent ? " Re-running will not help: change the model, or the account's provider settings." : " Re-run this job to retry.");
+        (permanent ? " Re-running will not help: change the model, its routing floor in models_config, or the account's provider settings."
+          : unrecorded ? " See that step's error; a configuration error fails the same way on a re-run." : " Re-run this job to retry.");
     core.setFailed(`Lens "${lensName}" — ${reason}`);
     return null;
   }
@@ -591,8 +599,9 @@ async function runChainPost({ core, github, context, env }) {
   // With carried findings, a listFiles failure must not throw again inside
   // postReview, or the carried BLOCK would never be posted. Without, postReview
   // fetches the files itself and fails loudly, as before.
+  const premarked = new Set(o.markedAt || []);
   const posted = await postReview({ core, github, context, env, summary, findings: o.findings,
-    files: files ?? (o.carried.length ? [] : null), marker });
+    files: files ?? (o.carried.length ? [] : null), marker, premarked });
   if (o.incomplete) {
     core.setFailed(`Lens "${lensName}" — the fallback chain did not complete (${tried}); it BLOCKs on ${o.must} carried MUST FIX.`);
   }

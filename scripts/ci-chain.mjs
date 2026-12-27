@@ -29,7 +29,7 @@ import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync } from "nod
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { ADVANCE_CLASSES, FATAL_CLASSES, lensOutcome, parseModelChain, resolveMaxAttempts, runLensChain, LensChainError } from "./lens-chain.mjs";
-import { changedLines, findingsOutsideDiff } from "./review-output.mjs";
+import { changedLines, markOutsideDiff } from "./review-output.mjs";
 
 const require = createRequire(import.meta.url);
 const { parseAgentReview } = require("./parse-and-post.cjs");
@@ -107,20 +107,27 @@ const quiet = { info() {}, warning() {} };
  * @param {number} a.limit            attempts this job may make
  * @param {string} a.model            the model this attempt asked for
  * @param {string} [a.probeClass]     the provider check's class; anything but "ok" means pi did not run
+ * @param {string} [a.probeKind]      the provider check's kind: "routing" when this model's routing
+ *                                    floor could not be verified (a configuration error)
  * @param {string} [a.piOutcome]      steps.pi_N.outcome
  * @param {string} [a.sessionText]    the attempt's pi session JSONL
  * @param {object} a.env              LENS_NAME, LENS_HEADING, AGENT_RESPONSE, AGENT_SUCCESS, FINDINGS_PATH for parseAgentReview
  * @returns {{attempt, model, class, advance: boolean, review?: {summary, findings}, carried: object[], leads: object[], why?: string, ledger: object}}
  */
-export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeStatus = "", piOutcome = "", sessionText = "", durationSeconds = "", env, core = quiet }) {
+export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeStatus = "", probeKind = "", piOutcome = "", sessionText = "", durationSeconds = "", env, core = quiet }) {
   const usage = usageFromPiSession(sessionText);
   const raw = String(durationSeconds ?? "").trim();
   const seconds = raw ? Number(raw) : NaN;
   const elapsedMs = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
-  let cls, review, why, carried = [], leads = [];
+  let cls, review, why, carried = [], leads = [], permanent = false;
   if (probeClass && probeClass !== "ok") {
     cls = FAILURE_CLASSES.includes(probeClass) ? probeClass : "unknown";
-    why = `the provider check failed (${cls}${probeStatus === "404" ? ": the model is unavailable to this account (404)" : ""}), so the agent did not run`;
+    // Both are this account's or this config's state, not a passing fault:
+    // the same attempt fails the same way on a re-run.
+    permanent = probeStatus === "404" || probeKind === "routing";
+    const detail = probeStatus === "404" ? ": the model is unavailable to this account (404)"
+      : probeKind === "routing" ? ": the model's routing floor in models_config could not be verified" : "";
+    why = `the provider check failed (${cls}${detail}), so the agent did not run`;
   } else {
     const got = parseAgentReview({ core, env });
     if (got.ok) {
@@ -141,8 +148,11 @@ export function judgeAttempt({ attempt, limit, model, probeClass = "ok", probeSt
   }
   const advance = cls !== "ok" && ADVANCE_CLASSES.has(cls) && attempt < limit;
   return {
-    attempt, model, class: cls, advance, ...(review ? { review } : {}), carried, leads, ...(why ? { why } : {}),
-    ledger: { requestedModel: model, usage, elapsedMs, outcome: cls },
+    attempt, model, class: cls, advance, ...(review ? { review } : {}), carried, leads, ...(why ? { why } : {}), ...(permanent ? { permanent } : {}),
+    // MUST FIX findings this attempt raised (its review's, or the ones it
+    // carries), so the gate can credit a carried BLOCK to this attempt.
+    ledger: { requestedModel: model, usage, elapsedMs, outcome: cls,
+      mustFix: review ? review.findings.filter((f) => f?.severity === "MUST FIX").length : carried.length },
   };
 }
 
@@ -157,9 +167,9 @@ export async function replayChain(records, { chain, limit }) {
   const models = chain && chain.length ? chain : records.map((r) => r.model);
   const attempt = async (model, n) => {
     const r = byN.get(n);
-    if (!r || r.model !== model) return { ok: false, class: "unknown", stop: true, why: `attempt ${n} was not recorded` };
+    if (!r || r.model !== model) return { ok: false, class: "unknown", stop: true, why: `attempt ${n} was not recorded: a step of that attempt failed before it was judged (see its log)` };
     if (r.class === "ok") return { ok: true, value: r.review };
-    return { ok: false, class: r.class, carried: r.carried, why: r.why };
+    return { ok: false, class: r.class, carried: r.carried, why: r.why, permanent: Boolean(r.permanent) };
   };
   try {
     return await runLensChain({ chain: models, maxAttempts: limit || models.length, attempt });
@@ -192,17 +202,40 @@ export function changedFromPrFiles(files) {
 }
 
 /**
- * The lens's final state: the replayed chain with carried MUST FIX findings
- * kept only when they are inside the change (or not a path:line to judge),
- * then lensOutcome. `changed` null (the PR's files could not be read) keeps
- * every carried MUST FIX: dropping a blocker is the failure to avoid.
+ * The lens's final state: the replayed chain with every carried MUST FIX
+ * kept, one outside the change marked `[UNVERIFIED LOCATION:
+ * outside-changed-lines]` with its severity unchanged (#201, the local rule),
+ * then lensOutcome. `changed` null (the PR's files could not be read) judges
+ * no location and marks none.
  */
-export function ciOutcome(result, changed) {
-  const carried = (result.carried || []);
-  const outside = new Set(changed ? findingsOutsideDiff(carried, changed).map((x) => x.index) : []);
-  const kept = { ...result, carried: carried.filter((_, i) => !outside.has(i)) };
-  return { ...lensOutcome(kept, (v) => v.findings), result: kept };
+export function ciOutcome(result, changed, { root } = {}) {
+  // Duplicates are removed on the unmarked findings first: a MUST FIX the
+  // valid review repeats word for word is one finding, posted and counted once.
+  const o = lensOutcome(result, (v) => v.findings);
+  const own = result.ok ? (result.value?.findings || []).length : 0;
+  // Then the carried findings that survive (after the review's own) are
+  // marked when outside the change. The review's own findings follow CI's
+  // rule: the post step checks their repository location (#206).
+  const ownFindings = o.findings.slice(0, own);
+  const extra = o.findings.slice(own);
+  const m = changed ? markOutsideDiff(extra, changed, { root }) : { findings: extra, outside: [] };
+  // A marked carried finding that now reads exactly like one of the review's
+  // own (the model copied the mark) is the same finding: the review's copy is
+  // kept, and the post step checks its location as it does any other.
+  const ownIds = new Set(ownFindings.map(findingIdentity));
+  const markedIdx = new Set(m.outside.map((x) => x.index));
+  const kept = m.findings.map((f, i) => ({ f, marked: markedIdx.has(i) })).filter(({ f, marked }) => !(marked && ownIds.has(findingIdentity(f))));
+  const findings = [...ownFindings, ...kept.map((k) => k.f)];
+  // The positions in `findings` of the carried findings marked here, so the
+  // post step does not mark them a second time (postReview's `premarked`).
+  // Positions, never text: the text is the model's.
+  const markedAt = kept.flatMap((k, i) => (k.marked ? [own + i] : []));
+  const must = findings.filter((f) => f && f.severity === "MUST FIX").length;
+  return { ...o, findings, must, result, markedAt };
 }
+
+/** A finding's identity over its four contract fields (lensOutcome's dedup key). */
+export const findingIdentity = (f) => JSON.stringify([f.severity, f.location, f.detail, f.recommendation]);
 
 /** The attempts as one line: `a/b (provider_error) > c/d (ok)`. */
 export const attemptsLine = (result) => (result.attempts || []).map((a) => `${a.model} (${a.outcome})`).join(" > ");
@@ -270,7 +303,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       if (!model) throw new Error(`attempt ${attempt} has no model`);
       const rec = judgeAttempt({
         attempt, limit: Number.isSafeInteger(limit) ? limit : attempt, model,
-        probeClass: env.PROBE_CLASS || "unknown", probeStatus: /^\d{3}$/.test(env.PROBE_STATUS || "") ? env.PROBE_STATUS : "", piOutcome: env.PI_OUTCOME,
+        probeClass: env.PROBE_CLASS || "unknown", probeStatus: /^\d{3}$/.test(env.PROBE_STATUS || "") ? env.PROBE_STATUS : "",
+        probeKind: env.PROBE_KIND === "routing" ? "routing" : "", piOutcome: env.PI_OUTCOME,
         sessionText: readSession(env.SESSION_JSONL_PATH), durationSeconds: env.DURATION_SECONDS,
         env, core: actionsCore,
       });

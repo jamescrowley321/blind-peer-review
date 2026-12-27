@@ -86,6 +86,45 @@ test("a user file that is not in effect is not read, so it cannot fail a run it 
   assert.equal(resolveFloors({ env: { MODELS_CONFIG: ENV_FLOORS }, userPath: file }).source, "env");
 });
 
+test("a user file that exists but is overridden by MODELS_CONFIG or a preset is warned about, still unread", (t) => {
+  const { file } = fakeHome(t, "{ not json", 0o666);
+  const preset = { name: "budget", models_config: JSON.parse(cfg({ data_collection: "deny" })) };
+  const env = resolveFloors({ env: { MODELS_CONFIG: ENV_FLOORS }, preset, userPath: file });
+  assert.equal(env.source, "env");
+  assert.ok(env.warnings.some((w) => w.includes(file) && /not used/.test(w) && /MODELS_CONFIG/.test(w)), env.warnings.join("\n"));
+  const fromPreset = resolveFloors({ env: {}, preset, userPath: file });
+  assert.equal(fromPreset.source, "preset");
+  assert.ok(fromPreset.warnings.some((w) => w.includes(file) && /not used/.test(w) && /preset 'budget'/.test(w)), fromPreset.warnings.join("\n"));
+  // No user file: nothing to warn about.
+  const absent = join(file, "..", "absent.json");
+  assert.deepEqual(resolveFloors({ env: { MODELS_CONFIG: ENV_FLOORS }, userPath: absent }).warnings, []);
+  assert.deepEqual(resolveFloors({ env: {}, preset, userPath: absent }).warnings, []);
+});
+
+test("an invalid MODELS_CONFIG fails resolveFloors, naming MODELS_CONFIG", () => {
+  assert.throws(() => resolveFloors({ env: { MODELS_CONFIG: "{ nope" }, userPath: "/nonexistent/models.json" }), /MODELS_CONFIG/);
+});
+
+test("on win32 the user file is refused unless BPR_ALLOW_UNCHECKED_FLOORS_FILE=1: its write permissions cannot be checked", (t) => {
+  const { file } = fakeHome(t, USER_FLOORS, 0o666);
+  assert.throws(() => readUserFloors(file, { platform: "linux" }), /group- or world-writable/);
+  assert.throws(() => readUserFloors(file, { platform: "win32", uid: 12345 }),
+    (e) => e.message.includes(file) && /write permissions cannot be checked on Windows/.test(e.message) && /BPR_ALLOW_UNCHECKED_FLOORS_FILE=1/.test(e.message));
+  for (const v of ["true", "yes", "0", ""]) {
+    assert.throws(() => resolveFloors({ env: { BPR_ALLOW_UNCHECKED_FLOORS_FILE: v }, userPath: file, platform: "win32" }), /BPR_ALLOW_UNCHECKED_FLOORS_FILE=1/, `opt-in ${JSON.stringify(v)}`);
+  }
+  const opted = resolveFloors({ env: { BPR_ALLOW_UNCHECKED_FLOORS_FILE: "1" }, userPath: file, platform: "win32" });
+  assert.equal(opted.source, "user");
+  assert.ok(opted.warnings.some((w) => w.includes(file) && /write permissions were not checked/.test(w)), opted.warnings.join("\n"));
+  const win = readUserFloors(file, { platform: "win32", uid: 12345, allowUnchecked: true });
+  assert.equal(win.raw, USER_FLOORS);
+  assert.ok(win.warnings.some((w) => w.includes(file) && /write permissions were not checked/.test(w)), win.warnings.join("\n"));
+  assert.ok(!readUserFloors(fakeHome(t, USER_FLOORS).file, { platform: "linux" }).warnings.some((w) => /not checked/.test(w)));
+  // The content is still validated there.
+  const bad = fakeHome(t, "{ nope", 0o666);
+  assert.throws(() => readUserFloors(bad.file, { platform: "win32", allowUnchecked: true }), /not valid JSON/);
+});
+
 test("describeFloors names the source, the path and the models covered", (t) => {
   const { file } = fakeHome(t, USER_FLOORS);
   const user = describeFloors(resolveFloors({ env: {}, userPath: file }));
@@ -396,6 +435,13 @@ test("dispatch --print-reviewer: stdout is still just the reviewer; stderr names
   const bad = dispatch(t, { userFloors: "{ nope", args: ["--print-reviewer", "--reviewer", "pi"] });
   assert.equal(bad.run.status, 2);
   assert.match(bad.run.stderr, /not valid JSON/);
+
+  // An invalid MODELS_CONFIG is not "covers no models": it exits non-zero (#241).
+  const badEnv = dispatch(t, { env: { MODELS_CONFIG: "{ nope" }, args: ["--print-reviewer", "--reviewer", "pi"] });
+  assert.equal(badEnv.run.status, 2, badEnv.run.stderr);
+  assert.match(badEnv.run.stderr, /MODELS_CONFIG/);
+  assert.doesNotMatch(badEnv.run.stderr, /covers no models/);
+  assert.equal(badEnv.run.stdout, "");
 
   const host = dispatch(t, { userFloors: USER_FLOORS, args: ["--print-reviewer"] });
   assert.equal(host.run.status, 0, host.run.stderr);

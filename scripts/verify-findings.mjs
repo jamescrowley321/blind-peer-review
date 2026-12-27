@@ -61,7 +61,7 @@
 //   verifierFor({chain, author, reviewerModel})      -> applyFamilyPolicy result
 //   evidenceFor({diff, location, readHead})          -> {path, line, hunk, head, sources, current} | null
 //   buildVerifierPrompt({finding, lens, evidence})   -> string
-//   parseVerdict(text, evidence)                     -> {ok, verdict, status, reason, quote, claimed?}
+//   parseVerdict(text, evidence, {verdicts?})        -> {ok, verdict, status, reason, quote, claimed?}
 //   applyVerdict(finding, record, {refuted})         -> finding
 //   verifyFindings({lanes, diff, readHead, author, chain, settings, call, maxAttempts, onAttempt})
 //                                                    -> {lanes, records, counts, downgraded, summary}
@@ -372,22 +372,27 @@ const oneLine = (s, n) => {
  * the evidence becomes UNVERIFIABLE (status quote_mismatch, `claimed` keeps
  * what it said). Anything but the {verdict, reason, quote} object is
  * invalid_output, so the chain moves to the next verifier.
+ *
+ * `verdicts` is the vocabulary, [supports, contradicts, undecided]: VERDICTS
+ * for a finding, SUPPORTED/CONTRADICTED/UNVERIFIABLE for a claim (#237). The
+ * second must quote `evidence.current`, the first `evidence.sources`.
  */
-export function parseVerdict(text, evidence) {
+export function parseVerdict(text, evidence, { verdicts = VERDICTS } = {}) {
+  const [, AGAINST, UNDECIDED] = verdicts;
   const got = extractReviewJson(text);
   if (!got.ok) return { ok: false, class: "invalid_output", why: got.why };
   const v = got.json;
   if (!v || typeof v !== "object" || Array.isArray(v)) return { ok: false, class: "invalid_output", why: "verdict must be an object" };
   if (Object.keys(v).some((k) => !["verdict", "reason", "quote"].includes(k))) return { ok: false, class: "invalid_output", why: "unexpected verdict field" };
-  if (!VERDICTS.includes(v.verdict)) return { ok: false, class: "invalid_output", why: "verdict must be CONFIRMED, REFUTED or UNVERIFIABLE" };
+  if (!verdicts.includes(v.verdict)) return { ok: false, class: "invalid_output", why: `verdict must be ${verdicts.slice(0, -1).join(", ")} or ${UNDECIDED}` };
   if (typeof v.reason !== "string" || !v.reason.trim()) return { ok: false, class: "invalid_output", why: "reason must be a nonempty string" };
   if (typeof v.quote !== "string") return { ok: false, class: "invalid_output", why: "quote must be a string" };
   const reason = oneLine(v.reason, MAX_REASON);
   const quote = v.quote.slice(0, MAX_QUOTE);
   // A REFUTED quote from removed lines only would refute code that is gone.
-  const from = v.verdict === "REFUTED" ? evidence?.current || [] : evidence?.sources || [];
-  if (v.verdict !== "UNVERIFIABLE" && !quoteMatches(v.quote, from)) {
-    return { ok: true, verdict: "UNVERIFIABLE", claimed: v.verdict, status: "quote_mismatch", reason, quote };
+  const from = v.verdict === AGAINST ? evidence?.current || [] : evidence?.sources || [];
+  if (v.verdict !== UNDECIDED && !quoteMatches(v.quote, from)) {
+    return { ok: true, verdict: UNDECIDED, claimed: v.verdict, status: "quote_mismatch", reason, quote };
   }
   return { ok: true, verdict: v.verdict, status: v.verdict.toLowerCase(), reason, quote };
 }
@@ -411,6 +416,38 @@ export function applyVerdict(finding, record, { refuted = "keep" } = {}) {
 export function laneState({ completed, findings }) {
   if ((findings || []).some((f) => f && f.severity === "MUST FIX")) return "BLOCK";
   return completed ? "PASS" : "FAILED";
+}
+
+// ── one verifier chain ───────────────────────────────────────────────────────
+
+/**
+ * Run one prompt through a verifier chain (runLensChain): invalid output, a
+ * provider error or a timeout moves to the next model; a fatal class (quota,
+ * auth) stops it and comes back as `stopped`. Shared with verify-claims.mjs.
+ *   parse(text) -> {ok: true, ...} | {ok: false}
+ * Returns {ok: true, value, model} | {ok: false, class} | {ok: false, stopped}.
+ */
+export async function runVerifierChain({ chain, prompt, parse, call, index, maxAttempts = DEFAULT_MAX_ATTEMPTS, onAttempt }) {
+  const attempt = async (model, k) => {
+    let res;
+    try { res = await call(model, prompt, { index, attempt: k }); }
+    catch { return { ok: false, class: "provider_error" }; }
+    if (!res || !res.ok) {
+      const cls = FAILURE_CLASSES.includes(res?.class) ? res.class : "unknown";
+      return { ok: false, class: cls, fatal: Boolean(res?.fatal), meta: res?.meta };
+    }
+    const p = parse(res.text);
+    if (!p.ok) return { ok: false, class: "invalid_output", meta: res.meta };
+    return { ok: true, value: p, meta: res.meta };
+  };
+  try {
+    const r = await runLensChain({ chain, maxAttempts, attempt,
+      onAttempt: (a) => onAttempt?.({ index, planned: Math.min(chain.length, maxAttempts), ...a }) });
+    return r.ok ? { ok: true, value: r.value, model: r.model } : { ok: false, class: r.class };
+  } catch (e) {
+    if (!(e instanceof LensChainError)) throw e;
+    return { ok: false, stopped: e.failureClass };
+  }
 }
 
 // ── the pass ─────────────────────────────────────────────────────────────────
@@ -457,27 +494,8 @@ export async function verifyFindings({ lanes, diff, readHead, root, author, chai
       used++;
       const n = ++index;
       const prompt = buildVerifierPrompt({ finding: item.finding, lens: item.lane.name, evidence });
-      const attempt = async (model, k) => {
-        let res;
-        try { res = await call(model, prompt, { index: n, attempt: k }); }
-        catch { return { ok: false, class: "provider_error" }; }
-        if (!res || !res.ok) {
-          const cls = FAILURE_CLASSES.includes(res?.class) ? res.class : "unknown";
-          return { ok: false, class: cls, fatal: Boolean(res?.fatal), meta: res?.meta };
-        }
-        const p = parseVerdict(res.text, evidence);
-        if (!p.ok) return { ok: false, class: "invalid_output", meta: res.meta };
-        return { ok: true, value: p, meta: res.meta };
-      };
-      let r;
-      try {
-        r = await runLensChain({ chain: v.run, maxAttempts, attempt,
-          onAttempt: (a) => onAttempt?.({ index: n, planned: Math.min(v.run.length, maxAttempts), ...a }) });
-      } catch (e) {
-        if (!(e instanceof LensChainError)) throw e;
-        stopped = e.failureClass;
-        return { ...base, status: "failed", class: e.failureClass, index: n };
-      }
+      const r = await runVerifierChain({ chain: v.run, prompt, parse: (text) => parseVerdict(text, evidence), call, index: n, maxAttempts, onAttempt });
+      if (r.stopped) { stopped = r.stopped; return { ...base, status: "failed", class: r.stopped, index: n }; }
       if (!r.ok) return { ...base, status: "failed", class: r.class, index: n };
       const p = r.value;
       return { ...base, index: n, status: p.status, verdict: p.verdict, ...(p.claimed ? { claimed: p.claimed } : {}), verifier: r.model, reason: p.reason, quote: p.quote };

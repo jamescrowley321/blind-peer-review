@@ -133,7 +133,6 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
         REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x", EVENT: "pull_request",
         SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "ghs_jobtoken000000000000000000000000000", SECRET_3: "",
         REVIEW_MODE: "code", REVIEW_LENSES: LENS_ROWS.join(","),
-        REVIEW_UNSKIPPABLE: ["Cold Read", "Edge Cases", "Acceptance Criteria", "Security Review", "Policy & Provenance"].join(","),
         ...env,
       },
     });
@@ -202,7 +201,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     ...LENS_ROWS.map((l) => `| ${l} | ${ran.has(l) ? "PASS" : "(skipped: not selected in documents mode)"} |`),
     ...docs.map((l) => `| ${l} | PASS |`), "", "Verdict: **PASS**",
   ].join("\n");
-  const docsEnv = { REVIEW_MODE: "documents", REVIEW_LENSES: DOC_MODE_LENSES.join(","), REVIEW_UNSKIPPABLE: [...DOC_ROWS, "Security Review"].join(",") };
+  const docsEnv = { REVIEW_MODE: "documents", REVIEW_LENSES: DOC_MODE_LENSES.join(",") };
 
   test("a documents-mode review that lists the code lenses it skipped is posted (#256)", () => {
     const r = postFixture({ review: docsReview(), env: docsEnv });
@@ -216,7 +215,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
   test("the table must match the lens set staged outside the session", () => {
     // A code PR passed off as documents: its code lenses marked skipped.
     assert.notEqual(postFixture({ review: docsReview() }).status, 0, "a code-mode review with skipped code lenses was posted");
-    assert.notEqual(postFixture({ review: docsReview(), env: { ...docsEnv, REVIEW_MODE: "mixed" } }).status, 0);
+    assert.notEqual(postFixture({ review: docsReview(), env: { REVIEW_MODE: "mixed", REVIEW_LENSES: [...LENS_ROWS, ...DOC_ROWS].join(",") } }).status, 0);
     assert.notEqual(postFixture({ review: docsReview(), env: { REVIEW_MODE: "unknown", REVIEW_LENSES: LENS_ROWS.join(",") } }).status, 0);
     // A staged lens marked "not selected", even in documents mode.
     const noSec = docsReview({ ran: new Set(["Red Team", "OWASP LLM Top 10", ...DOC_ROWS]) });
@@ -230,6 +229,11 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     // Any other wording of a skip, on a lens that never self-skips.
     assert.notEqual(postFixture({ review: good().replace("| Cold Read | PASS |", "| Cold Read | (skipped) |") }).status, 0);
     assert.notEqual(postFixture({ review: good().replace("| Edge Cases | PASS |", "| Edge Cases | Skipped: no surface |") }).status, 0);
+    // Any result that is not a verdict, in any wording.
+    assert.notEqual(postFixture({ review: good().replace("| Cold Read | PASS |", "| Cold Read | not run |") }).status, 0);
+    assert.notEqual(postFixture({ review: good().replace("| Edge Cases | PASS |", "| Edge Cases | N/A (docs PR) |") }).status, 0);
+    // A summary that mentions skipping is fine: only the result cell counts.
+    assert.equal(postFixture({ review: good().replace("| Security Review | PASS |", "| Security Review | **PASS** | links skipped for a budget; no --skip misuse |") }).status, 0);
     // A surface-gated lens may self-skip, and a finding may quote the phrases.
     assert.equal(postFixture({ review: good("Finding: the prompt says `(skipped: not selected in documents mode)`.")
       .replace("| OWASP Web Top 10 | PASS |", "| OWASP Web Top 10 | PASS (self-skipped: no web surface) |") }).status, 0);
@@ -376,7 +380,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
   // Base: a real security override, a symlink posing as a lens and a config.
   // Head: empties the security override, adds a cold_read override and
   // rewrites the config. The checkout is the head.
-  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true, event = "issue_comment", docsOnly = false, orphanCheckout = false } = {}) {
+  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true, event = "issue_comment", docsOnly = false, orphanCheckout = false, baseMoves = false } = {}) {
     const dir = scratch();
     const repo = join(dir, "repo");
     const tmp = join(dir, "runner-temp");
@@ -390,6 +394,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     git(repo, "add", "-A");
     git(repo, "commit", "-qm", "base");
     const base = git(repo, "rev-parse", "HEAD");
+    git(repo, "checkout", "-q", "-b", "pr"); // main stays at the base, as on GitHub
     if (docsOnly) {
       mkdirSync(join(repo, "docs"));
       writeFileSync(join(repo, "docs/guide.md"), "# Guide\n\nA new page.\n");
@@ -410,6 +415,20 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     writeFileSync(join(dir, "pr.json"), JSON.stringify({ number: 14, title: "t", body: null,
       head: { sha: git(repo, "rev-parse", "HEAD") }, base: { sha: base, ref: "main", repo: { full_name: "acme/widget" } },
       html_url: "https://github.com/acme/widget/pull/14" }));
+    let movedTip = null;
+    if (baseMoves) {
+      // The base branch moved after the PR's last push, so the API's
+      // base.sha (still `base`) is stale; a pull_request run checks out the
+      // merge of the PR into the CURRENT base tip.
+      git(repo, "checkout", "-q", "main");
+      mkdirSync(join(repo, "docs"), { recursive: true });
+      writeFileSync(join(repo, "docs/someone-elses.md"), "# Not this PR\n");
+      git(repo, "add", "docs");
+      git(repo, "commit", "-qm", "main moves on");
+      movedTip = git(repo, "rev-parse", "HEAD");
+      git(repo, "checkout", "-q", "--detach");
+      git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr");
+    }
     if (orphanCheckout) {
       // A mention on a PR whose base is not the default branch: the checkout
       // (the default branch) does not contain the merge base at all.
@@ -433,7 +452,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
       env: { PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_SHA: base,
         REPO: "acme/widget", PR_NUMBER: "14", GH_TOKEN: "x", EVENT: event },
     });
-    return { dir, tmp, base, r, output: readFileSync(out, "utf8") };
+    return { dir, tmp, base, movedTip, r, output: readFileSync(out, "utf8") };
   }
 
   test("the base commit's overrides and config are staged read-only outside the workspace; the head's are not", () => {
@@ -467,8 +486,9 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
         assert.equal(r.status, 0, r.stdout + r.stderr);
         assert.match(output, new RegExp(`^review_mode=${mode}$`, "m"));
         const staged = (output.match(/^review_lenses=(.*)$/m) || [])[1] || "";
-        const fixed = (output.match(/^review_unskippable=(.*)$/m) || [])[1] || "";
-        assert.ok(fixed.includes("Security Review") && !fixed.includes("Red Team") && !fixed.includes("OWASP LLM"), fixed);
+        const keys = (output.match(/^review_keys=(.*)$/m) || [])[1] || "";
+        assert.match(keys, /^[a-z_]+(,[a-z_]+)*$/);
+        assert.equal(keys.split(",").length, staged.split(",").length, "keys and names disagree");
         if (lenses) assert.equal(staged, lenses.join(","));
         else {
           assert.ok(staged.includes("Existing Work") && staged.includes("Security Review"), staged);
@@ -476,6 +496,17 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
         }
       } finally { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); }
     }
+  });
+
+  test("the merge base is taken against the base branch's current tip, not a stale base.sha", () => {
+    const { dir, base, movedTip, r, output } = stageFixture({ event: "pull_request", baseMoves: true });
+    try {
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.notEqual(movedTip, base);
+      assert.match(output, new RegExp(`^merge_base=${movedTip}$`, "m"), "the merge base would pull the base branch's new commits into the review");
+      // So the base's new Markdown does not turn this code PR into a mixed one.
+      assert.match(output, /^review_mode=code$/m);
+    } finally { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); }
   });
 
   test("a mention is classified at the reviewed commit, not the default-branch checkout", () => {
@@ -803,16 +834,19 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `node ${SC}/dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base`]) {
       assert.ok(systemPrompt.includes(cmd), `the system prompt does not give: ${cmd}`);
     }
-    assert.match(systemPrompt, /lenses array review-mode\.cjs prints/);
+    assert.ok(systemPrompt.includes("mode ${{ steps.trusted.outputs.review_mode }}, lenses ${{ steps.trusted.outputs.review_keys }}"),
+      "the session is not given the lens set staged outside it");
+    assert.match(systemPrompt, /Run exactly those lenses/);
     assert.match(systemPrompt, /Do not pass --add, --lens, --skip or --mode/);
+    assert.match(systemPrompt, /begins with PASS, BLOCK or FAILED/);
     assert.match(systemPrompt, /a row for each of the eight code lenses/);
   });
 
   test("the commands the skill runs are not denied", () => {
-    for (const cmd of [`node ${S}/scope-diff.mjs --base origin/main`,
-      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main`,
+    for (const cmd of [`node ${S}/scope-diff.mjs --base ${SHA}`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA}`,
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA}`,
-      `node ${S}/dispatch.mjs --print-reviewer --repo /home/runner/work/_temp/bpr-trusted/base`]) {
+      `node ${S}/dispatch.mjs --print-reviewer --repo ${T}/bpr-trusted/base`]) {
       assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
     }
     // And the grants themselves, as written in the workflow.
@@ -824,12 +858,12 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
 
   test("a granted helper cannot be aimed outside the output directory, or told to drop the code lenses", () => {
     for (const cmd of [
-      `node ${S}/scope-diff.mjs --base origin/main --out /home/runner/.bashrc`,
-      `node ${S}/scope-diff.mjs --base origin/main --repo /tmp/x`,
-      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main --out /tmp`,
-      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main --mode documents`,
-      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main --repo /tmp/x`,
-      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main --diff /tmp/d`,
+      `node ${S}/scope-diff.mjs --base ${SHA} --out /home/runner/.bashrc`,
+      `node ${S}/scope-diff.mjs --base ${SHA} --repo /tmp/x`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --out /tmp`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --mode documents`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --repo /tmp/x`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --diff /tmp/d`,
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --out /home/runner/.bashrc`,
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --diff /tmp/d`,
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --repo-dir /tmp/x`,
@@ -837,6 +871,10 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --base HEAD`,
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --base HEAD`,
       `node ${S}/scope-diff.mjs --base ${SHA} --base HEAD`,
+      `node ${S}/scope-diff.mjs --base HEAD`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base refs/pull/1/head`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ~/.gitconfig --base ${SHA}`,
       // node's own code loading, disguised as a granted helper call
       `node --import ${O}/x.mjs ${S}/scope-diff.mjs --base ${SHA}`,
       `node -r ${O}/x.cjs ${S}/scope-diff.mjs --base ${SHA}`,

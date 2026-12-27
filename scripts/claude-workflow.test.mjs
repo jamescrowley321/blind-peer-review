@@ -348,7 +348,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
   // Base: a real security override, a symlink posing as a lens and a config.
   // Head: empties the security override, adds a cold_read override and
   // rewrites the config. The checkout is the head.
-  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true } = {}) {
+  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true, event = "issue_comment" } = {}) {
     const dir = scratch();
     const repo = join(dir, "repo");
     const tmp = join(dir, "runner-temp");
@@ -386,7 +386,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     const r = runStep("Stage trusted review inputs from the base branch", {
       cwd: repo,
       env: { PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_SHA: base,
-        REPO: "acme/widget", PR_NUMBER: "14", GH_TOKEN: "x" },
+        REPO: "acme/widget", PR_NUMBER: "14", GH_TOKEN: "x", EVENT: event },
     });
     return { dir, tmp, base, r, output: readFileSync(out, "utf8") };
   }
@@ -412,6 +412,16 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     } finally {
       execFileSync("chmod", ["-R", "u+w", dir]);
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the merge base the helper grants are pinned to is staged, for a PR event and a mention", () => {
+    for (const event of ["pull_request", "issue_comment"]) {
+      const { dir, base, r, output } = stageFixture({ event });
+      try {
+        assert.equal(r.status, 0, r.stdout + r.stderr);
+        assert.match(output, new RegExp(`^merge_base=${base}$`, "m"), `${event}: wrong or missing merge_base`);
+      } finally { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); }
     }
   });
 
@@ -690,10 +700,11 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
   const WS = "${{ github.workspace }}";
   const SC = `${WS}/.review-plugin/scripts`;
   const OUT = `${WS}/.blind-peer-review/out`;
+  const MB = "${{ steps.trusted.outputs.merge_base }}";
   const NODE_GRANTS = [
-    `Bash(node ${SC}/scope-diff.mjs:*)`,
-    `Bash(node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --repo ${WS} --base:*)`,
-    `Bash(node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base:*)`,
+    `Bash(node ${SC}/scope-diff.mjs --base ${MB})`,
+    `Bash(node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --repo ${WS} --base ${MB})`,
+    `Bash(node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base ${MB})`,
     `Bash(node ${SC}/dispatch.mjs --print-reviewer:*)`,
   ];
   const bashDenies = denied.split(",").filter((d) => d.startsWith("Bash(")).map((d) => new RegExp(
@@ -704,14 +715,16 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
   const O = `${W}/.blind-peer-review/out`;
   const SHA = "0123456789abcdef0123456789abcdef01234567";
 
-  test("the node grants are exactly these four", () => {
+  test("the node grants are exactly these four, with --base pinned (no trailing wildcard)", () => {
+    // A free --base lets `--base HEAD` make the PR its own base: its own
+    // documents config, its own tree as "existing" context, an empty diff.
     assert.deepEqual(grants.filter((g) => /^Bash\(node\b/.test(g)), NODE_GRANTS);
   });
 
   test("the system prompt gives each helper's command in the granted form", () => {
-    for (const cmd of [`node ${SC}/scope-diff.mjs --base origin/`,
-      `node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --repo ${WS} --base origin/`,
-      `node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base <`,
+    for (const cmd of [`node ${SC}/scope-diff.mjs --base ${MB}`,
+      `node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --repo ${WS} --base ${MB}`,
+      `node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base ${MB}`,
       `node ${SC}/dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base`]) {
       assert.ok(systemPrompt.includes(cmd), `the system prompt does not give: ${cmd}`);
     }
@@ -797,5 +810,26 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
     const missing = run();
     assert.notEqual(missing.status, 0);
     assert.match(missing.stdout, /source-context\.mjs does not exist/);
+  });
+
+  test("the tree-wide check catches an unlisted module left writable", (t) => {
+    if (process.getuid?.() === 0) return t.skip("mode bits do not bind root");
+    const dir = scratch();
+    t.after(() => { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); });
+    mkdirSync(join(dir, ".review-plugin/scripts"), { recursive: true });
+    mkdirSync(join(dir, ".review-plugin/lenses"), { recursive: true });
+    writeFileSync(join(dir, ".review-plugin/lenses/manifest.json"), "{}");
+    for (const f of ["dispatch.mjs", "scope-diff.mjs", "review-mode.cjs", "source-context.mjs", "doc-sections.cjs", "safe-output.cjs", "verify-claims.mjs"]) {
+      writeFileSync(join(dir, ".review-plugin/scripts", f), "");
+    }
+    // A chmod that "misses" one module dispatch.mjs imports.
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "chmod"), `#!/usr/bin/env bash\n/bin/chmod "$@" && /bin/chmod u+w '${dir}/.review-plugin/scripts/verify-claims.mjs'\n`);
+    chmodSync(join(bin, "chmod"), 0o755);
+    const r = runStep("Lock the review tooling against the session",
+      { cwd: dir, env: { RUNNER_TEMP: dir, XDG_CONFIG_HOME: join(dir, "xdg"), PATH: `${bin}:${process.env.PATH}` } });
+    assert.notEqual(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /verify-claims\.mjs is still writable/);
   });
 });

@@ -184,72 +184,163 @@ const WORDS = [
   // that are also common first names (Devin) are left out.
   [/\b(?:copilot|cursor ?agent|windsurf|aider)\b/i, UNKNOWN],
 ];
-const SLUG_IN_TEXT = /\b[a-z0-9][a-z0-9.-]*\/[a-z0-9][a-z0-9._:-]*/gi;
-// Past this the text is cut: a cap on work, far above a PR body plus 250 commits.
-const MAX_TEXT = 16 * 1024 * 1024;
+// Hard caps on the untrusted text, all linear work (review of #259, CWE-1333).
+// The PR author controls every byte, so no regex here may backtrack over it:
+// model ids are found by splitting on every character that cannot appear in
+// one (NOT_SLUG_CHAR), never by a greedy pattern, and punctuation is trimmed
+// by character loops.
+//
+// Every cap that drops text the scan would read is reported as a cut (review
+// of #262): unread text could only have added families, so the callers apply
+// one rule to every cut — require fails closed, warn warns. A long line that
+// nothing scans (prose outside a provenance section) loses nothing, so it is
+// not a cut; "Generated with Claude Code" is matched on the whole line.
+const MAX_TEXT = 4 * 1024 * 1024;      // all of it
+const MAX_MESSAGE = 64 * 1024;          // one commit message or the PR body (head + tail kept)
+const MAX_LINE = 4 * 1024;              // one scanned line: a trailer or field is short
+const MAX_SECTION = 16 * 1024;          // one provenance section
+const MAX_TOKEN = 200;                  // a model id (SLUG's own bound)
 
-function familiesInText(text) {
-  const out = [];
-  for (const [re, family] of WORDS) if (re.test(text)) out.push(family);
-  for (const m of text.match(SLUG_IN_TEXT) || []) {
-    const f = familyOf(m);
-    if (f !== UNKNOWN) out.push(f);
-  }
-  return out;
-}
-
-/** The PR body's AI-provenance section(s): a heading naming provenance, up to the next heading of its level or higher; or a `Provenance:` label line. */
-function provenanceSections(text) {
-  const lines = text.split(/\r?\n/);
-  const out = [];
-  for (let i = 0; i < lines.length; i++) {
-    const h = lines[i].match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-    // "## AI provenance" or "## Provenance", not any heading that mentions it
-    // ("## Policy & Provenance lens changes").
-    if (h && /^[^A-Za-z0-9]*(?:ai[ -]?)?provenance\b/i.test(h[2])) {
-      const level = h[1].length;
-      const body = [h[2]];
-      for (let j = i + 1; j < lines.length; j++) {
-        const n = lines[j].match(/^\s{0,3}(#{1,6})\s/);
-        if (n && n[1].length <= level) break;
-        body.push(lines[j]);
-      }
-      out.push(body.join("\n"));
-      continue;
-    }
-    const label = lines[i].match(/^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:ai[ -]?)?provenance(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.*)$/i);
-    if (label) out.push(label[1]);
-  }
-  return out;
+/** Keep the head and the tail: a trailer sits at the end of a commit message. */
+function capText(s, n) {
+  const t = String(s ?? "");
+  return t.length <= n ? t : `${t.slice(0, n / 2)}\n${t.slice(-n / 2)}`;
 }
 
 /**
- * Families named in UNTRUSTED text: Co-Authored-By trailers, an
- * `Author-Model:` field, "Generated with Claude Code", and the AI-provenance
- * section. Additive only: `human` is ignored here.
- * @returns {string[]} sorted, `unknown` last
+ * The PR body and commit messages, each capped to MAX_MESSAGE (head + tail),
+ * joined. `cuts` names every message whose middle was dropped.
+ * @param {string[]} messages
+ * @returns {{text: string, cuts: string[]}}
  */
-function detectAuthorFamilies(text) {
-  if (typeof text !== "string" || !text) return [];
-  const t = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
-  const out = [];
-  for (const m of t.matchAll(/^[ \t>]*co-authored-by:[ \t]*(.+)$/gim)) {
-    for (const [re, family] of WORDS) if (re.test(m[1])) out.push(family);
+function capMessages(messages) {
+  const cuts = [];
+  const parts = (messages || []).map((m, i) => {
+    const t = String(m ?? "");
+    if (t.length > MAX_MESSAGE) cuts.push(`message ${i + 1} of the PR's provenance text is ${Math.ceil(t.length / 1024)} KiB, over the 64 KiB per-message cap, so its middle was not read`);
+    return capText(t, MAX_MESSAGE);
+  });
+  return { text: parts.join("\n\n"), cuts };
+}
+
+/** Why the total cap would drop part of `text`, or null when it all fits. */
+function textCut(text) {
+  return text && text.length > MAX_TEXT
+    ? `the PR's provenance text is ${Math.ceil(text.length / 1024)} KiB, over the 4 MiB scan cap, so the end of it (later commits' trailers) was not read`
+    : null;
+}
+
+// Characters that can appear in a model id. Anything else separates tokens,
+// so a comma list, `key=value`, a Markdown link or a table cell splits into
+// its ids. One linear split, no backtracking.
+const NOT_SLUG_CHAR = /[^A-Za-z0-9._:\/@+~-]+/;
+const MAX_TOKEN_SCAN = 1024;            // a URL may carry an id deep in its path
+const MAX_SEGMENTS = 32;
+const isAlnum = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+
+/** `s` without leading / trailing characters that are not letters or digits: plain loops, no regex. */
+function trimPunct(s, { lead = false, trail = false } = {}) {
+  let i = 0, j = s.length;
+  if (lead) while (i < j && !isAlnum(s.charCodeAt(i))) i++;
+  if (trail) while (j > i && !isAlnum(s.charCodeAt(j - 1))) j--;
+  return s.slice(i, j);
+}
+
+/** Families of the `prefix/name` pairs in one token: `openrouter.ai/qwen/x`, `model:z-ai/x`, `~x-ai/x`. */
+function familiesInToken(token, out) {
+  if (!token.includes("/") || token.length > MAX_TOKEN_SCAN) return;
+  const segs = token.split("/").slice(0, MAX_SEGMENTS);
+  for (let i = 0; i + 1 < segs.length; i++) {
+    // `model:z-ai` -> `z-ai`; leading `~`, `-`, `...` on the prefix and
+    // trailing `.`, `:`, `_` on the name are punctuation around the id.
+    const prefix = trimPunct(segs[i].slice(segs[i].lastIndexOf(":") + 1), { lead: true });
+    const name = trimPunct(segs[i + 1], { trail: true });
+    if (!prefix || !name || prefix.length > MAX_TOKEN || name.length > MAX_TOKEN) continue;
+    const f = familyOf(`${prefix}/${name}`);
+    if (f !== UNKNOWN) out.push(f);
   }
-  for (const m of t.matchAll(/^[ \t>*_-]*author[- ]model(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+)$/gim)) {
-    for (const item of m[1].split(",").map((x) => x.trim().replace(/[`*_]/g, "")).filter(Boolean)) {
-      const lower = item.toLowerCase();
-      if (["human", "none", "n/a", "na", "-"].includes(lower)) continue;
-      if (FAMILIES.includes(lower)) { out.push(lower); continue; }
-      const id = familyOf(item);
-      // A display name ("Claude Opus 5.5") by its words; nothing recognisable is unknown.
-      const named = id === UNKNOWN ? familiesInText(item).filter((f) => f !== UNKNOWN) : [id];
-      out.push(...(named.length ? named : [UNKNOWN]));
+}
+
+/** Families named in one scanned stretch of text (already within MAX_SECTION). */
+function familiesInText(text) {
+  const out = [];
+  for (const [re, family] of WORDS) if (re.test(text)) out.push(family);
+  for (const token of text.split(NOT_SLUG_CHAR)) familiesInToken(token, out);
+  return out;
+}
+
+const TRAILER = /^[ \t>]*co-authored-by:[ \t]*(.+)$/i;
+const AUTHOR_FIELD = /^[ \t>*_-]{0,8}author[- ]model(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.+)$/i;
+const LABEL = /^\s*(?:[-*]\s*)?(?:\*\*|__)?(?:ai[ -]?)?provenance(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.*)$/i;
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*)$/;
+const PROVENANCE_HEADING = /^[^A-Za-z0-9]*(?:ai[ -]?)?provenance\b/i;
+const GENERATED = /generated (?:with|by) \[?claude code\b/i;
+
+function authorFieldFamilies(value, out) {
+  for (const item of value.split(",").slice(0, 20).map((x) => x.trim().replace(/[`*_]/g, "")).filter(Boolean)) {
+    const lower = item.toLowerCase();
+    if (["human", "none", "n/a", "na", "-"].includes(lower)) continue;
+    if (FAMILIES.includes(lower)) { out.push(lower); continue; }
+    const id = familyOf(item);
+    // A display name ("Claude Opus 5.5") by its words; nothing recognisable is unknown.
+    const named = id === UNKNOWN ? familiesInText(item).filter((f) => f !== UNKNOWN) : [id];
+    out.push(...(named.length ? named : [UNKNOWN]));
+  }
+}
+
+/**
+ * Scan UNTRUSTED text for the author's families: Co-Authored-By trailers, an
+ * `Author-Model:` field, "Generated with Claude Code", and the AI-provenance
+ * sections (a `## AI provenance` / `## Provenance` heading up to the next
+ * heading of its level or higher, or a `Provenance:` label line). Additive
+ * only: `human` is ignored. `cuts` names every cap that dropped scanned text.
+ * @returns {{families: string[], cuts: string[]}}  families sorted, `unknown` last
+ */
+function scanProvenance(text) {
+  if (typeof text !== "string" || !text) return { families: [], cuts: [] };
+  const out = [];
+  const cuts = new Set();
+  const total = textCut(text);
+  if (total) cuts.add(total);
+  const raw = (text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text).split(/\r?\n/);
+  const lineCut = (kind) => cuts.add(`a ${kind} line of the PR's provenance text is over the 4 KiB line cap, so its end was not read`);
+  let section = null; // { level, parts, size }
+  const endSection = () => {
+    if (section) out.push(...familiesInText(section.parts.join("\n")));
+    section = null;
+  };
+  for (const full of raw) {
+    const line = full.length > MAX_LINE ? full.slice(0, MAX_LINE) : full;
+    const long = full.length > MAX_LINE;
+    if (GENERATED.test(full)) out.push("anthropic");
+    const h = line.match(HEADING);
+    if (section && h && h[1].length <= section.level) endSection();
+    if (section) {
+      if (long) lineCut("provenance-section");
+      if (section.size + line.length + 1 > MAX_SECTION) {
+        cuts.add("a provenance section of the PR's text is over the 16 KiB section cap, so its end was not read");
+      } else { section.parts.push(line); section.size += line.length + 1; }
+    } else if (h && PROVENANCE_HEADING.test(h[2])) {
+      if (long) lineCut("provenance heading");
+      section = { level: h[1].length, parts: [h[2]], size: h[2].length };
+      continue;
+    }
+    const t = line.match(TRAILER);
+    if (t) { if (long) lineCut("Co-Authored-By"); for (const [re, family] of WORDS) if (re.test(t[1])) out.push(family); }
+    const f = line.match(AUTHOR_FIELD);
+    if (f) { if (long) lineCut("Author-Model"); authorFieldFamilies(f[1], out); }
+    if (!section) {
+      const l = line.match(LABEL);
+      if (l) { if (long) lineCut("Provenance label"); out.push(...familiesInText(l[1])); }
     }
   }
-  if (/generated (?:with|by) \[?claude code\b/i.test(t)) out.push("anthropic");
-  for (const section of provenanceSections(t)) out.push(...familiesInText(section));
-  return uniqSorted(out);
+  endSection();
+  return { families: uniqSorted(out), cuts: [...cuts] };
+}
+
+/** The families of scanProvenance, without the cuts. */
+function detectAuthorFamilies(text) {
+  return scanProvenance(text).families;
 }
 
 /**
@@ -258,14 +349,15 @@ function detectAuthorFamilies(text) {
  * The status comes from the trusted declaration alone; detected families only
  * widen `families`.
  * @returns {{status: "declared"|"human"|"unknown", families: string[], human: boolean,
- *            declared: string[], detected: string[]}}
+ *            declared: string[], detected: string[], cuts: string[]}}
  */
 function resolveAuthor({ declared = "", untrustedText = "" } = {}) {
   const d = typeof declared === "object" && declared ? declared : parseAuthorDeclaration(declared);
-  const detected = detectAuthorFamilies(untrustedText);
+  const { families: detected, cuts } = scanProvenance(untrustedText);
   const families = uniqSorted([...d.families, ...detected]);
   const status = d.families.length || (d.human && families.length) ? "declared" : d.human ? "human" : "unknown";
-  return { status, families, human: status === "human", declared: [...d.families], detected };
+  // `cuts`: text the scan dropped (review of #262); the caller fails closed under require.
+  return { status, families, human: status === "human", declared: [...d.families], detected, cuts };
 }
 
 /**
@@ -460,13 +552,15 @@ function localFamilySettings({ policyFlag = null, authorFlag = null, env = {}, u
   };
 }
 
-/** The commit messages on base..HEAD: untrusted provenance text, additive only. Null when git cannot read them. */
+/** The commit messages on base..HEAD, capped: {text, cuts} (capMessages). Untrusted, additive only. Null when git cannot read them. */
 function commitMessages(repo, base) {
   if (!base || typeof base !== "string" || base.startsWith("-")) return null;
   try {
-    return require("node:child_process").execFileSync("git", ["-C", repo, "log", "--format=%B", `${base}..HEAD`, "--"], {
-      encoding: "utf8", maxBuffer: MAX_TEXT, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"],
+    // NUL-separated, so each message is capped on its own (head + tail: the trailers).
+    const out = require("node:child_process").execFileSync("git", ["-C", repo, "log", "--format=%B%x00", `${base}..HEAD`, "--"], {
+      encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"],
     });
+    return capMessages(out.split("\0").filter((m, i, all) => i < all.length - 1 || m.trim()));
   } catch { return null; }
 }
 
@@ -524,8 +618,21 @@ async function run({ core, github, context, env }) {
     const { owner, repo } = context.repo;
     const pr = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
     const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: prNumber, per_page: 100 });
-    text = [pr.data?.body || "", ...commits.map((c) => c?.commit?.message || "")].join("\n\n");
-    if (commits.length >= 250) core.warning("the PR has 250 or more commits; GitHub lists only the first 250, so trailers on later commits were not read.");
+    const capped = capMessages([pr.data?.body || "", ...commits.map((c) => c?.commit?.message || "")]);
+    text = capped.text;
+    // Unread PR text could only have added families, so each way of losing
+    // some is the same rule: require fails closed, warn says so.
+    const lost = [];
+    // GitHub lists at most 250 commits. Unread only when the PR has more.
+    const total = Number(pr.data?.commits);
+    if (Number.isSafeInteger(total) ? total > commits.length : commits.length >= 250) {
+      lost.push(`the PR has ${Number.isSafeInteger(total) ? total : "250 or more"} commits but GitHub listed ${commits.length}, so trailers on the rest were not read`);
+    }
+    lost.push(...capped.cuts, ...scanProvenance(text).cuts);
+    for (const msg of lost) {
+      if (policy === "require") { core.setFailed(`family_policy require: ${msg}. Split the PR, or set family_policy to warn.`); return null; }
+      core.warning(`${msg}.`);
+    }
   } catch (e) {
     // The PR text can only add families. Without it the check would be less
     // strict than it should be, so require fails closed; warn says so.
@@ -544,6 +651,6 @@ module.exports = {
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   authorFromJson, authorToJson, describeAuthor, addFamilies,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker, renderIndependence,
-  gateIndependence, gapMessage, notIndependent, localFamilySettings, commitMessages,
+  gateIndependence, gapMessage, notIndependent, localFamilySettings, commitMessages, textCut, scanProvenance, capMessages,
   run,
 };

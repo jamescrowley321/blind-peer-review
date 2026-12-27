@@ -498,15 +498,20 @@ runs:
     #    price-sort, precision, maker-ignore) are enforced on the provider request,
     #    not just at the account level. Validation + filesystem logic lives in
     #    scripts/models-config.mjs (unit-tested in scripts/models-config.test.mjs);
-    #    this step just invokes it. Runs for every lens so an empty/omitted input
-    #    also removes any stale file left on a non-ephemeral runner. The validator
+    #    this step just invokes it. Runs for every lens that will call a model, so
+    #    an empty/omitted input also removes any stale file left on a
+    #    non-ephemeral runner. A lens blocked by family_policy require (#218)
+    #    skips it: it runs no model, so no stale file is ever read. The validator
     #    enforces a STRICT ALLOWLIST — only
     #    providers.<provider>.modelOverrides.<model>.compat.openRouterRouting with
     #    safe scalar/array keys — so a models_config that tries to override
     #    baseUrl/endpoint/headers/apiKey (a secret-exfiltration path) is rejected
     #    loudly, regardless of how a caller sourced the input. ──
     - name: Write pi models.json (provider routing guardrails)
-      if: inputs.mode == 'lens'
+      # Skipped when family_policy require left this lens no model to run
+      # (#218): the floors would otherwise be checked for a model that never
+      # runs, and their error would hide the independence block.
+      if: inputs.mode == 'lens' && steps.chain.outputs.independence_block == ''
       shell: bash
       env:
         # The preset-resolved value: inputs.models_config when set, else the

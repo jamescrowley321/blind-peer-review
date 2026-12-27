@@ -77,7 +77,7 @@ import { isFatalChainError, LensChainError, lensOutcome, resolveMaxAttempts, run
 import { changedLines } from "./review-output.mjs";
 import { localModelChooser } from "./presets.mjs";
 import familyTools from "./model-family.cjs";
-const { applyFamilyPolicy, commitMessages, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
+const { applyFamilyPolicy, commitMessages, scanProvenance, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 import ledgerTools from "./attempt-ledger.cjs";
 const { createLedger, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
@@ -236,13 +236,23 @@ console.log(`Diff: ${diff.split("\n").length} lines vs ${base}`);
 // The commits' trailers are the change's own text: they can only add families.
 let commitText = "";
 if (familySettings.policy !== "off") {
-  commitText = commitMessages(repo, base);
-  if (commitText === null) {
+  const read = commitMessages(repo, base);
+  const lost = [];
+  if (read === null) {
     // The trailers can only add families: without them, require could pass
     // when it should not. Fail closed, as the CI author step does.
     if (familySettings.policy === "require") { console.error(`error: family_policy require: could not read the commit messages on ${base}..HEAD`); process.exit(1); }
     console.error(`warning: could not read the commit messages on ${base}..HEAD; the author is taken from --author-model alone`);
-    commitText = "";
+  } else {
+    commitText = read.text;
+    // Every cap that dropped text the scan would read (a message over 64 KiB,
+    // a scanned line over 4 KiB, a provenance section over 16 KiB, the whole
+    // over 4 MiB): unread trailers could only add families. Same rule as CI.
+    lost.push(...read.cuts, ...scanProvenance(commitText).cuts);
+  }
+  for (const msg of lost) {
+    if (familySettings.policy === "require") { console.error(`error: family_policy require: ${msg}`); process.exit(1); }
+    console.error(`warning: ${msg}`);
   }
 }
 const author = resolveAuthor({ declared: familySettings.declared, untrustedText: commitText });
@@ -286,7 +296,10 @@ const changed = changedLines(diff);
 // exit, process.exit on failure, an uncaught error, or SIGINT/SIGTERM/SIGHUP.
 // Every model any selected lens may run, each chain entry included (#212), and
 // only those: the fallback MODEL is not checked unless a lens uses it.
-const usedModels = [...new Set(lenses.flatMap((k) => models.chainFor(k)))];
+// Under family_policy require, only the entries that will run (#218): a
+// skipped same-family model is never floor-checked.
+const runChain = (k) => applyFamilyPolicy(models.chainFor(k), author, { policy: familySettings.policy }).run;
+const usedModels = [...new Set(lenses.flatMap(runChain))];
 // The floors come from MODELS_CONFIG, else the preset's own models_config, else
 // the user's own file, never from the repo under review (#238). The first that
 // is set wins whole, as an explicit models_config does in the action.
@@ -300,7 +313,7 @@ const floorSource = {
   user: floors.label,
 }[floors.source] || "";
 const floorNote = floorSource
-  ? `routing floors from ${floorSource}, checked for ${usedModels.join(", ")}`
+  ? `routing floors from ${floorSource}, checked for ${usedModels.join(", ") || "no model (every lens is blocked by family_policy require)"}`
   : "no routing floors: these requests carry none (set MODELS_CONFIG or write the user floors file to add them)";
 if (models.preset && !modelExplicit) {
   const show = (c) => (c.length > 1 ? `[${c.join(", ")}]` : c[0]);
@@ -311,7 +324,9 @@ if (models.preset && !modelExplicit) {
 }
 
 let sandbox;
-try {
+// Every lens blocked under require: no pi runs, so no sandbox or floor check.
+if (!usedModels.length) sandbox = { warnings: [], env: (e) => e, cleanup() {} };
+else try {
   // The floor is checked for every model in usedModels, before pi starts.
   sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, usedModels, { floors }));
   const box = sandbox;

@@ -8,7 +8,7 @@ const {
   FAMILIES, UNKNOWN, POLICIES, DEFAULT_POLICY, INDEPENDENCE_CLASSES,
   familyOf, parsePolicy, parseAuthorDeclaration, detectAuthorFamilies, resolveAuthor,
   independenceOf, applyFamilyPolicy, coverage, modelsMarker, reviewMarker, parseReviewMarker,
-  renderIndependence, describeAuthor, addFamilies,
+  renderIndependence, describeAuthor, addFamilies, scanProvenance, capMessages,
 } = fam;
 
 test("the vocabulary is closed and frozen", () => {
@@ -323,4 +323,99 @@ test("addFamilies widens the author for a verifier (#220, #237): never narrower,
   assert.equal(unknown.status, "unknown");
   assert.equal(independenceOf("google/gemini-3.8-flash", unknown).status, "unverified");
   assert.equal(independenceOf("z-ai/glm-5.3", unknown).status, "same_family");
+});
+
+// ── review of #259: bounded work on hostile PR text ──────────────────────────
+
+test("hostile provenance text is scanned in linear time (ReDoS, CWE-1333)", () => {
+  // Each shape at n and 2n characters (2n is a few MB). Linear work doubles;
+  // the old quadratic slug regex quadrupled, and at this size never finished.
+  // A growth ratio, not a wall-clock budget, so a slow runner does not flake.
+  const shapes = [
+    (n) => "## Provenance\n" + "a-".repeat(n / 2),            // no `/`: the old slug regex backtracked
+    (n) => "Provenance: " + "a.".repeat(n / 2),
+    (n) => "Author-Model: " + "a-".repeat(n / 2),
+    (n) => "Author-Model: " + ",".repeat(n),
+    (n) => "Co-Authored-By: " + "a-".repeat(n / 2),
+    (n) => "\n".repeat(n) + " ".repeat(n / 4),
+    (n) => "## Provenance\n" + "x/".repeat(n / 2),
+    (n) => "## Provenance\n" + "a=b,".repeat(n / 4),
+    (n) => ("## Provenance\n" + "a-".repeat(2000) + "\n").repeat(Math.ceil(n / 4016)),
+    (n) => "## Provenance\n" + ("a/b" + "-".repeat(1000) + " ").repeat(Math.ceil(n / 1004)),   // the name's trailing-punctuation trim
+    (n) => "## Provenance\n" + ("~".repeat(500) + "/x ").repeat(Math.ceil(n / 503)),          // the prefix's leading-punctuation strip
+  ];
+  const time = (text) => {
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) { const t0 = performance.now(); detectAuthorFamilies(text); best = Math.min(best, performance.now() - t0); }
+    return best;
+  };
+  const N = 1.5 * 1024 * 1024;
+  for (const shape of shapes) {
+    const small = time(shape(N)), big = time(shape(2 * N));
+    const label = JSON.stringify(shape(64).slice(0, 20));
+    assert.ok(big < 3 * small + 50, `${label}: ${Math.round(small)} ms at n, ${Math.round(big)} ms at 2n — not linear`);
+    assert.ok(big < 10_000, `${label}: ${Math.round(big)} ms`);
+  }
+});
+
+test("model ids are found in comma lists, key=value, key: value, Markdown links and URLs (no regression from #259)", () => {
+  // Opaque model names, so only the slug's prefix can name the family (the
+  // word list would otherwise find "claude" or "gemini" on its own).
+  const cases = [
+    ["## AI provenance\nanthropic/opaque-1,google/opaque-2", ["anthropic", "google"]],
+    ["## AI provenance\nmodel=anthropic/opaque-1", ["anthropic"]],
+    ["## AI provenance\nmodel:z-ai/opaque-3", ["zhipu"]],
+    ["## AI provenance\nmodel: x-ai/opaque-4", ["xai"]],
+    ["## AI provenance\n[mistralai/opaque-5](https://example.com)", ["mistral"]],
+    ["## AI provenance\nSee [the model](https://openrouter.ai/moonshotai/opaque-6).", ["moonshot"]],
+    ["## AI provenance\n| Model | x-ai/opaque-4 |", ["xai"]],
+    ["## AI provenance\n`google/opaque-2`;", ["google"]],
+    ["## AI provenance\nopenrouter/mistralai/opaque-5.", ["mistral"]],
+    ["## AI provenance\n(anthropic/opaque-1)/(google/opaque-2)", ["anthropic", "google"]],
+    ["## AI provenance\n~x-ai/opaque-4", ["xai"]],
+    ["## AI provenance\n-mistralai/opaque-5", ["mistral"]],
+    ["## AI provenance\n...anthropic/opaque-1", ["anthropic"]],
+    ["## AI provenance\nanthropic/opaque-1_.", ["anthropic"]],
+    ["## AI provenance\ndocs/notes.md, src/app.js", []],
+  ];
+  for (const [text, want] of cases) assert.deepEqual(detectAuthorFamilies(text), want, text);
+});
+
+test("the caps keep what matters: trailers at the end of a huge message, a family named early in a long section", () => {
+  const huge = "feat: x\n\n" + "filler ".repeat(200_000) + "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+  assert.deepEqual(detectAuthorFamilies(huge), ["anthropic"]);
+  assert.deepEqual(detectAuthorFamilies("## AI provenance\nModel: z-ai/glm-5.3\n" + "y ".repeat(500_000)), ["zhipu"]);
+  assert.deepEqual(detectAuthorFamilies("## AI provenance\n(google/gemini-3.8-flash)."), ["google"], "a slug in punctuation still counts");
+});
+
+// ── review of #262: every cut is reported, none is silent ────────────────────
+
+test("scanProvenance reports each cut that drops scanned text: line, section and total", () => {
+  const none = scanProvenance("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>");
+  assert.deepEqual(none, { families: ["anthropic"], cuts: [] });
+  // A scanned line over 4 KiB: a trailer, an Author-Model field, a Provenance label, a line in a section.
+  for (const text of ["Co-Authored-By: " + "x".repeat(5000), "Author-Model: " + "x".repeat(5000), "Provenance: " + "x".repeat(5000),
+    "## AI provenance\n" + "y".repeat(5000)]) {
+    assert.match(scanProvenance(text).cuts.join("\n"), /4 KiB/, text.slice(0, 20));
+  }
+  // A long line nothing scans loses nothing: no cut. "Generated with Claude Code" is read on the whole line.
+  const prose = scanProvenance("A long paragraph " + "z".repeat(5000) + " Generated with Claude Code");
+  assert.deepEqual(prose, { families: ["anthropic"], cuts: [] });
+  // A provenance section over 16 KiB.
+  assert.match(scanProvenance("## AI provenance\n" + "some words\n".repeat(2000)).cuts.join("\n"), /16 KiB/);
+  // The whole text over 4 MiB.
+  assert.match(scanProvenance("x\n".repeat(2.5 * 1024 * 1024)).cuts.join("\n"), /4 MiB/);
+  // detectAuthorFamilies and resolveAuthor carry the same scan.
+  assert.match(resolveAuthor({ declared: "human", untrustedText: "Provenance: " + "x".repeat(5000) }).cuts.join(""), /4 KiB/);
+});
+
+test("capMessages keeps head and tail of a message over 64 KiB and reports the cut", () => {
+  const small = capMessages(["a", "b"]);
+  assert.deepEqual(small.cuts, []);
+  const huge = "feat: big\n\n" + "filler line\n".repeat(20_000) + "\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+  const r = capMessages(["body", huge]);
+  assert.equal(r.cuts.length, 1);
+  assert.match(r.cuts[0], /64 KiB/);
+  assert.ok(r.text.length < 70 * 1024);
+  assert.deepEqual(detectAuthorFamilies(r.text), ["anthropic"], "the trailer at the end survives");
 });

@@ -52,6 +52,7 @@
 //                             [--pr-body <file>]
 //                             [--verify-blockers] [--verify-model <a,b>] [--verify-scope must|must,should]
 //                             [--verify-max <n>] [--verify-refuted keep|downgrade]
+//                             [--verify-claims] [--claims-max <n>] [--all-claims]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
 // Lens processes share one pool of model-call slots: at most N run at once, N
@@ -85,6 +86,16 @@
 // `command` reviewer takes no model, so it cannot verify; a reviewer with no
 // model has no known family, so no verifier is independent of it.
 //
+// Claim verification (#237, scripts/verify-claims.mjs), off by default and in
+// documents or mixed mode only: --verify-claims (else BPR_VERIFY_CLAIMS, else
+// the user config's "verifyClaims"); --claims-max (1 to 50, default 10) and
+// --all-claims (hard cap 200) bound how many are checked. Factual and
+// historical claims added in the changed sections are checked against the
+// pinned source context by a verifier (--verify-model, else the reviewer's
+// chain) of another family than the Evidence lens's model and the author. A
+// CONTRADICTED claim is a "Claim Check" finding; no lens finding is changed.
+// Never from the repo config.
+//
 // Exit codes: 0 every lens returned a valid object and none blocked;
 //             1 a lens blocked (MUST FIX: BLOCK) or failed (INCOMPLETE);
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
@@ -112,6 +123,8 @@ import familyTools from "./model-family.cjs";
 const { applyFamilyPolicy, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 
 import { CONFIG_KEYS as VERIFY_CONFIG_KEYS, VERDICTS, repoHeadReader, resolveVerifySettings, verificationLines, verifyFindings } from "./verify-findings.mjs";
+import { CLAIM_CONFIG_KEYS, CLAIM_LANE, CLAIM_VERDICTS, claimLines, resolveClaimSettings, verifyClaims } from "./verify-claims.mjs";
+import { nli as localNli, retrieve as localRetrieve } from "./local-evidence.mjs";
 import { planReview, baseDocumentsConfig, repoReader, sourceContextProvider, SOURCE_CONTEXT_LENSES } from "./document-review.mjs";
 
 import ledgerTools from "./attempt-ledger.cjs";
@@ -203,7 +216,7 @@ export function readConfig(path, exists = existsSync, read = (p) => readFileSync
   try { config = JSON.parse(read(path)); }
   catch (e) { throw new Error(`${path}: not valid JSON (${e.message})`); }
   if (config === null || typeof config !== "object" || Array.isArray(config)) throw new Error(`${path}: must be a JSON object`);
-  const unknown = Object.keys(config).filter((k) => !["reviewer", "model", "command", "documents", "familyPolicy", "authorModel", ...VERIFY_CONFIG_KEYS].includes(k));
+  const unknown = Object.keys(config).filter((k) => !["reviewer", "model", "command", "documents", "familyPolicy", "authorModel", ...VERIFY_CONFIG_KEYS, ...CLAIM_CONFIG_KEYS].includes(k));
   if (unknown.length) throw new Error(`${path}: unknown key(s): ${unknown.join(", ")}`);
   return config;
 }
@@ -379,12 +392,19 @@ if (!isMain) {
 
 const argv = process.argv.slice(2);
 const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, familyPolicy: null, authorModel: null, prBody: null, printReviewer: false, privateDiagnostics: false,
-  verify: { enabled: null, scope: null, max: null, refuted: null, models: null } };
+  verify: { enabled: null, scope: null, max: null, refuted: null, models: null }, claims: { enabled: null, max: null, all: null } };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
   else if (a === "--verify-blockers") opt.verify.enabled = true;
+  else if (a === "--verify-claims") opt.claims.enabled = true;
+  else if (a === "--all-claims") opt.claims.all = true;
+  else if (a === "--claims-max") {
+    const value = argv[++i];
+    if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
+    opt.claims.max = value;
+  }
   else if (["--verify-model", "--verify-scope", "--verify-max", "--verify-refuted"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
@@ -403,7 +423,7 @@ for (let i = 0; i < argv.length; i++) {
 }
 const repo = resolve(opt.repo);
 
-let reviewer, repoConfig, familySettings, verify;
+let reviewer, repoConfig, familySettings, verify, claimSettings;
 try {
   const userDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   repoConfig = readConfig(join(repo, ".blind-peer-review/config.json"));
@@ -419,6 +439,11 @@ try {
     if (repoConfig?.[k] !== undefined) console.error(`dispatch: warning: the repo config's "${k}" is ignored: the repo under review cannot set it; use a --verify-* flag or your user config`);
   }
   verify = resolveVerifySettings({ flags: opt.verify, env: process.env, userConfig });
+  // Nor whether its claims are checked, or how many (#237).
+  for (const k of CLAIM_CONFIG_KEYS) {
+    if (repoConfig?.[k] !== undefined) console.error(`dispatch: warning: the repo config's "${k}" is ignored: the repo under review cannot set it; use --verify-claims / --claims-max / --all-claims or your user config`);
+  }
+  claimSettings = resolveClaimSettings({ flags: opt.claims, env: process.env, userConfig });
 } catch (e) { die(e.message); }
 
 // Routing floors for a pi reviewer: MODELS_CONFIG, else the user's own
@@ -522,7 +547,8 @@ try {
     diff: diffText, manifest, modeFlag: opt.mode, lensArg: opt.lens, chooseLenses,
     documents: cfg.documents, readFile: repoReader(repo), outDir, sourceContextFor: sourceContext.sourceContextFor,
   });
-  if (plan.mode !== "code" && plan.lenses.some((k) => SOURCE_CONTEXT_LENSES.includes(k))) sourceContext.sourceContextFor(SOURCE_CONTEXT_LENSES[0]);
+  // Claim verification checks against the same bundle, so it builds it too.
+  if (plan.mode !== "code" && (claimSettings.enabled || plan.lenses.some((k) => SOURCE_CONTEXT_LENSES.includes(k)))) sourceContext.sourceContextFor(SOURCE_CONTEXT_LENSES[0]);
 } catch (e) { die(e.message); }
 keys = plan.lenses;
 for (const w of plan.warnings) console.error(`dispatch: warning: ${w}`);
@@ -531,6 +557,20 @@ if (plan.mode !== "code") {
   const described = sourceContext.describe();
   if (described) console.log(described);
   for (const w of sourceContext.warnings()) console.error(`dispatch: warning: ${w}`);
+}
+// Claim verifier candidates (#237): --verify-model, else the reviewer's chain;
+// only those independent of the author can run, so only those are floor-checked.
+let claimsOn = claimSettings.enabled && plan.mode !== "code";
+if (claimSettings.enabled && plan.mode === "code") console.error("dispatch: warning: --verify-claims applies to document reviews only; this is a code review, so no claim is checked");
+if (claimsOn && reviewer.reviewer === "command") {
+  console.error("dispatch: warning: claim verification needs a reviewer that takes a model (pi or codex); the command reviewer cannot verify, so no claim is checked");
+  claimsOn = false;
+}
+const claimChain = !claimsOn ? [] : verify.models.length ? verify.models : chain.filter(Boolean);
+const claimRun = applyFamilyPolicy(claimChain, author, { policy: "require" }).run;
+if (claimsOn) {
+  console.error(`dispatch: claim verification: on (at most ${claimSettings.cap} claim(s)${claimSettings.all ? ", --all-claims" : ""}); candidates ${claimChain.join(", ") || "none"}`);
+  if (!claimRun.length) console.error("dispatch: warning: no claim verifier candidate is independent of the author; no claim will be checked (declare the author with --author-model, or pass --verify-model)");
 }
 
 // The reviewer processes run in the background, several at once. On every way
@@ -550,7 +590,7 @@ let childEnv = process.env;
 if (reviewer.reviewer === "pi" && !family.blocked) {
   try {
     // Every model of the chain is checked against the floors (#212).
-    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, [...new Set([...chain.filter(Boolean), ...verifyRun])], { floors }));
+    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, [...new Set([...chain.filter(Boolean), ...verifyRun, ...claimRun])], { floors }));
     reaper.cleanup(() => sandbox.cleanup());
     console.log(describeFloors(floors));
     for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
@@ -742,10 +782,11 @@ if (reaper.stopping) await new Promise(() => {});
 // Second-model verification (#220): every lens is done; the sandbox and the
 // reaper are still up. A verifier failure of any kind leaves every finding as
 // it is; only a REFUTED verdict changes one (verify-findings.mjs).
-const VERDICT_SCHEMA = { type: "object", additionalProperties: false, required: ["verdict", "reason", "quote"],
-  properties: { verdict: { type: "string", enum: [...VERDICTS] }, reason: { type: "string" }, quote: { type: "string" } } };
+const verdictSchema = (verdicts) => ({ type: "object", additionalProperties: false, required: ["verdict", "reason", "quote"],
+  properties: { verdict: { type: "string", enum: [...verdicts] }, reason: { type: "string" }, quote: { type: "string" } } });
+const VERDICT_SCHEMA = verdictSchema(VERDICTS);
 /** One verifier attempt through the reviewer. Fills `meta` for the ledger. */
-async function verifyOnce(model, input, meta) {
+async function verifyOnce(model, input, meta, schema = VERDICT_SCHEMA) {
   if (reaper.stopping) return { ok: false, class: "unknown", fatal: true };
   let privateOut, sessionDir, started, dropOut = () => {}, dropSession = () => {};
   try {
@@ -753,7 +794,7 @@ async function verifyOnce(model, input, meta) {
     const dir = privateOut;
     dropOut = reaper.cleanup(() => rmSync(dir, { recursive: true, force: true }));
     chmodSync(privateOut, 0o700);
-    writeFileSync(join(privateOut, "verdict.schema.json"), JSON.stringify(VERDICT_SCHEMA));
+    writeFileSync(join(privateOut, "verdict.schema.json"), JSON.stringify(schema));
   } catch {
     if (privateOut) rmSync(privateOut, { recursive: true, force: true });
     dropOut();
@@ -799,18 +840,20 @@ async function verifyOnce(model, input, meta) {
     }
   }
 }
+/** The runner's verifier call (#220, #237), for a given verdict schema. */
+const verifierCall = (schema) => async (model, input) => {
+  const meta = {};
+  const r = await verifyOnce(model, input, meta, schema);
+  const { sessionOutcome, ...m } = meta;
+  // pi can exit 0 after a provider error; its session then says which.
+  if (r.ok && sessionOutcome) return { ok: false, class: sessionOutcome, meta: m };
+  if (!r.ok && r.class === "unknown" && sessionOutcome) return { ...r, class: sessionOutcome, meta: m };
+  return { ...r, meta: m };
+};
 let verification = null;
 const verifyAttempts = [];
 if (verify.enabled) {
-  const call = async (model, input) => {
-    const meta = {};
-    const r = await verifyOnce(model, input, meta);
-    const { sessionOutcome, ...m } = meta;
-    // pi can exit 0 after a provider error; its session then says which.
-    if (r.ok && sessionOutcome) return { ok: false, class: sessionOutcome, meta: m };
-    if (!r.ok && r.class === "unknown" && sessionOutcome) return { ...r, class: sessionOutcome, meta: m };
-    return { ...r, meta: m };
-  };
+  const call = verifierCall(VERDICT_SCHEMA);
   const lanes = results.map((r) => ({ key: r.key, name: byKey.get(r.key).name, model: r.model ?? null, reviewer: reviewer.reviewer,
     completed: Boolean(r.ok) && !r.incomplete && !reviewError(r.result), findings: r.ok && Array.isArray(r.result?.findings) ? r.result.findings : [],
     // Findings past the final review's own are carried from a failed attempt (#239): never verified.
@@ -832,6 +875,28 @@ if (verify.enabled) {
   if (reaper.stopping) await new Promise(() => {});
 }
 
+// Claim verification (#237): reads the lanes, never changes one. A
+// CONTRADICTED claim is a finding of its own "Claim Check" lane.
+let claims = null;
+const claimAttempts = [];
+if (claimsOn) {
+  const lanes = results.map((r) => ({ key: r.key, name: byKey.get(r.key).name, model: r.model ?? null, reviewer: reviewer.reviewer,
+    completed: Boolean(r.ok) && !r.incomplete && !reviewError(r.result), findings: r.ok && Array.isArray(r.result?.findings) ? r.result.findings : [] }));
+  try {
+    claims = await verifyClaims({ files: plan.files, readFile: repoReader(repo), bundle: sourceContext?.bundle() ?? null, lanes, author,
+      chain: claimChain, settings: claimSettings, call: verifierCall(verdictSchema(CLAIM_VERDICTS)), local: { retrieve: localRetrieve, nli: localNli },
+      maxAttempts, onAttempt: (a) => claimAttempts.push(a) });
+  } catch (e) {
+    console.error(`dispatch: warning: claim verification failed (${e.message}); no claim was checked`);
+  }
+  if (claims?.local.note) console.error(`dispatch: ${claims.local.note}`);
+  if (claims?.findings.length) {
+    byKey.set(CLAIM_LANE.key, { key: CLAIM_LANE.key, name: CLAIM_LANE.name });
+    results.push({ key: CLAIM_LANE.key, ok: true, model: null, result: { lens: CLAIM_LANE.name, summary: `${claims.findings.length} contradicted claim(s)`, findings: claims.findings } });
+  }
+  if (reaper.stopping) await new Promise(() => {});
+}
+
 const { verdict, passed, rows } = adjudicate(results);
 const ledger = createLedger();
 for (const r of rows) {
@@ -839,19 +904,20 @@ for (const r of rows) {
 }
 // The verifier's attempts, one ledger lens per verified finding, so its cost is counted.
 for (const a of verifyAttempts) ledger.record({ ...a, lens: `verify_${a.index}`, lensName: `Verifier ${a.index}`, reviewer: reviewer.reviewer });
+for (const a of claimAttempts) ledger.record({ ...a, lens: `claim_${a.index}`, lensName: `Claim verifier ${a.index}`, reviewer: reviewer.reviewer });
 const byResult = new Map(results.map((r) => [r.key, r]));
 // Model-family coverage (#218): the lenses that completed, by the model of
 // their final successful attempt. A gap is reported, never enforced.
 const independence = familySettings.policy === "off" ? null : {
   policy: familySettings.policy, author,
-  coverage: coverage(rows.filter((r) => !family.blocked).map((r) => ({ lens: byKey.get(r.key).name, reviewer: reviewer.reviewer,
+  coverage: coverage(rows.filter((r) => !family.blocked && r.key !== CLAIM_LANE.key).map((r) => ({ lens: byKey.get(r.key).name, reviewer: reviewer.reviewer,
     model: byResult.get(r.key).model ?? null, completed: r.verdict !== "FAILED" && !byResult.get(r.key).incomplete })), author),
   blocked: family.blocked ? rows.map((r) => ({ lens: byKey.get(r.key).name, class: family.blocked.class })) : [],
 };
 try {
   writeLocalReport(outDir, rows.map(({ diagnostic, ...r }) => ({ ...r, name: byKey.get(r.key).name,
     ...(byResult.get(r.key).independence ? { independence: byResult.get(r.key).independence } : {}),
-    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts(), independence, evidenceGaps: sourceContext?.gaps() ?? [], verification: verification?.summary ?? null });
+    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts(), independence, evidenceGaps: sourceContext?.gaps() ?? [], verification: verification?.summary ?? null, claims: claims?.summary ?? null });
 } catch (e) {
   console.error(`dispatch: warning: combined report could not be written: ${e.message}`);
 }
@@ -879,6 +945,7 @@ if (verification) {
   for (const line of verificationLines(verification)) console.log(line);
   if (verification.downgraded) console.error(`dispatch: warning: DOWNGRADED ${verification.downgraded} MUST FIX to SHOULD FIX on the verifier's say-so (--verify-refuted downgrade); the verdict below reflects it`);
 } else if (verify.enabled) console.error("dispatch: warning: second-model verification did not run; every finding is as the lenses reported it");
+if (claims) for (const line of claimLines(claims)) console.log(line);
 console.log(`Verdict: ${verdict}`);
 console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). ` + (familySettings.policy === "off"
   ? "Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family (family_policy off)."

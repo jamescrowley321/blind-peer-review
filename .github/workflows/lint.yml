@@ -55,6 +55,8 @@ jobs:
             "scripts/model-family-wiring.test.mjs",
             "scripts/verify-findings.mjs",
             "scripts/verify-findings.test.mjs",
+            "scripts/verify-claims.mjs",
+            "scripts/verify-claims.test.mjs",
             "scripts/child-reaper.mjs",
             "scripts/dispatch-cleanup.test.mjs",
             "scripts/lens-matrix.mjs",
@@ -421,6 +423,15 @@ jobs:
       # Stub verifier calls and a stub pi; no model calls.
       - name: Unit-test second-model verification (offline)
         run: node --check scripts/verify-findings.mjs && node --test scripts/verify-findings.test.mjs
+
+      # Claim classification and source-checked verification for document
+      # reviews (#237): the three classes, quote matching against assigned
+      # passages only, verifier/reviewer family independence, the budget and
+      # --all-claims cap, the local pipeline present and absent (stub bridge),
+      # every fail-closed rule, the report counts, and both local runners end to
+      # end. Stub verifier calls and a stub pi; no model calls.
+      - name: Unit-test claim verification (offline)
+        run: node --check scripts/verify-claims.mjs && node --test scripts/verify-claims.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs scripts/location-evidence.test.mjs

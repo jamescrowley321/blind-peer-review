@@ -369,6 +369,26 @@ guessed between, and count as `invalid_output`.
 > The local pi runner has offline CLI regression coverage using a stub provider.
 > Live provider behavior still depends on the installed pi CLI and model.
 
+### Claim verification in document reviews
+
+Off by default, and for document reviews only (#237,
+`scripts/verify-claims.mjs`). Factual and historical claims added in the
+changed sections are checked against the pinned source context by a verifier
+of another family than the Evidence lens's model and the author. A
+CONTRADICTED claim becomes a **Claim Check** finding; nothing else changes any
+lens. The full rules are in
+[document-review.md](document-review.md#claim-verification-237).
+
+| Flag | Environment | User config (`dispatch.mjs`) | Default |
+|---|---|---|---|
+| `--verify-claims` | `BPR_VERIFY_CLAIMS=true` | `verifyClaims` | off |
+| `--claims-max N` (1 to 50) | `BPR_CLAIMS_MAX` | `verifyClaimsMax` | 10 per review |
+| `--all-claims` | `BPR_ALL_CLAIMS=true` | `verifyAllClaims` | off; when on, a hard cap of 200 |
+
+The verifier candidates are `--verify-model` (the same flag as above), else
+every lens chain's models (`run-local.mjs`) or the reviewer's chain
+(`dispatch.mjs`). None of these is read from the repo under review.
+
 ## Combined findings report
 
 Both scripted local runners write `.blind-peer-review/out/review-summary.md`

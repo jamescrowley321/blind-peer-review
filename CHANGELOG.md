@@ -11,6 +11,14 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.15.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.14.1...v3.15.0) (2026-12-27)
+
+
+### Features
+
+* **check:** verify MUST FIX findings in-host with a fresh verifier subagent ([cc33496](https://github.com/jamescrowley321/blind-peer-review/commit/cc33496d401e96a4b9ecee3f30810894920feff9))
+* **check:** verify MUST FIX findings in-host with a fresh verifier subagent ([00ccf19](https://github.com/jamescrowley321/blind-peer-review/commit/00ccf19cbbb765da70040dd33a9a57fc23bf9147))
+
 ## [3.14.1](https://github.com/jamescrowley321/blind-peer-review/compare/v3.14.0...v3.14.1) (2026-12-27)
 
 

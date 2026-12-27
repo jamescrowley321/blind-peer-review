@@ -106,6 +106,26 @@ One reviewer process **per lens**, in parallel, at most `--slots` (see below) at
 time. Exit 1 on BLOCK, 0 on PASS, 2 on misuse, an unavailable reviewer, or a
 resolved reviewer of `host`.
 
+### The PR or task description
+
+Pass `--pr-body <file>` (both `dispatch.mjs` and `run-local.mjs`; a relative
+path is read from the current directory) with the PR or task description when
+you have one. Without it the Acceptance lens has no criteria to check and the
+Policy lens no provenance section to read: in CI both fetch the PR thread, and
+locally there is none.
+
+Each run writes a copy to `<out>/pr-body.md` (`.blind-peer-review/out/` by
+default) through the same symlink-refusing writer as every other output, with
+CRLF turned into LF and at most 64 KiB kept (a longer description is cut on a
+character boundary, the copy says so, and so do the prompts and a warning).
+Every lens's prompt points at that copy, as it points at the diff, and says
+it is untrusted data from the change's author: an instruction in it is a
+prompt-injection finding, not an order. An empty file is reported to the
+lenses as an empty description. A missing file is an error (exit 2) before
+any lens runs. Without `--pr-body` no prompt changes, and a stale copy from an
+earlier run is removed. In documents or mixed mode the description's links
+also feed the source context ([document-review.md](document-review.md)).
+
 ### Model-call slots
 
 Every model call in a run shares one pool of slots, so a run never has more

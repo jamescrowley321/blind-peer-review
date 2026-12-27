@@ -172,7 +172,9 @@ lens. The inputs are:
 - the diff under review: links on added Markdown lines, and the headings, bold
   and `<dfn>` terms it adds, which are searched for earlier uses;
 - the PR body, with `--pr-body <file>` (both runners; a relative path is read
-  from the current directory): its links are followed the same way;
+  from the current directory): its links are followed the same way. Every
+  lens, in every mode, also gets a pointer to a copy of it
+  ([local-review.md](local-review.md#the-pr-or-task-description));
 - `documents.index` and `documents.budgets` from `.blind-peer-review/config.json`
   **at the base commit**.
 

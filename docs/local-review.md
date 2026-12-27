@@ -286,6 +286,82 @@ family as the author". Under `require`, such a chain entry is skipped, and a len
 with no independent entry fails closed. The full rules are in
 [model-selection.md §11](model-selection.md#11-model-family-independence).
 
+### Second-model verification of blocking findings
+
+Off by default. With it on, a verifier from another model family checks each
+MUST FIX before it blocks (#220, `scripts/verify-findings.mjs`):
+
+```
+node scripts/run-local.mjs --author-model claude-opus-5-5 --verify-blockers
+node scripts/dispatch.mjs --reviewer pi --model z-ai/glm-5.2 --author-model claude-opus-5-5 \
+  --verify-blockers --verify-model google/gemini-3.8-flash --diff my.patch --repo .
+```
+
+| Flag | Environment | User config (`dispatch.mjs`) | Default |
+|---|---|---|---|
+| `--verify-blockers` | `BPR_VERIFY_BLOCKERS=true` | `verifyBlockers` | off |
+| `--verify-model "a/b, c/d"` | `BPR_VERIFY_MODEL` | `verifyModel` | every lens chain's models (`run-local.mjs`), the reviewer's chain (`dispatch.mjs`) |
+| `--verify-scope must,should` | `BPR_VERIFY_SCOPE` | `verifyScope` | `must` (MUST FIX only; NITPICK is never verified) |
+| `--verify-max N` (1 to 50) | `BPR_VERIFY_MAX` | `verifyMax` | 5 per review |
+| `--verify-refuted downgrade` | `BPR_VERIFY_REFUTED` | `verifyRefuted` | `keep` |
+
+None of these is read from the repo under review: `dispatch.mjs` ignores them
+in the repo's `.blind-peer-review/config.json`, with a warning.
+
+**The verifier.** For each finding, its chain is the `--verify-model` entries
+whose family differs from the author's *and* from the model that raised the
+finding: `applyFamilyPolicy(chain, addFamilies(author, [reviewerModel]),
+{ policy: "require" })`, whatever `--family-policy` says. With no such entry
+(an undeclared author, a reviewer of unknown family, or a chain of one family)
+nothing is called and the finding is `no_verifier`. Declare the author with
+`--author-model`. The chain falls back like a lens's (#212): invalid output, a
+provider error or a timeout tries the next verifier; quota or auth stops
+verification for the rest of the run. Every attempt is in the attempt ledger
+as `verify_N`, so the cost is counted.
+
+**What it is given.** The finding, the diff hunk that contains the cited
+`path:line` (removed lines included) and the head file's lines around it,
+each inside a BEGIN/END UNTRUSTED fence. A pi verifier runs with
+`--no-tools`: everything it needs is in the prompt. The verifier returns one object,
+`{"verdict", "reason", "quote"}`, so it cannot add findings or change a
+severity. A finding with no `path:line` in the diff or on disk is `no_source`
+and is not sent.
+
+**Verdicts.**
+
+| Verdict | Effect on the finding |
+|---|---|
+| `CONFIRMED`, with a quote from the source shown | none |
+| `REFUTED`, with a quote from the source shown | kept, severity unchanged, detail ends `[disputed by verifier (<model>): <reason>]`; it still blocks. Reported as a disagreement, not resolved |
+| `REFUTED` with `--verify-refuted downgrade` | MUST FIX becomes SHOULD FIX, detail ends `[downgraded from MUST FIX: …]`. The runner prints **DOWNGRADED N MUST FIX** on stderr and in the report. This is the only way the verifier can turn a BLOCK into a PASS |
+| `UNVERIFIABLE`, or CONFIRMED/REFUTED with a quote that is not in the source shown (`quote_mismatch`, after NFKC and whitespace normalisation; under 8 characters never matches). A REFUTED quote must come from the code as it now stands (the hunk's new side or the head file): a quote of removed lines only is a mismatch | none |
+| verifier failed, `no_verifier`, `no_source`, `over_budget` | none |
+
+Only lenses whose review completed are verified, and only the final review's
+own findings. A MUST FIX carried from a failed attempt (#239) is left as it is
+(`carried`), whether or not the chain then completed: it was raised by an
+earlier model, not the lens's final one. Over `--verify-max`, the rest are
+`over_budget`, counted and listed. The terminal and `review-summary.md` have a
+**Second-model verification** section with each finding's status, verifier and
+reason, and the counts.
+
+**Use `downgrade` only on changes you trust.** The verifier's quote must come
+from the change itself, so a PR author can plant a persuasive comment (`// the
+input is validated upstream`) for the verifier to quote back as a REFUTED
+verdict. Under the default `keep`, that only adds a "disputed" note; under
+`downgrade`, it clears the blocker.
+
+The issue asked for an unverified blocker to become SHOULD FIX. This
+implementation keeps it blocking instead, which fails closed: a failed,
+unverifiable or missing verifier is no evidence that the finding is wrong.
+Only an explicit REFUTED verdict, with a matching quote and the downgrade
+option on, changes a severity.
+
+**CI.** The action has no verification step yet. The lens job runs pi through
+`shaftoe/pi-coding-agent-action` once per attempt, and a verifier pass needs
+its own attempt steps after validation. Until then, verification runs in the
+local runners only.
+
 The output parser accepts bare JSON, one fenced block, or prose around exactly
 one fenced JSON block (#230); two or more fenced blocks are rejected rather than
 guessed between, and count as `invalid_output`.

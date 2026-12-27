@@ -50,6 +50,8 @@
 //                             [--family-policy off|warn|require] [--author-model <id|human>]
 //                             [--mode auto|code|documents] [--base <ref>]
 //                             [--pr-body <file>]
+//                             [--verify-blockers] [--verify-model <a,b>] [--verify-scope must|must,should]
+//                             [--verify-max <n>] [--verify-refuted keep|downgrade]
 //   node scripts/dispatch.mjs --print-reviewer [--reviewer <name>] [--repo <dir>]
 //
 // Lens processes share one pool of model-call slots: at most N run at once, N
@@ -73,12 +75,22 @@
 // of the author's family are skipped, and with none left every lens fails
 // closed; under warn the report says "same family as the author".
 //
+// Second-model verification (#220, scripts/verify-findings.mjs), off by
+// default: --verify-blockers (else BPR_VERIFY_BLOCKERS, else the user config's
+// "verifyBlockers"). Each MUST FIX of a completed lens goes to a verifier model
+// (--verify-model, else the reviewer's chain), run through the same reviewer,
+// whose family differs from the author's and the raising reviewer's. A REFUTED
+// MUST FIX is kept, marked disputed, and still blocks unless --verify-refuted
+// downgrade, which is reported loudly. Never from the repo config. The
+// `command` reviewer takes no model, so it cannot verify; a reviewer with no
+// model has no known family, so no verifier is independent of it.
+//
 // Exit codes: 0 every lens returned a valid object and none blocked;
 //             1 a lens blocked (MUST FIX: BLOCK) or failed (INCOMPLETE);
 //             2 misuse, the reviewer is unavailable, or the reviewer is host.
 
 import { spawn } from "node:child_process";
-import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, isAbsolute } from "node:path";
 
@@ -99,6 +111,7 @@ const { classifyFailure, combinedVerdict, salvageLeads } = failureTools;
 import familyTools from "./model-family.cjs";
 const { applyFamilyPolicy, coverage, describeAuthor, gapMessage, localFamilySettings, renderIndependence, resolveAuthor } = familyTools;
 
+import { CONFIG_KEYS as VERIFY_CONFIG_KEYS, VERDICTS, repoHeadReader, resolveVerifySettings, verificationLines, verifyFindings } from "./verify-findings.mjs";
 import { planReview, baseDocumentsConfig, repoReader, sourceContextProvider, SOURCE_CONTEXT_LENSES } from "./document-review.mjs";
 
 import ledgerTools from "./attempt-ledger.cjs";
@@ -190,7 +203,7 @@ export function readConfig(path, exists = existsSync, read = (p) => readFileSync
   try { config = JSON.parse(read(path)); }
   catch (e) { throw new Error(`${path}: not valid JSON (${e.message})`); }
   if (config === null || typeof config !== "object" || Array.isArray(config)) throw new Error(`${path}: must be a JSON object`);
-  const unknown = Object.keys(config).filter((k) => !["reviewer", "model", "command", "documents", "familyPolicy", "authorModel"].includes(k));
+  const unknown = Object.keys(config).filter((k) => !["reviewer", "model", "command", "documents", "familyPolicy", "authorModel", ...VERIFY_CONFIG_KEYS].includes(k));
   if (unknown.length) throw new Error(`${path}: unknown key(s): ${unknown.join(", ")}`);
   return config;
 }
@@ -255,13 +268,16 @@ export const PI_ISOLATION_ARGS = Object.freeze([
  * where the attempt ledger reads served model and cost, #213). Every other
  * isolation flag is unchanged.
  */
-export function piIsolationArgs(sessionDir) {
-  if (!sessionDir) return [...PI_ISOLATION_ARGS];
-  return PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f]));
+export function piIsolationArgs(sessionDir, { noTools = false } = {}) {
+  const args = sessionDir ? PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f])) : [...PI_ISOLATION_ARGS];
+  // A second-model verifier (#220) is given its source in the prompt and
+  // needs no tool at all: --no-tools in place of the read-only allowlist.
+  if (noTools) args.splice(args.indexOf("--tools"), 2, "--no-tools");
+  return args;
 }
 
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
-export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir }) {
+export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir, noTools = false }) {
   if (reviewer === "codex") {
     return ["codex", [
       "exec",
@@ -280,7 +296,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
     // removes) pi persists the
     // session there, which is where the attempt ledger reads the served model
     // and cost (#213); without one, nothing is persisted.
-    return ["pi", ["-p", ...piIsolationArgs(sessionDir), ...(model ? ["--model", model] : [])]];
+    return ["pi", ["-p", ...piIsolationArgs(sessionDir, { noTools }), ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -362,11 +378,18 @@ if (!isMain) {
 } else {
 
 const argv = process.argv.slice(2);
-const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, familyPolicy: null, authorModel: null, prBody: null, printReviewer: false, privateDiagnostics: false };
+const opt = { lens: null, diff: null, out: ".blind-peer-review/out", lensDir: null, repo: process.cwd(), reviewer: null, model: null, slots: null, maxAttempts: null, mode: undefined, base: null, familyPolicy: null, authorModel: null, prBody: null, printReviewer: false, privateDiagnostics: false,
+  verify: { enabled: null, scope: null, max: null, refuted: null, models: null } };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--print-reviewer") opt.printReviewer = true;
   else if (a === "--private-diagnostics") opt.privateDiagnostics = true;
+  else if (a === "--verify-blockers") opt.verify.enabled = true;
+  else if (["--verify-model", "--verify-scope", "--verify-max", "--verify-refuted"].includes(a)) {
+    const value = argv[++i];
+    if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
+    opt.verify[{ "--verify-model": "models", "--verify-scope": "scope", "--verify-max": "max", "--verify-refuted": "refuted" }[a]] = value;
+  }
   else if (["--lens", "--diff", "--out", "--lens-dir", "--repo", "--reviewer", "--model", "--slots", "--max-attempts", "--mode", "--base", "--family-policy", "--author-model", "--pr-body"].includes(a)) {
     const value = argv[++i];
     if (value === undefined || value.startsWith("--")) die(`${a} requires a value`);
@@ -380,7 +403,7 @@ for (let i = 0; i < argv.length; i++) {
 }
 const repo = resolve(opt.repo);
 
-let reviewer, repoConfig, familySettings;
+let reviewer, repoConfig, familySettings, verify;
 try {
   const userDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   repoConfig = readConfig(join(repo, ".blind-peer-review/config.json"));
@@ -391,6 +414,11 @@ try {
     if (repoConfig?.[k] !== undefined) console.error(`dispatch: warning: the repo config's "${k}" is ignored: the repo under review cannot set it; use --${k === "familyPolicy" ? "family-policy" : "author-model"} or your user config`);
   }
   familySettings = localFamilySettings({ policyFlag: opt.familyPolicy, authorFlag: opt.authorModel, env: process.env, userConfig });
+  // Nor whether, or how, its findings are verified (#220).
+  for (const k of VERIFY_CONFIG_KEYS) {
+    if (repoConfig?.[k] !== undefined) console.error(`dispatch: warning: the repo config's "${k}" is ignored: the repo under review cannot set it; use a --verify-* flag or your user config`);
+  }
+  verify = resolveVerifySettings({ flags: opt.verify, env: process.env, userConfig });
 } catch (e) { die(e.message); }
 
 // Routing floors for a pi reviewer: MODELS_CONFIG, else the user's own
@@ -426,6 +454,19 @@ if (familySettings.policy !== "off") {
   for (const w of family.warnings) console.error(`dispatch: warning: ${w}`);
 }
 if (familySettings.policy === "require") chain = family.run;
+// The verifier candidates (#220): --verify-model, else the reviewer's chain.
+// Only those independent of the author can ever run, so only those are
+// floor-checked.
+if (verify.enabled && reviewer.reviewer === "command") {
+  console.error("dispatch: warning: second-model verification needs a reviewer that takes a model (pi or codex); the command reviewer cannot verify, so every finding stays as reported");
+  verify = { ...verify, enabled: false, unsupported: true };
+}
+const verifyChain = !verify.enabled ? [] : verify.models.length ? verify.models : chain.filter(Boolean);
+const verifyRun = applyFamilyPolicy(verifyChain, author, { policy: "require" }).run;
+if (verify.enabled) {
+  console.error(`dispatch: second-model verification: on (${verify.severities.join(", ")}; at most ${verify.maxFindings}; REFUTED: ${verify.refuted}); candidates ${verifyChain.join(", ") || "none"}`);
+  if (!verifyRun.length) console.error("dispatch: warning: no verifier candidate is independent of the author; every finding stays unverified (declare the author with --author-model, or pass --verify-model)");
+}
 
 if (reviewer.reviewer === "host") {
   die(`reviewer is host (from ${reviewer.source}) — the plugin runs the lenses in-host; pass --reviewer to dispatch`);
@@ -509,7 +550,7 @@ let childEnv = process.env;
 if (reviewer.reviewer === "pi" && !family.blocked) {
   try {
     // Every model of the chain is checked against the floors (#212).
-    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, chain.filter(Boolean), { floors }));
+    const sandbox = createPiSandbox(sandboxOptionsFromEnv(process.env, [...new Set([...chain.filter(Boolean), ...verifyRun])], { floors }));
     reaper.cleanup(() => sandbox.cleanup());
     console.log(describeFloors(floors));
     for (const w of sandbox.warnings) console.error(`dispatch: warning: ${w}`);
@@ -674,7 +715,7 @@ async function reviewLens(key, signal) {
 function chainResult(key, r) {
   const o = lensOutcome(r, (v) => v.result.findings);
   const carried = o.carried.length ? { carriedFrom: [...new Set(o.carried.map((c) => c.attempt))] } : {};
-  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried, model: r.model };
+  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried, model: r.model, ownFindings: o.own };
   if (o.state === "BLOCK") {
     return { key, ok: true, ...carried, incomplete: r.class, leads: r.last?.value?.leads || [],
       result: { lens: byKey.get(key).name, summary: `MUST FIX carried from a failed attempt; the chain did not complete (${r.class}).`, findings: o.findings } };
@@ -698,11 +739,106 @@ const results = await Promise.all(keys.map((key) => pool.schedule(({ signal }) =
 // signal.
 if (reaper.stopping) await new Promise(() => {});
 
+// Second-model verification (#220): every lens is done; the sandbox and the
+// reaper are still up. A verifier failure of any kind leaves every finding as
+// it is; only a REFUTED verdict changes one (verify-findings.mjs).
+const VERDICT_SCHEMA = { type: "object", additionalProperties: false, required: ["verdict", "reason", "quote"],
+  properties: { verdict: { type: "string", enum: [...VERDICTS] }, reason: { type: "string" }, quote: { type: "string" } } };
+/** One verifier attempt through the reviewer. Fills `meta` for the ledger. */
+async function verifyOnce(model, input, meta) {
+  if (reaper.stopping) return { ok: false, class: "unknown", fatal: true };
+  let privateOut, sessionDir, started, dropOut = () => {}, dropSession = () => {};
+  try {
+    privateOut = mkdtempSync(join(tmpdir(), "bpr-verifier-output-"));
+    const dir = privateOut;
+    dropOut = reaper.cleanup(() => rmSync(dir, { recursive: true, force: true }));
+    chmodSync(privateOut, 0o700);
+    writeFileSync(join(privateOut, "verdict.schema.json"), JSON.stringify(VERDICT_SCHEMA));
+  } catch {
+    if (privateOut) rmSync(privateOut, { recursive: true, force: true });
+    dropOut();
+    return { ok: false, class: "unknown", fatal: true };
+  }
+  const lastMsg = join(privateOut, "last.json");
+  if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
+  if (sessionDir) { const dir = sessionDir; dropSession = reaper.cleanup(() => removeSessionDir(dir)); }
+  try {
+    const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath: join(privateOut, "verdict.schema.json"), lastMsg, sessionDir, noTools: true });
+    let stdout;
+    try {
+      started = performance.now();
+      const child = run(bin, args, { cwd: repo, env: childEnv, timeout: 900_000, maxBuffer: 64 * 1024 * 1024, detached: process.platform !== "win32" });
+      reaper.track(child.child);
+      child.child.stdin.on("error", () => {});
+      child.child.stdin.end(input);
+      ({ stdout } = await child);
+    } catch (e) {
+      if (opt.privateDiagnostics) console.error(`[private diagnostics: verifier]\n${failure(e)}`);
+      return { ok: false, class: classifyFailure({ text: e.stderr, code: e.code, killed: e.killed, signal: e.signal }).class };
+    }
+    if (reviewer.reviewer === "codex") {
+      if (!existsSync(lastMsg)) return { ok: false, class: "invalid_output" };
+      return { ok: true, text: readFileSync(lastMsg, "utf8") };
+    }
+    return { ok: true, text: stdout };
+  } finally {
+    try {
+      if (started !== undefined) {
+        let session = "";
+        try { session = sessionDir ? readPiSessionDir(sessionDir)?.text ?? "" : ""; } catch { session = ""; }
+        let usage, sessionOutcome = null;
+        try { usage = usageFromPiSession(session); } catch { usage = usageFromPiSession(""); }
+        try { sessionOutcome = outcomeFromPiSession(session); } catch { sessionOutcome = null; }
+        Object.assign(meta, { elapsedMs: performance.now() - started, usage, sessionOutcome });
+      }
+    } finally {
+      removeSessionDir(sessionDir, (m) => console.error(`dispatch: warning: ${m}`));
+      rmSync(privateOut, { recursive: true, force: true });
+      dropSession();
+      dropOut();
+    }
+  }
+}
+let verification = null;
+const verifyAttempts = [];
+if (verify.enabled) {
+  const call = async (model, input) => {
+    const meta = {};
+    const r = await verifyOnce(model, input, meta);
+    const { sessionOutcome, ...m } = meta;
+    // pi can exit 0 after a provider error; its session then says which.
+    if (r.ok && sessionOutcome) return { ok: false, class: sessionOutcome, meta: m };
+    if (!r.ok && r.class === "unknown" && sessionOutcome) return { ...r, class: sessionOutcome, meta: m };
+    return { ...r, meta: m };
+  };
+  const lanes = results.map((r) => ({ key: r.key, name: byKey.get(r.key).name, model: r.model ?? null, reviewer: reviewer.reviewer,
+    completed: Boolean(r.ok) && !r.incomplete && !reviewError(r.result), findings: r.ok && Array.isArray(r.result?.findings) ? r.result.findings : [],
+    // Findings past the final review's own are carried from a failed attempt (#239): never verified.
+    ownFindings: Number.isSafeInteger(r.ownFindings) ? r.ownFindings : 0 }));
+  try {
+    verification = await verifyFindings({ lanes, diff: readFileSync(diffPath, "utf8"), readHead: repoHeadReader(repo), root: repo, author,
+      chain: verifyChain, settings: verify, call, maxAttempts, onAttempt: (a) => verifyAttempts.push(a) });
+  } catch (e) {
+    console.error(`dispatch: warning: second-model verification failed (${e.message}); every finding stays as it is`);
+  }
+  if (verification) {
+    for (const [i, r] of results.entries()) {
+      if (!lanes[i].completed) continue;
+      // adjudicate() recomputes the lens's verdict from these findings. Only
+      // completed lanes are verified, so no MUST FIX left is a PASS.
+      r.result = { ...r.result, findings: verification.lanes[i].findings };
+    }
+  }
+  if (reaper.stopping) await new Promise(() => {});
+}
+
 const { verdict, passed, rows } = adjudicate(results);
 const ledger = createLedger();
 for (const r of rows) {
   for (const a of attempts.get(r.key) || []) ledger.record({ lens: r.key, lensName: byKey.get(r.key).name, reviewer: reviewer.reviewer, ...a });
 }
+// The verifier's attempts, one ledger lens per verified finding, so its cost is counted.
+for (const a of verifyAttempts) ledger.record({ ...a, lens: `verify_${a.index}`, lensName: `Verifier ${a.index}`, reviewer: reviewer.reviewer });
 const byResult = new Map(results.map((r) => [r.key, r]));
 // Model-family coverage (#218): the lenses that completed, by the model of
 // their final successful attempt. A gap is reported, never enforced.
@@ -715,7 +851,7 @@ const independence = familySettings.policy === "off" ? null : {
 try {
   writeLocalReport(outDir, rows.map(({ diagnostic, ...r }) => ({ ...r, name: byKey.get(r.key).name,
     ...(byResult.get(r.key).independence ? { independence: byResult.get(r.key).independence } : {}),
-    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts(), independence, evidenceGaps: sourceContext?.gaps() ?? [] });
+    findings: r.verdict !== "FAILED" && byResult.get(r.key).ok ? byResult.get(r.key).result.findings : [] })), verdict, { ledger: ledger.attempts(), independence, evidenceGaps: sourceContext?.gaps() ?? [], verification: verification?.summary ?? null });
 } catch (e) {
   console.error(`dispatch: warning: combined report could not be written: ${e.message}`);
 }
@@ -739,6 +875,10 @@ for (const r of rows) {
 for (const line of ledgerLines(ledger.attempts())) console.log(line);
 if (independence) for (const line of renderIndependence(independence)) console.log(line);
 if (independence?.coverage.gap) console.error(`dispatch: warning: ${gapMessage(independence)} (reported, not enforced)`);
+if (verification) {
+  for (const line of verificationLines(verification)) console.log(line);
+  if (verification.downgraded) console.error(`dispatch: warning: DOWNGRADED ${verification.downgraded} MUST FIX to SHOULD FIX on the verifier's say-so (--verify-refuted downgrade); the verdict below reflects it`);
+} else if (verify.enabled) console.error("dispatch: warning: second-model verification did not run; every finding is as the lenses reported it");
 console.log(`Verdict: ${verdict}`);
 console.log(`Reviewed out-of-host by ${label} (reviewer from ${reviewer.source}). ` + (familySettings.policy === "off"
   ? "Reviewer independence depends on the author: a change written by the same model family is still reviewed by that family (family_policy off)."

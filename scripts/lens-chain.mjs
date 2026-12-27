@@ -168,7 +168,9 @@ const identity = (f) => JSON.stringify([f.severity, f.location, f.detail, f.reco
  * @param {object} r  runLensChain's result (or a LensChainError's `result`)
  * @param {(value: unknown) => object[]} findingsOf  the final value's findings
  * @returns {{state: "PASS"|"BLOCK"|"FAILED", findings: object[], must: number,
- *            carried: object[], incomplete: boolean}}
+ *            carried: object[], incomplete: boolean, own: number}}
+ *   `own`: how many leading entries of `findings` are the final review's own;
+ *   the rest are carried (second-model verification leaves those alone, #220).
  */
 export function lensOutcome(r, findingsOf) {
   const carried = Array.isArray(r?.carried) ? r.carried : [];
@@ -181,7 +183,7 @@ export function lensOutcome(r, findingsOf) {
   }
   const findings = [...own, ...extra];
   const must = findings.filter((f) => f && f.severity === "MUST FIX").length;
-  if (r?.ok) return { state: must ? "BLOCK" : "PASS", findings, must, carried, incomplete: false };
-  if (must) return { state: "BLOCK", findings, must, carried, incomplete: true };
-  return { state: "FAILED", findings: [], must: 0, carried, incomplete: true };
+  if (r?.ok) return { state: must ? "BLOCK" : "PASS", findings, must, carried, incomplete: false, own: own.length };
+  if (must) return { state: "BLOCK", findings, must, carried, incomplete: true, own: 0 };
+  return { state: "FAILED", findings: [], must: 0, carried, incomplete: true, own: 0 };
 }

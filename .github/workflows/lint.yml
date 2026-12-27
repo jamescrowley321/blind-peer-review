@@ -53,6 +53,8 @@ jobs:
             "scripts/model-family.cjs",
             "scripts/model-family.test.mjs",
             "scripts/model-family-wiring.test.mjs",
+            "scripts/verify-findings.mjs",
+            "scripts/verify-findings.test.mjs",
             "scripts/child-reaper.mjs",
             "scripts/dispatch-cleanup.test.mjs",
             "scripts/lens-matrix.mjs",
@@ -411,6 +413,14 @@ jobs:
       # Stub pi and a fake GitHub client; no model calls.
       - name: Unit-test model-family independence wiring (runners, lens job, gate; offline)
         run: node --test scripts/model-family-wiring.test.mjs
+
+      # Second-model verification of blocking findings (#220): each verdict,
+      # quote matching, the verifier's family independence (fail closed under
+      # require), the budget, REFUTED never dropping a finding, the downgrade
+      # option and a verifier crash; wired into run-local.mjs and dispatch.mjs.
+      # Stub verifier calls and a stub pi; no model calls.
+      - name: Unit-test second-model verification (offline)
+        run: node --check scripts/verify-findings.mjs && node --test scripts/verify-findings.test.mjs
 
       - name: Unit-test combined findings reports (local and gate)
         run: node --test scripts/findings-report.test.mjs scripts/location-evidence.test.mjs

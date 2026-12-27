@@ -101,7 +101,49 @@ function failureOf(entry) {
   return given && given.class === entry.failure.class ? given : classifyFailure({ text: entry.note });
 }
 
-function buildReport(entries, { verdict, context = "", ledger = null, independence = null, evidenceGaps: runnerGaps = [] } = {}) {
+// Second-model verification (#220), as passed by a runner: allowlisted fields
+// only. Reason text is model output, rendered through display() like a finding.
+const VERIFY_STATUSES = ["confirmed", "refuted", "unverifiable", "quote_mismatch", "failed", "no_verifier", "no_source", "over_budget", "carried"];
+const VERIFY_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}$/;
+function verificationOf(v) {
+  if (!v || typeof v !== "object" || !Array.isArray(v.records)) return null;
+  const n = (x) => (Number.isSafeInteger(x) && x >= 0 ? x : 0);
+  const sev = (x) => (SEVERITIES.includes(x) ? x : "MUST FIX");
+  const counts = Object.fromEntries([...VERIFY_STATUSES, "disagreements", "verified"].map((k) => [k, n(v.counts?.[k])]));
+  return {
+    severities: (Array.isArray(v.severities) ? v.severities : []).filter((x) => SEVERITIES.includes(x)),
+    maxFindings: n(v.maxFindings), refuted: v.refuted === "downgrade" ? "downgrade" : "keep",
+    counts, downgraded: n(v.downgraded), eligible: n(v.eligible),
+    records: v.records.slice(0, 500).map((r) => ({
+      lens: String(r.lens ?? ""), location: String(r.location ?? ""), severity: sev(r.severity), finalSeverity: sev(r.finalSeverity ?? r.severity),
+      status: VERIFY_STATUSES.includes(r.status) ? r.status : "failed",
+      ...(VERIFY_ID.test(String(r.verifier ?? "")) ? { verifier: r.verifier } : {}),
+      ...(typeof r.class === "string" && /^[a-z_]{1,40}$/.test(r.class) ? { class: r.class } : {}),
+      ...(typeof r.reason === "string" ? { reason: r.reason.slice(0, 500) } : {}),
+    })),
+  };
+}
+
+function renderVerification(v) {
+  const one = (x, n) => display(x, n).replace(/\n/g, " ");
+  const c = v.counts;
+  const lines = ["## Second-model verification", "",
+    `Findings checked by a verifier from another model family than the author's and the raising reviewer's (${v.severities.join(", ") || "MUST FIX"}; at most ${v.maxFindings} per review; REFUTED findings ${v.refuted === "downgrade" ? "downgraded to SHOULD FIX" : "kept as reported"}). A verdict whose quote is not in the source shown to the verifier counts as unverifiable. Only a REFUTED verdict changes a finding, and only by the note on it unless the downgrade option is on.`, "",
+    `Confirmed ${c.confirmed}, refuted ${c.refuted}, unverifiable ${c.unverifiable}, quote not in the source ${c.quote_mismatch}, verifier failed ${c.failed}, no independent verifier ${c.no_verifier}, no readable source ${c.no_source}, over the budget ${c.over_budget}, carried from a failed attempt ${c.carried}.`, ""];
+  if (c.disagreements) lines.push(`**The reviewer and the verifier disagree on ${c.disagreements} finding(s).** They are kept as reported and marked disputed; this review does not resolve the disagreement.`, "");
+  if (v.downgraded) lines.push(`**DOWNGRADED ${v.downgraded} MUST FIX to SHOULD FIX on the verifier's say-so (verify_refuted = downgrade).**`, "");
+  if (v.records.length) {
+    lines.push("| Lens | Location | Severity | Status | Verifier | Reason |", "| --- | --- | --- | --- | --- | --- |");
+    for (const r of v.records.slice(0, 200)) {
+      const sev = r.finalSeverity !== r.severity ? `${r.severity} → ${r.finalSeverity}` : r.severity;
+      lines.push(`| ${one(r.lens, 200)} | <code>${encodeCode(r.location.slice(0, 500))}</code> | ${display(sev, 50)} | ${display(r.status, 40)} | ${r.verifier ? display(r.verifier, 200) : "none"} | ${r.reason ? one(r.reason, 500) : r.class ? display(r.class, 40) : ""} |`);
+    }
+    if (v.records.length > 200) lines.push("", `${v.records.length - 200} verification row(s) omitted from this bounded display.`);
+  }
+  return lines;
+}
+
+function buildReport(entries, { verdict, context = "", ledger = null, independence = null, evidenceGaps: runnerGaps = [], verification = null } = {}) {
   const groups = new Map();
   const tooling = [], leads = [];
   // Gaps the runner itself knows of (an incomplete source-context bundle, #234),
@@ -145,6 +187,7 @@ function buildReport(entries, { verdict, context = "", ledger = null, independen
     ...(ledger && ledger.length ? { ledger: ledger.map(normalizeAttempt), ledgerTotals: summarizeLedger(ledger) } : {}),
     // Model-family independence (#218): policy, author and coverage, display only.
     ...(independence ? { independence } : {}),
+    ...(verificationOf(verification) ? { verification: verificationOf(verification) } : {}),
     groups: [...groups].sort(([a], [b]) => compare(a, b)).map(([location, issues]) => {
       const sorted = [...issues.values()].map((f) => ({ ...f, attributions: f.attributions.sort((a, b) => compare(a.lens, b.lens)) })).sort((a, b) =>
         SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || compare(a.detail, b.detail) || compare(a.recommendation, b.recommendation));
@@ -196,6 +239,7 @@ function renderReport(report) {
   // The fallback labels are already in the verdict column above.
   if (report.ledger && report.ledger.length) lines.push(...renderLedger(report.ledger, { fallbacks: false }), "");
   if (report.independence) lines.push(...renderIndependence(report.independence), "");
+  if (report.verification) lines.push(...renderVerification(report.verification), "");
   let bytes = Buffer.byteLength(lines.join("\n"));
   let omitted = 0, omittedShared = 0, omittedGaps = 0, omittedLeads = 0;
   const fits = (block) => {
@@ -274,8 +318,8 @@ function citationLines(detail) {
   return lines.length ? [...lines, ""] : [];
 }
 
-function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null, evidenceGaps = [] } = {}) {
-  const report = buildReport(entries, { verdict, ledger, independence, evidenceGaps, context: "Local review; original per-lens JSON is preserved beside this report." });
+function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null, evidenceGaps = [], verification = null } = {}) {
+  const report = buildReport(entries, { verdict, ledger, independence, evidenceGaps, verification, context: "Local review; original per-lens JSON is preserved beside this report." });
   writeOutput(path.join(outDir, "review-summary.json"), JSON.stringify(report, null, 2) + "\n");
   writeOutput(path.join(outDir, "review-summary.md"), renderReport(report));
 }

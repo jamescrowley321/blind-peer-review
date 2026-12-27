@@ -2679,7 +2679,8 @@ describe("claude.yml: Write plus a by-path node grant needs a locked path (#189)
       "GIT_CONFIG_KEY_6: gpg.program"]) {
       assert.ok(wf.includes(line), `missing ${line}`);
     }
-    assert.match(wf, /GIT_CONFIG_COUNT: "7"/);
+    assert.match(wf, /GIT_CONFIG_COUNT: "8"/);
+    assert.ok(wf.includes("GIT_CONFIG_KEY_7: safe.bareRepository") && wf.includes("GIT_CONFIG_VALUE_7: explicit"), "a bare repo the session writes could carry its own config");
     for (const [i, v] of ["never", "never", '"false"', '"false"'].entries()) {
       assert.ok(wf.includes(`GIT_CONFIG_VALUE_${i + 3}: ${v}`), `GIT_CONFIG_VALUE_${i + 3} is not ${v}`);
     }

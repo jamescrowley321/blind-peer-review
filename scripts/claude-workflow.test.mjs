@@ -132,7 +132,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
         PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, REPO: "acme/widget", PR_NUMBER: "14", HEAD_SHA: HEAD,
         REVIEW_FILE: file, TRUSTED_DIR: trusted, GH_TOKEN: "x", EVENT: "pull_request",
         SECRET_1: "sk-ant-oat01-SECRETSECRETSECRETSECRET", SECRET_2: "ghs_jobtoken000000000000000000000000000", SECRET_3: "",
-        REVIEW_MODE: "code", REVIEW_LENSES: LENS_ROWS.join(","),
+        REVIEW_MODE: "code", REVIEW_LENSES: LENS_ROWS.join(","), REVIEW_GATED: "Red Team,OWASP Web Top 10,OWASP LLM Top 10",
         ...env,
       },
     });
@@ -201,7 +201,7 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     ...LENS_ROWS.map((l) => `| ${l} | ${ran.has(l) ? "PASS" : "(skipped: not selected in documents mode)"} |`),
     ...docs.map((l) => `| ${l} | PASS |`), "", "Verdict: **PASS**",
   ].join("\n");
-  const docsEnv = { REVIEW_MODE: "documents", REVIEW_LENSES: DOC_MODE_LENSES.join(",") };
+  const docsEnv = { REVIEW_MODE: "documents", REVIEW_LENSES: DOC_MODE_LENSES.join(","), REVIEW_GATED: "Red Team,OWASP LLM Top 10" };
 
   test("a documents-mode review that lists the code lenses it skipped is posted (#256)", () => {
     const r = postFixture({ review: docsReview(), env: docsEnv });
@@ -234,6 +234,15 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     assert.notEqual(postFixture({ review: good().replace("| Edge Cases | PASS |", "| Edge Cases | N/A (docs PR) |") }).status, 0);
     // A summary that mentions skipping is fine: only the result cell counts.
     assert.equal(postFixture({ review: good().replace("| Security Review | PASS |", "| Security Review | **PASS** | links skipped for a budget; no --skip misuse |") }).status, 0);
+    // A findings table keyed by lens, after the per-lens table, is not a verdict row.
+    assert.equal(postFixture({ review: good(["", "| Lens | Location | Detail |", "|---|---|---|",
+      "| Edge Cases | `scripts/x.mjs:12` | MUST FIX: crashes on empty input |"].join("\n")).replace("| Edge Cases | PASS |", "| Edge Cases | BLOCK |")
+      .replace("Verdict: **PASS**", "Verdict: **BLOCK**") }).status, 0, "a BLOCK review with a findings table was refused");
+    // An emoji before the verdict, and a gated lens's bare (skipped), are fine.
+    assert.equal(postFixture({ review: good().replace("| Cold Read | PASS |", "| Cold Read | ✅ PASS |")
+      .replace("| OWASP Web Top 10 | PASS |", "| OWASP Web Top 10 | (skipped) |") }).status, 0);
+    // A glossary row that merely starts with a lens name is not that lens's row.
+    assert.notEqual(postFixture({ review: docsReview({ docs: DOC_ROWS.filter((d) => d !== "Terms") }) + "\n| Terms of use | PASS |", env: docsEnv }).status, 0);
     // A surface-gated lens may self-skip, and a finding may quote the phrases.
     assert.equal(postFixture({ review: good("Finding: the prompt says `(skipped: not selected in documents mode)`.")
       .replace("| OWASP Web Top 10 | PASS |", "| OWASP Web Top 10 | PASS (self-skipped: no web surface) |") }).status, 0);
@@ -806,7 +815,7 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
   const NODE_GRANTS = [
     `Bash(node ${SC}/scope-diff.mjs --base ${MB})`,
     `Bash(node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --base ${MB})`,
-    `Bash(node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base ${MB})`,
+    `Bash(node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${MB})`,
     `Bash(node ${SC}/dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base)`,
   ];
   const W = "/home/runner/work/repo/repo"; // what ${{ github.workspace }} expands to
@@ -830,7 +839,7 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
   test("the system prompt gives each helper's command in the granted form", () => {
     for (const cmd of [`node ${SC}/scope-diff.mjs --base ${MB}`,
       `node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --base ${MB}`,
-      `node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base ${MB}`,
+      `node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${MB}`,
       `node ${SC}/dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base`]) {
       assert.ok(systemPrompt.includes(cmd), `the system prompt does not give: ${cmd}`);
     }
@@ -845,7 +854,7 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
   test("the commands the skill runs are not denied", () => {
     for (const cmd of [`node ${S}/scope-diff.mjs --base ${SHA}`,
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA}`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA}`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA}`,
       `node ${S}/dispatch.mjs --print-reviewer --repo ${T}/bpr-trusted/base`]) {
       assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
     }
@@ -864,17 +873,25 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --mode documents`,
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --repo /tmp/x`,
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --diff /tmp/d`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --out /home/runner/.bashrc`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --diff /tmp/d`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --repo-dir /tmp/x`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --pr-body /tmp/b`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --base HEAD`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA} --out /home/runner/.bashrc`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA} --diff /tmp/d`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA} --repo-dir /tmp/x`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA} --pr-body /tmp/b`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA} --base HEAD`,
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base ${SHA} --base HEAD`,
       `node ${S}/scope-diff.mjs --base ${SHA} --base HEAD`,
       `node ${S}/scope-diff.mjs --base HEAD`,
       `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --base origin/main`,
-      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base refs/pull/1/head`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base refs/pull/1/head`,
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ~/.gitconfig --base ${SHA}`,
+      // a single --out anywhere but the skill's relative path
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out /home/runner/.bashrc --base ${SHA}`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out $HOME/.bashrc --base ${SHA}`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out '/home/runner/.bashrc' --base ${SHA}`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ../../../.bashrc --base ${SHA}`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out  /home/runner/.bashrc --base ${SHA}`,
+      // a repository built under the output directory
+      `cd ${O}/x`, `cd .blind-peer-review/out/x && git diff`, `git -C ${O}/x diff`,
       // node's own code loading, disguised as a granted helper call
       `node --import ${O}/x.mjs ${S}/scope-diff.mjs --base ${SHA}`,
       `node -r ${O}/x.cjs ${S}/scope-diff.mjs --base ${SHA}`,

@@ -448,8 +448,9 @@ jobs:
       # So the runner runs both here, from the pinned plugin, on the same diff
       # scope-diff.mjs makes (same git flags, merge base with origin/<base>
       # through the tree the session reviews), and stages the results in
-      # bpr-trusted/mode/, read-only. Never fatal: any failure warns, leaves
-      # mode `unknown`, and the session runs the v3.13.0 code-lens review.
+      # bpr-trusted/mode/, read-only. Any failure warns, leaves mode
+      # `unknown`, and the session runs the v3.13.0 code-lens review; only a
+      # trusted directory still writable afterwards fails the job.
       - name: Precompute the review mode and source context
         id: mode
         if: >-
@@ -481,7 +482,7 @@ jobs:
             { echo "mode=$mode"; echo "lenses=$lenses"; } >> "$GITHUB_OUTPUT"
             echo "Review mode: $mode."; exit 0
           }
-          fallback() { echo "::warning::Review mode not precomputed: $1. The session runs the code-lens review."; mode=unknown; finish; }
+          fallback() { echo "::warning::Review mode not precomputed: $1. The session runs the code-lens review."; mode=unknown; lenses=""; finish; }
           # Script stderr names PR files; keep it from being read as workflow commands.
           show() { local t; t=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n'); echo "::stop-commands::$t"; head -c 4000 -- "$1"; echo; echo "::$t::"; }
           if ! { chmod u+w "$TRUSTED_DIR" && mkdir "$out" "$work"; }; then fallback "could not create $out or $work"; fi
@@ -502,10 +503,15 @@ jobs:
           diff="$work/review-diff.patch"
           git -c color.ui=false diff --no-ext-diff --no-textconv --binary --src-prefix=a/ --dst-prefix=b/ \
             "$merge_base" "$target" -- . ':(exclude).blind-peer-review/out' > "$diff" || fallback "git diff failed"
-          if ! node "$scripts/review-mode.cjs" --diff "$diff" --repo "$GITHUB_WORKSPACE" --base "$merge_base" \
-               --out "$work/out" > "$work/review-mode.json" 2> "$work/review-mode.err"; then
-            show "$work/review-mode.err"; fallback "review-mode.cjs failed"
-          fi
+          # review-mode.cjs takes merge-base(HEAD, --base), and on a mention
+          # HEAD is still the default branch: give it a HEAD at the reviewed
+          # commit. --no-checkout: no PR file is written, no filter runs.
+          git worktree add --quiet --detach --no-checkout "$work/tree" "$target" || fallback "git worktree add failed"
+          node "$scripts/review-mode.cjs" --diff "$diff" --repo "$work/tree" --base "$merge_base" \
+            --out "$work/out" > "$work/review-mode.json" 2> "$work/review-mode.err"
+          rc=$?
+          git worktree remove --force "$work/tree" || echo "::warning::Could not remove $work/tree."
+          if [ "$rc" -ne 0 ]; then show "$work/review-mode.err"; fallback "review-mode.cjs exited $rc"; fi
           if ! { mode=$(jq -er '.mode | select(. == "code" or . == "documents" or . == "mixed")' "$work/review-mode.json") &&
                  lenses=$(jq -ce '.lenses | select(type == "array" and length > 0 and all(.[]; type == "string" and test("^[a-z_]+$"))) | map(gsub("_"; " "))' "$work/review-mode.json"); }; then
             fallback "review-mode.cjs printed no valid mode and lens list"

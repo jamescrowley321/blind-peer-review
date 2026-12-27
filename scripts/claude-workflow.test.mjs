@@ -679,7 +679,7 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
 
   // The checkout is the base (as on a mention, before the action checks out
   // the PR), so a step that diffed the working tree would see nothing.
-  function modeFixture({ files, baseRef = "main", originRef = true, unrelated = false, plugin = ROOT } = {}) {
+  function modeFixture({ files, baseRef = "main", originRef = true, unrelated = false, plugin = ROOT, diverged = false } = {}) {
     const dir = scratch();
     const ws = join(dir, "ws");
     const tmp = join(dir, "tmp");
@@ -690,6 +690,8 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
     writeFileSync(join(ws, "README.md"), "# Widget\n\nSee the guide.\n");
     writeFileSync(join(ws, "app.js"), "export const x = 1;\n");
     git(ws, "add", "-A"); git(ws, "commit", "-qm", "base");
+    // A base branch that is not the checked-out default branch.
+    if (diverged) { git(ws, "checkout", "-qb", baseRef); writeFileSync(join(ws, "rel.txt"), "r\n"); git(ws, "add", "-A"); git(ws, "commit", "-qm", "rel"); }
     const base = git(ws, "rev-parse", "HEAD");
     git(ws, "checkout", "-q", unrelated ? "--orphan" : "-b", "feature");
     if (unrelated) git(ws, "rm", "-rqf", ".");
@@ -713,7 +715,7 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
     const modeDir = join(trusted, "mode");
     const read = (f) => (existsSync(join(modeDir, f)) ? readFileSync(join(modeDir, f), "utf8") : null);
     const writable = (p) => (statSync(p).mode & 0o222) !== 0;
-    const res = { ...r, mode: get("mode"), lenses: get("lenses"), json: read("review-mode.json"), context: read("source-context.md"),
+    const res = { ...r, base, worktrees: git(ws, "worktree", "list").split("\n").length, mode: get("mode"), lenses: get("lenses"), json: read("review-mode.json"), context: read("source-context.md"),
       trustedWritable: writable(trusted), modeWritable: existsSync(modeDir) && (writable(modeDir) || writable(join(modeDir, "review-mode.json"))) };
     chmodSync(trusted, 0o755);
     if (existsSync(modeDir)) execFileSync("chmod", ["-R", "u+w", modeDir]);
@@ -766,6 +768,13 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
       assert.equal(r.mode, "documents", r.stdout);
     });
   }
+
+  test("a base branch other than the checkout's: the mode is chosen at the PR's own merge base", () => {
+    const r = modeFixture({ files: { "docs/guide.md": "# Guide\n" }, baseRef: "release", diverged: true });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(JSON.parse(r.json).merge_base, r.base, "review-mode.cjs read the documents config at another commit");
+    assert.equal(r.worktrees, 1, "the temporary worktree was left behind");
+  });
 
   test("a deleted base branch falls back to the base SHA", () => {
     const r = modeFixture({ files: { "app.js": "export const x = 3;\n" }, originRef: false });

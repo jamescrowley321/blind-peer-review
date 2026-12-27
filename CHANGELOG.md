@@ -11,6 +11,15 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.14.1](https://github.com/jamescrowley321/blind-peer-review/compare/v3.14.0...v3.14.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **dispatch:** give every lens the --pr-body description ([2c6684f](https://github.com/jamescrowley321/blind-peer-review/commit/2c6684f461c1ca9df22a7a4cc910a5413de5f07a))
+* **dispatch:** give every lens the --pr-body description ([8559341](https://github.com/jamescrowley321/blind-peer-review/commit/855934133d2250e57cf02206e13e8cc779d56c8f)), closes [#271](https://github.com/jamescrowley321/blind-peer-review/issues/271)
+* **dispatch:** read --pr-body pipes, refuse its own copy, point host mode at a file ([797ca3a](https://github.com/jamescrowley321/blind-peer-review/commit/797ca3a28ebf5430cae48cd4ac7b72091a6754a5)), closes [#271](https://github.com/jamescrowley321/blind-peer-review/issues/271)
+
 ## [3.14.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.13.0...v3.14.0) (2026-12-27)
 
 

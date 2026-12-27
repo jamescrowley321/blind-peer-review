@@ -34,7 +34,20 @@ test("readPrBody: a missing file or a directory is a clear error", (t) => {
   const dir = tmp(t, "bpr-prbody-");
   assert.throws(() => readPrBody(join(dir, "missing.md")), /^Error: --pr-body: no file at .*missing\.md$/);
   assert.throws(() => readPrBody(join(dir, "missing", "deeper.md")), /--pr-body: no file at/);
-  assert.throws(() => readPrBody(dir), /--pr-body: .* is not a regular file/);
+  assert.throws(() => readPrBody(dir), /--pr-body: .* is a directory, not a file/);
+});
+
+test("readPrBody: a pipe is read, as before (--pr-body <(gh pr view ...))", { skip: process.platform === "win32" }, (t) => {
+  const dir = tmp(t, "bpr-prbody-");
+  const fifo = join(dir, "body.fifo");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0, "mkfifo");
+  // A writer in another process; the read below blocks until it opens the FIFO.
+  const mod = new URL("./pr-body.mjs", import.meta.url).href;
+  const r = spawnSync("sh", ["-c", `printf 'piped\\r\\nbody\\n' > "$1" & exec "$2" --input-type=module -e "$3"`, "sh", fifo, process.execPath,
+    `import { readPrBody } from ${JSON.stringify(mod)}; process.stdout.write(JSON.stringify(readPrBody(${JSON.stringify(fifo)})));`],
+  { encoding: "utf8", timeout: 10_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).text, "piped\nbody\n");
 });
 
 test("readPrBody: CRLF, lone CR and a BOM are normalised for the lenses; raw is kept for the source context", (t) => {
@@ -87,6 +100,12 @@ test("writePrBodyCopy: writes the copy, marks a cut, and removes a stale copy wh
   writeFileSync(f, "x".repeat(50));
   writePrBodyCopy(out, readPrBody(f, { maxBytes: 10 }), { maxBytes: 10 });
   assert.equal(readFileSync(copy, "utf8"), `${"x".repeat(10)}\n\n[truncated by blind-peer-review: the description is 50 bytes; this copy holds the first 10]\n`);
+  // A cut inside a character: the count is what the copy holds, not the cap.
+  writeFileSync(f, "é".repeat(10));
+  const cut = readPrBody(f, { maxBytes: 5 });
+  writePrBodyCopy(out, cut, { maxBytes: 5 });
+  assert.match(readFileSync(copy, "utf8"), /the description is 20 bytes; this copy holds the first 4\]/);
+  assert.match(prBodyPromptLines(cut, copy, { maxBytes: 5 }).join("\n"), /cut to its first 4 of 20 bytes/);
 
   writeFileSync(f, "  \n");
   assert.equal(writePrBodyCopy(out, readPrBody(f)), null);
@@ -110,6 +129,16 @@ test("writePrBodyCopy: a symlinked copy or out dir is refused, never written thr
   assert.throws(() => writePrBodyCopy(join(dir, "linked"), readPrBody(f)), /symlink/);
   assert.equal(readFileSync(join(elsewhere, "target"), "utf8"), "keep me");
   assert.equal(existsSync(join(elsewhere, PR_BODY_FILE)), false);
+});
+
+test("writePrBodyCopy: the out dir's own copy as the input is refused, never rewritten or deleted", (t) => {
+  const out = tmp(t, "bpr-prbody-");
+  const copy = join(out, PR_BODY_FILE);
+  for (const text of [BODY, "  \n"]) {
+    writeFileSync(copy, text);
+    assert.throws(() => writePrBodyCopy(out, readPrBody(copy)), /is this run's own copy/);
+    assert.equal(readFileSync(copy, "utf8"), text);
+  }
 });
 
 test("prBodyPromptLines: nothing without --pr-body; a pointer marked untrusted with one; EMPTY for an empty file", (t) => {

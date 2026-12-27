@@ -23,7 +23,7 @@
 // Acceptance lens reports no criteria and the Policy lens sees no
 // provenance, rather than either assuming there was nothing to look for.
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import outputTools from "./safe-output.cjs";
@@ -52,7 +52,7 @@ function utf8Prefix(buf, max) {
  *   null when no path was given. `raw` is the file as read (for the source
  *   context); `text` is normalised and capped (for the lenses); `bytes` is the
  *   normalised size before the cap.
- * @throws a plain message for a missing, non-regular or unreadable file
+ * @throws a plain message for a missing, directory or unreadable file
  */
 export function readPrBody(path, { maxBytes = PR_BODY_MAX_BYTES } = {}) {
   if (path === null || path === undefined) return null;
@@ -63,7 +63,9 @@ export function readPrBody(path, { maxBytes = PR_BODY_MAX_BYTES } = {}) {
     if (e.code === "ENOENT" || e.code === "ENOTDIR") throw new Error(`--pr-body: no file at ${abs}`);
     throw new Error(`--pr-body: cannot read ${abs}: ${e.code || e.message}`);
   }
-  if (!st.isFile()) throw new Error(`--pr-body: ${abs} is not a regular file`);
+  // A pipe (`--pr-body <(gh pr view ...)`, /dev/stdin) is read as before; only
+  // a directory is refused.
+  if (st.isDirectory()) throw new Error(`--pr-body: ${abs} is a directory, not a file`);
   let raw;
   try { raw = readFileSync(abs, "utf8"); }
   catch (e) { throw new Error(`--pr-body: cannot read ${abs}: ${e.code || e.message}`); }
@@ -85,9 +87,16 @@ export function readPrBody(path, { maxBytes = PR_BODY_MAX_BYTES } = {}) {
  */
 export function writePrBodyCopy(outDir, body, { maxBytes = PR_BODY_MAX_BYTES } = {}) {
   const file = resolve(join(outDir, PR_BODY_FILE));
+  // The input must not be the copy itself (an earlier run's): it would be
+  // rewritten, marked a second time, or deleted.
+  if (body) {
+    let same = false;
+    try { same = realpathSync(body.path) === realpathSync(file); } catch { /* no copy yet */ }
+    if (same) throw new Error(`--pr-body: ${body.path} is this run's own copy (${PR_BODY_FILE} in the out dir); pass the original description file`);
+  }
   if (!body || body.empty) { removeOutput(file); return null; }
   let content = body.text.endsWith("\n") ? body.text : `${body.text}\n`;
-  if (body.truncated) content += `\n[truncated by blind-peer-review: the description is ${body.bytes} bytes; this copy holds the first ${maxBytes}]\n`;
+  if (body.truncated) content += `\n[truncated by blind-peer-review: the description is ${body.bytes} bytes; this copy holds the first ${Buffer.byteLength(body.text)}]\n`;
   writeOutput(file, content);
   return file;
 }
@@ -128,7 +137,7 @@ export function prBodyPromptLines(body, file, { maxBytes = PR_BODY_MAX_BYTES } =
     "does not exist here).",
     ...trust,
     ...(body.truncated ? [
-      `It was cut to its first ${maxBytes} of ${body.bytes} bytes; anything past that point is`,
+      `It was cut to its first ${Buffer.byteLength(body.text)} of ${body.bytes} bytes; anything past that point is`,
       "unreviewed. Say so if acceptance criteria or provenance may be in the missing part.",
     ] : []),
   ]);

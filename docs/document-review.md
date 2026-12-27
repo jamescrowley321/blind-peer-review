@@ -229,6 +229,98 @@ reviewed for that job's token and checkout. Until it is, CI's Evidence and
 Existing Work see only the diff and report "cannot check" leads. That is
 follow-up work.
 
+## Claim verification (#237)
+
+Off by default. With `--verify-claims` (or `BPR_VERIFY_CLAIMS=true`, or
+`verifyClaims` in your user config for `dispatch.mjs`), a document review also
+checks the claims the change adds against the source context
+(`scripts/verify-claims.mjs`). It runs after the lenses, in documents or mixed
+mode only.
+
+```
+node scripts/run-local.mjs --mode documents --author-model claude-opus-5-5 \
+  --verify-claims --verify-model google/gemini-3.8-flash
+```
+
+1. **Split.** The added prose lines of each changed section are split into
+   statements, one per sentence. Code fences, front matter, headings, table rows
+   and questions are not statements. Markdown only: no table or PDF
+   extraction.
+2. **Classify.** Each statement is a *proposal* (a requirement, plan,
+   acceptance test, task item or opinion), a *factual* assertion, or a
+   *historical* claim (a past event, an approval, or a capability that already
+   exists). Cheap heuristics decide. The class is a hint, and a proposal never
+   proves that a system is live: "will support SSO" is a proposal, never a
+   capability. A past decision with an obligation in it ("it was decided in 2024
+   that every API must be versioned") is historical. When the local evidence
+   pipeline is installed, NLI may refine a weak factual statement to
+   historical. It can never take a statement out of checking.
+3. **Select and screen.** Only factual and historical claims are checked.
+   Each gets up to four candidate passages from the source-context bundle:
+   its followed documents (in paragraph chunks), its existing-work index
+   entries and its prior uses. Everything is read at the base commit, so
+   nothing the change adds can be its own evidence. Candidates are ranked by
+   shared words. When the local pipeline is installed, they are also retrieved
+   by `retrieve` and pre-screened by `nli`, and a claim whose every candidate
+   NLI calls neutral is *screened out*: it is counted, not sent. When it is not
+   installed, or it fails, the review prints its skip note and carries on with
+   the word ranking.
+4. **Verify.** Each claim goes to a verifier whose family differs from the
+   Evidence lens's model (the reviewer that raises claims; else Existing
+   Work's, else the first lens's) and from the author's, under `require`
+   whatever `--family-policy` says (`verifierFor` in
+   `scripts/verify-findings.mjs`). Candidates are `--verify-model`, else every
+   lens chain's models. The verifier runs without tools and sees the claim and
+   its candidate passages only, each in an untrusted fence. It answers
+   `SUPPORTED`, `CONTRADICTED` or `UNVERIFIABLE` with a quote. A SUPPORTED or
+   CONTRADICTED verdict whose quote is not in one of the passages it was given
+   (after NFKC and whitespace normalisation, 8 characters at least) is
+   `quote_mismatch` and counts as UNVERIFIABLE. A true quote from anywhere else
+   is still a mismatch, so the verifier cannot bring its own source.
+
+**Fail closed.**
+
+| Outcome | Effect |
+|---|---|
+| `CONTRADICTED` by a document the claim's own line links to | a MUST FIX `[CLAIM CONTRADICTED]` finding at the claim's line (the Evidence lens's rule: a claim and its own cited source disagree) |
+| `CONTRADICTED` on a line where the raising lens already reported a MUST FIX | MUST FIX |
+| any other `CONTRADICTED` | SHOULD FIX |
+| `SUPPORTED` | nothing. It never removes, downgrades or annotates a lens finding |
+| `UNVERIFIABLE`, `quote_mismatch`, verifier failed, `no_verifier`, `no_source`, `screened_out`, `over_budget` | nothing; counted in the report |
+
+Claim findings sit in their own **Claim Check** lane, which appears only when
+there is one. The pass reads the lens lanes and never writes to them, so
+nothing it verifies can turn a lens's BLOCK into a PASS.
+
+**Disagreements are reported, not resolved.** A reviewer finding on a claim's
+line that the verifier calls SUPPORTED, and a CONTRADICTED claim on whose line
+the completed reviewer raised nothing, are both listed in the report's
+**Claim verification** section. Neither changes a lens finding.
+
+**Budget.** At most `--claims-max N` claims (1 to 50, default 10;
+`BPR_CLAIMS_MAX`, `verifyClaimsMax`) are sent per review. Claims that cite a
+loaded document go first, then historical claims, then document order.
+`--all-claims` (`BPR_ALL_CLAIMS`, `verifyAllClaims`) sends every selected
+claim up to a hard cap of 200. The rest are `over_budget`.
+
+**Settings never come from the PR.** `run-local.mjs` reads flags and the
+environment only. `dispatch.mjs` also reads your user config, and ignores these
+keys in the repo's own `.blind-peer-review/config.json`, with a warning.
+
+**The report.** `review-summary.md` and `review-summary.json` get a **Claim
+verification** section: statements split (by class), selected, screened
+(and screened out), over budget and checked, overall and per source document,
+then the disagreements, the local-pipeline note and one row per claim. Every
+claim verifier attempt is in the attempt ledger as `claim_N`, so its cost is
+counted.
+
+**Not in CI yet.** Claim verification runs in the local runners
+(`run-local.mjs` and `dispatch.mjs`) only. It needs the source-context bundle,
+which CI does not build yet (see "Not in CI yet" above). It also needs a
+post-lens step that can call a second model with the job's key. Until both
+exist, CI's Evidence lens keeps its "cannot check" leads and checks no claim
+against a source. That is follow-up work.
+
 ## Per-repo configuration
 
 `.blind-peer-review/config.json` may carry a `documents` object. The local

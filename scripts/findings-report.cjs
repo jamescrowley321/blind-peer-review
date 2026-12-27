@@ -143,7 +143,72 @@ function renderVerification(v) {
   return lines;
 }
 
-function buildReport(entries, { verdict, context = "", ledger = null, independence = null, evidenceGaps: runnerGaps = [], verification = null } = {}) {
+// Claim verification (#237), as passed by a runner: allowlisted fields only.
+// Reasons are model text and claims are PR text: both go through display().
+const CLAIM_STATUSES = ["supported", "contradicted", "unverifiable", "quote_mismatch", "failed", "no_verifier", "no_source", "screened_out", "over_budget"];
+const CLAIM_COUNTS = [...CLAIM_STATUSES, "split", "selected", "screened", "checked", "disagreements"];
+const CLAIM_CLASS_NAMES = ["proposal", "factual", "historical"];
+const DISAGREEMENTS = ["reviewer_flagged_verifier_supported", "verifier_contradicted_reviewer_silent"];
+function claimsOf(c) {
+  if (!c || typeof c !== "object" || !c.counts || typeof c.counts !== "object") return null;
+  const n = (x) => (Number.isSafeInteger(x) && x >= 0 ? x : 0);
+  const id = (x) => (VERIFY_ID.test(String(x ?? "")) ? String(x) : null);
+  const s = (x, len) => (typeof x === "string" ? x.slice(0, len) : "");
+  return {
+    cap: n(c.cap), all: c.all === true, reviewer: id(c.reviewer),
+    counts: { ...Object.fromEntries(CLAIM_COUNTS.map((k) => [k, n(c.counts[k])])), classes: Object.fromEntries(CLAIM_CLASS_NAMES.map((k) => [k, n(c.counts.classes?.[k])])) },
+    perSource: (Array.isArray(c.perSource) ? c.perSource : []).slice(0, 200).map((p) => ({ source: s(p?.source, 500),
+      ...Object.fromEntries(["split", "selected", "screened", "screened_out", "over_budget", "checked"].map((k) => [k, n(p?.[k])])) })),
+    local: { used: c.local?.used === true, note: s(c.local?.note, 500) || null },
+    notes: (Array.isArray(c.notes) ? c.notes : []).slice(0, 20).map((x) => s(x, 500)),
+    disagreements: (Array.isArray(c.disagreements) ? c.disagreements : []).slice(0, 200).filter((d) => DISAGREEMENTS.includes(d?.kind)).map((d) => ({
+      kind: d.kind, location: s(d.location, 500), ...(id(d.reviewer) ? { reviewer: d.reviewer } : {}), ...(id(d.verifier) ? { verifier: d.verifier } : {}),
+      ...(SEVERITIES.includes(d.severity) ? { severity: d.severity } : {}) })),
+    records: (Array.isArray(c.records) ? c.records : []).slice(0, 500).map((r) => ({
+      location: s(r?.location, 500), class: CLAIM_CLASS_NAMES.includes(r?.class) ? r.class : "factual",
+      status: CLAIM_STATUSES.includes(r?.status) ? r.status : "failed",
+      ...(id(r?.verifier) ? { verifier: r.verifier } : {}),
+      ...(typeof r?.failure === "string" && /^[a-z_]{1,40}$/.test(r.failure) ? { failure: r.failure } : {}),
+      ...(SEVERITIES.includes(r?.severity) ? { severity: r.severity } : {}),
+      ...(typeof r?.passage === "string" ? { passage: r.passage.slice(0, 500) } : {}),
+      ...(typeof r?.reason === "string" ? { reason: r.reason.slice(0, 500) } : {}),
+    })),
+  };
+}
+
+function renderClaims(c) {
+  const one = (x, len) => display(x, len).replace(/\n/g, " ");
+  const k = c.counts;
+  const lines = ["## Claim verification", "",
+    `Statements added in the changed sections are classified as proposals (never checked), factual assertions or historical, approval and capability claims; the class is a hint. Factual and historical claims are checked against the source context read at the base commit, by a verifier from a different model family than the reviewer${c.reviewer ? ` (${display(c.reviewer, 200)})` : ""} and the author, using only the passages it was given. A verdict whose quote is not in one of those passages counts as unverifiable. A contradicted claim becomes a finding; nothing here removes or downgrades a lens finding.`, "",
+    `Split ${k.split} (proposal ${k.classes.proposal}, factual ${k.classes.factual}, historical ${k.classes.historical}); selected ${k.selected}; screened ${k.screened} (screened out ${k.screened_out}); over budget ${k.over_budget} (cap ${c.cap}${c.all ? ", --all-claims" : ""}); checked ${k.checked}: supported ${k.supported}, contradicted ${k.contradicted}, unverifiable ${k.unverifiable}, quote not in a passage ${k.quote_mismatch}, verifier failed ${k.failed}, no independent verifier ${k.no_verifier}, no source ${k.no_source}.`, ""];
+  if (c.perSource.length) {
+    lines.push("| Source | Split | Selected | Screened | Over budget | Checked |", "| --- | --- | --- | --- | --- | --- |");
+    for (const p of c.perSource) lines.push(`| ${one(p.source, 500)} | ${p.split} | ${p.selected} | ${p.screened} | ${p.over_budget} | ${p.checked} |`);
+    lines.push("");
+  }
+  if (k.disagreements) {
+    lines.push(`**The reviewer and the verifier disagree on ${k.disagreements} claim(s).** They are reported here and not resolved: no lens finding was changed.`, "");
+    for (const d of c.disagreements) lines.push(`- <code>${encodeCode(d.location)}</code>: ${d.kind === "reviewer_flagged_verifier_supported" ? `the reviewer reported a ${display(d.severity || "finding", 20)} here; the verifier found the claim supported` : "the verifier found the claim contradicted; the reviewer reported nothing here"}${d.verifier ? ` (verifier ${display(d.verifier, 200)})` : ""}`);
+    lines.push("");
+  }
+  if (c.local.note) lines.push(display(c.local.note, 500).replace(/\n/g, " "), "");
+  else if (c.local.used) lines.push("Candidate passages were pre-screened by the local evidence pipeline (advisory).", "");
+  for (const note of c.notes) lines.push(`Note: ${one(note, 500)}`);
+  if (c.notes.length) lines.push("");
+  const shown = c.records.filter((r) => r.status !== "over_budget");
+  if (shown.length) {
+    lines.push("| Location | Class | Status | Verifier | Passage | Reason |", "| --- | --- | --- | --- | --- | --- |");
+    for (const r of shown.slice(0, 200)) {
+      const status = r.severity ? `${r.status} → ${r.severity}` : r.status;
+      lines.push(`| <code>${encodeCode(r.location)}</code> | ${r.class} | ${display(status, 60)} | ${r.verifier ? display(r.verifier, 200) : "none"} | ${r.passage ? one(r.passage, 300) : ""} | ${r.reason ? one(r.reason, 500) : r.failure ? display(r.failure, 40) : ""} |`);
+    }
+    if (shown.length > 200) lines.push("", `${shown.length - 200} claim row(s) omitted from this bounded display.`);
+  }
+  return lines;
+}
+
+function buildReport(entries, { verdict, context = "", ledger = null, independence = null, evidenceGaps: runnerGaps = [], verification = null, claims = null } = {}) {
   const groups = new Map();
   const tooling = [], leads = [];
   // Gaps the runner itself knows of (an incomplete source-context bundle, #234),
@@ -188,6 +253,8 @@ function buildReport(entries, { verdict, context = "", ledger = null, independen
     // Model-family independence (#218): policy, author and coverage, display only.
     ...(independence ? { independence } : {}),
     ...(verificationOf(verification) ? { verification: verificationOf(verification) } : {}),
+    // Claim verification (#237): counts, per-source rows, disagreements, records.
+    ...(claimsOf(claims) ? { claims: claimsOf(claims) } : {}),
     groups: [...groups].sort(([a], [b]) => compare(a, b)).map(([location, issues]) => {
       const sorted = [...issues.values()].map((f) => ({ ...f, attributions: f.attributions.sort((a, b) => compare(a.lens, b.lens)) })).sort((a, b) =>
         SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || compare(a.detail, b.detail) || compare(a.recommendation, b.recommendation));
@@ -240,6 +307,7 @@ function renderReport(report) {
   if (report.ledger && report.ledger.length) lines.push(...renderLedger(report.ledger, { fallbacks: false }), "");
   if (report.independence) lines.push(...renderIndependence(report.independence), "");
   if (report.verification) lines.push(...renderVerification(report.verification), "");
+  if (report.claims) lines.push(...renderClaims(report.claims), "");
   let bytes = Buffer.byteLength(lines.join("\n"));
   let omitted = 0, omittedShared = 0, omittedGaps = 0, omittedLeads = 0;
   const fits = (block) => {
@@ -318,8 +386,8 @@ function citationLines(detail) {
   return lines.length ? [...lines, ""] : [];
 }
 
-function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null, evidenceGaps = [], verification = null } = {}) {
-  const report = buildReport(entries, { verdict, ledger, independence, evidenceGaps, verification, context: "Local review; original per-lens JSON is preserved beside this report." });
+function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null, evidenceGaps = [], verification = null, claims = null } = {}) {
+  const report = buildReport(entries, { verdict, ledger, independence, evidenceGaps, verification, claims, context: "Local review; original per-lens JSON is preserved beside this report." });
   writeOutput(path.join(outDir, "review-summary.json"), JSON.stringify(report, null, 2) + "\n");
   writeOutput(path.join(outDir, "review-summary.md"), renderReport(report));
 }

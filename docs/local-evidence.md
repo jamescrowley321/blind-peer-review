@@ -6,8 +6,10 @@ involved. It lives in [`local-evidence/`](../local-evidence/), a self-contained
 Python package managed with [uv](https://docs.astral.sh/uv/). Node talks to it
 through [`scripts/local-evidence.mjs`](../scripts/local-evidence.mjs).
 
-It is **optional**, and no review flow calls it yet: claim checking (#233 /
-#237) is where it will be wired in. When it is missing, the bridge returns
+It is **optional**. Claim verification (#237, `--verify-claims` in a document
+review; see [document-review.md](document-review.md#claim-verification-237))
+uses it, when installed, to retrieve and pre-screen candidate passages for each
+claim, and to refine a weak factual statement to historical. When it is missing, the bridge returns
 `{ available: false, reason }` and `skipNote()` gives the line a caller should
 print, for example *"Local evidence scoring skipped: local evidence package
 not installed …"*, so a caller can carry on instead of failing.

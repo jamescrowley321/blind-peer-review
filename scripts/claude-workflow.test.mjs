@@ -853,6 +853,14 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
     assert.match(systemPrompt, /Do not pass --add, --lens, --skip or --mode/);
     assert.match(systemPrompt, /begins with PASS, BLOCK or FAILED/);
     assert.match(systemPrompt, /a row for each of the eight code lenses/);
+    // The skill spells review-mode with --repo . (denied here) and its own
+    // argument order: the prompt must say its forms win over the skill's.
+    const skill = readFileSync(join(ROOT, "skills/check/SKILL.md"), "utf8");
+    assert.match(skill, /review-mode\.cjs[\s\S]{0,200}--repo \./, "the skill's review-mode spelling changed: re-check this override");
+    assert.ok(systemPrompt.includes("These replace the skill's own command lines for those scripts"),
+      "the skill's review-mode spelling is denied in CI, and the prompt does not override it");
+    assert.match(systemPrompt, /Never cd or pushd/);
+    assert.match(systemPrompt, /If review-mode\.cjs exits non-zero, do not stop: run that staged set/);
   });
 
   test("the commands the skill runs are not denied", () => {
@@ -905,6 +913,12 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `GIT_DIR=${O}/x git diff --no-index a b`, `git --git-dir=${O}/x diff`, `git --work-tree=/tmp diff`,
       `GIT_CONFIG_COUNT=9 GIT_CONFIG_KEY_8=diff.external GIT_CONFIG_VALUE_8=/tmp/x git diff`, `git -c diff.external=/tmp/x diff`,
       `git diff --no-index /tmp/a /tmp/b`,
+      // GIT_EXTERNAL_DIFF runs through a shell on plain git diff; and a cd
+      // anywhere would move source-context's relative --out
+      `GIT_EXTERNAL_DIFF='sh .blind-peer-review/out/p' git diff HEAD~1`, `GIT_PAGER=/tmp/x git log`,
+      `GIT_EXEC_PATH=/tmp git fetch origin`, `export GIT_EXTERNAL_DIFF=/tmp/x`, `env GIT_SSH_COMMAND=/tmp/x git fetch`,
+      `cd /tmp`, `cd /tmp && node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out .blind-peer-review/out/source-context.md --base ${SHA}`,
+      `pushd /tmp`, `true; cd /tmp`,
       // node's own code loading, disguised as a granted helper call
       `node --import ${O}/x.mjs ${S}/scope-diff.mjs --base ${SHA}`,
       `node -r ${O}/x.cjs ${S}/scope-diff.mjs --base ${SHA}`,

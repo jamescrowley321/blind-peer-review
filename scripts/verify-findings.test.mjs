@@ -177,6 +177,11 @@ describe("parseVerdict", () => {
       assert.equal(r.claimed, v);
       assert.equal(r.status, "quote_mismatch");
     }
+    // A REFUTED quote from removed lines only refutes code that is gone (review of #266).
+    const gone = parseVerdict(verdict("REFUTED", "return a + b;"), e);
+    assert.equal(gone.status, "quote_mismatch");
+    // A CONFIRMED may quote the removed code (a finding about what was deleted).
+    assert.equal(parseVerdict(verdict("CONFIRMED", "return a + b;"), e).status, "confirmed");
     // A quote of the finding's own text is not a quote of the source.
     assert.equal(parseVerdict(verdict("REFUTED", "add subtracts its arguments."), e).verdict, "UNVERIFIABLE");
   });
@@ -332,6 +337,21 @@ describe("verifyFindings", () => {
     assert.equal(both.records[0].severity, "MUST FIX", "MUST FIX first");
   });
 
+  test("a MUST FIX carried from a failed attempt into a completed lane is never verified (review of #266)", async () => {
+    const s = stub(verdict("REFUTED"));
+    // The final review's own finding first; the carried one after it (lensOutcome's order).
+    const r = await run([lane([must({ detail: "own" }), must({ detail: "carried" })], { ownFindings: 1 })], s.call, { refuted: "downgrade" });
+    assert.equal(s.calls.length, 1);
+    assert.match(s.calls[0].prompt, /detail: own/);
+    assert.deepEqual(r.records.map((x) => x.status), ["refuted", "carried"]);
+    assert.equal(r.lanes[0].findings[1].severity, "MUST FIX");
+    assert.equal(laneState(r.lanes[0]), "BLOCK");
+    // A lane whose own review had no findings: nothing is verified, the carried BLOCK stands.
+    const only = await run([lane([must()], { ownFindings: 0 })], stub(verdict("REFUTED")).call, { refuted: "downgrade" });
+    assert.equal(only.records[0].status, "carried");
+    assert.equal(laneState(only.lanes[0]), "BLOCK");
+  });
+
   test("a finding with no readable source is not sent and stays as it is", async () => {
     const s = stub(verdict("REFUTED"));
     const r = await run([lane([must({ location: "PR description" })])], s.call, { refuted: "downgrade" });
@@ -394,12 +414,16 @@ const input = readFileSync(0, "utf8");
 const argv = process.argv.slice(2);
 const model = argv[argv.indexOf("--model") + 1];
 const verifier = input.includes("SECOND-MODEL VERIFIER");
-appendFileSync(process.env.STUB_LOG, (verifier ? "verify " : "review ") + model + "\\n");
+appendFileSync(process.env.STUB_LOG, (verifier ? "verify " : "review ") + model + (verifier && !argv.includes("--no-tools") ? " WITH-TOOLS" : "") + "\\n");
 if (verifier) {
   if (process.env.STUB_VERDICT === "crash") process.exit(3);
   process.stdout.write(process.env.STUB_VERDICT);
+} else if (model === process.env.STUB_INVALID_MODEL) {
+  // Not a valid review (wrong lens name), but its MUST FIX is carried forward.
+  process.stdout.write(JSON.stringify({ lens: "Wrong", summary: "s", findings: [${JSON.stringify(must())}] }));
 } else {
-  process.stdout.write(JSON.stringify({ lens: "Security Review", summary: "s", findings: [${JSON.stringify(must())}] }));
+  const findings = model === process.env.STUB_PASS_MODEL ? [] : [${JSON.stringify(must())}];
+  process.stdout.write(JSON.stringify({ lens: "Security Review", summary: "s", findings }));
 }
 `);
   chmodSync(bin, 0o755);
@@ -437,7 +461,7 @@ describe("run-local.mjs --verify-blockers", () => {
   test("CONFIRMED: an independent verifier runs, the run still blocks", (t) => {
     const r = runLocal(t, { args: ON, env: { STUB_VERDICT: verdict("CONFIRMED") } });
     assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.deepEqual(r.calls, ["review z-ai/glm-5.2", "verify google/gemini-3.8-flash"]);
+    assert.deepEqual(r.calls, ["review z-ai/glm-5.2", "verify google/gemini-3.8-flash"], "the verifier runs with --no-tools");
     assert.equal(r.report.verification.counts.confirmed, 1);
     assert.match(r.md, /## Second-model verification/);
     assert.match(r.stdout, /verification: 1 confirmed/);
@@ -457,6 +481,15 @@ describe("run-local.mjs --verify-blockers", () => {
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stderr, /DOWNGRADED 1 MUST FIX to SHOULD FIX/);
     assert.match(r.md, /DOWNGRADED 1 MUST FIX/);
+  });
+
+  test("a MUST FIX carried into a completed chain is not verified, even with downgrade (review of #266)", (t) => {
+    const r = runLocal(t, { args: ["--model", "z-ai/glm-5.2, google/gemini-3.8-flash", "--verify-blockers", "--verify-model", "deepseek/deepseek-v4-flash", "--verify-refuted", "downgrade"],
+      env: { STUB_VERDICT: verdict("REFUTED"), STUB_INVALID_MODEL: "z-ai/glm-5.2", STUB_PASS_MODEL: "google/gemini-3.8-flash" } });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.deepEqual(r.calls, ["review z-ai/glm-5.2", "review google/gemini-3.8-flash"]);
+    assert.equal(r.report.verification.counts.carried, 1);
+    assert.match(r.stdout, /BLOCK {2}Security Review/);
   });
 
   test("a verifier crash leaves the BLOCK", (t) => {
@@ -511,5 +544,14 @@ describe("dispatch.mjs --verify-blockers", () => {
     const r = dispatch(t, ["--verify-blockers", "--verify-model", "google/gemini-3.8-flash"], { STUB_VERDICT: verdict("CONFIRMED") });
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.equal(r.report.verification.counts.confirmed, 1);
+    assert.ok(!r.calls.some((c) => c.includes("WITH-TOOLS")), "the verifier runs with --no-tools");
+  });
+
+  test("a MUST FIX carried into a completed chain is not verified (review of #266)", (t) => {
+    const r = dispatch(t, ["--model", "z-ai/glm-5.2,google/gemini-3.8-flash", "--verify-blockers", "--verify-model", "deepseek/deepseek-v4-flash", "--verify-refuted", "downgrade"],
+      { STUB_VERDICT: verdict("REFUTED"), STUB_INVALID_MODEL: "z-ai/glm-5.2", STUB_PASS_MODEL: "google/gemini-3.8-flash" });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.deepEqual(r.calls, ["review z-ai/glm-5.2", "review google/gemini-3.8-flash"]);
+    assert.equal(r.report.verification.counts.carried, 1);
   });
 });

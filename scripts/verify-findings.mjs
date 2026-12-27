@@ -10,7 +10,9 @@
 //
 // with a reason and an exact quote from the source it was given. A CONFIRMED
 // or REFUTED verdict whose quote is not in that source (after Unicode NFKC and
-// whitespace normalisation) is read as UNVERIFIABLE. The verifier returns one
+// whitespace normalisation) is read as UNVERIFIABLE. A REFUTED quote must come
+// from the code as it now stands (the hunk's new side or the head file; the
+// old side only for a deleted file): removed code cannot refute a finding. The verifier returns one
 // verdict object: it cannot add findings, change a severity or review anything
 // else.
 //
@@ -36,8 +38,11 @@
 // verifier, so the finding stays as it is (status no_verifier).
 //
 // Scope and budget. MUST FIX only by default (scope must,should adds SHOULD
-// FIX; NITPICK never). Only lanes whose review completed are verified: a MUST
-// FIX carried from a failed attempt stays as it is. At most maxFindings
+// FIX; NITPICK never). Only lanes whose review completed are verified, and
+// only the final review's own findings (lane.ownFindings, from lensOutcome's
+// `own`): a MUST FIX carried from a failed attempt (#239), in a lane that
+// completed or not, stays as it is (status carried), because the model that
+// raised it is not the lane's model. At most maxFindings
 // (default 5) findings per review are verified, MUST FIX first; the rest are
 // counted as over_budget and reported.
 //
@@ -54,7 +59,7 @@
 //
 //   resolveVerifySettings({flags, env, userConfig})  -> settings
 //   verifierFor({chain, author, reviewerModel})      -> applyFamilyPolicy result
-//   evidenceFor({diff, location, readHead})          -> {path, line, hunk, head, sources} | null
+//   evidenceFor({diff, location, readHead})          -> {path, line, hunk, head, sources, current} | null
 //   buildVerifierPrompt({finding, lens, evidence})   -> string
 //   parseVerdict(text, evidence)                     -> {ok, verdict, status, reason, quote, claimed?}
 //   applyVerdict(finding, record, {refuted})         -> finding
@@ -78,7 +83,7 @@ const { addFamilies, applyFamilyPolicy } = require("./model-family.cjs");
 const { FAILURE_CLASSES } = require("./reviewer-failure.cjs");
 
 export const VERDICTS = Object.freeze(["CONFIRMED", "REFUTED", "UNVERIFIABLE"]);
-export const STATUSES = Object.freeze(["confirmed", "refuted", "unverifiable", "quote_mismatch", "failed", "no_verifier", "no_source", "over_budget"]);
+export const STATUSES = Object.freeze(["confirmed", "refuted", "unverifiable", "quote_mismatch", "failed", "no_verifier", "no_source", "over_budget", "carried"]);
 export const REFUTED_POLICIES = Object.freeze(["keep", "downgrade"]);
 export const DEFAULT_MAX_FINDINGS = 5;
 export const MAX_FINDINGS_CEILING = 50;
@@ -264,6 +269,8 @@ export function evidenceFor({ diff, location, readHead = () => null, root } = {}
   if (!path) return null;
   const { line } = cited;
   const sources = [];
+  // The code as it stands after the change: what a REFUTED quote must come from.
+  const current = [];
   let hunk = null;
   const hunks = files.get(path) || [];
   const onNew = (h) => {
@@ -275,8 +282,10 @@ export function evidenceFor({ diff, location, readHead = () => null, root } = {}
     const at = Math.max(0, found.lines.findIndex((l) => (found.deleted ? l.oldNo : l.newNo) >= line));
     const window = found.lines.slice(Math.max(0, at - HUNK_WINDOW), at + HUNK_WINDOW + 1);
     hunk = [found.header, ...window.map((l) => `${l.kind}${l.text}`)].join("\n");
-    sources.push(window.filter((l) => l.kind !== "-").map((l) => l.text).join("\n"));
-    sources.push(window.filter((l) => l.kind !== "+").map((l) => l.text).join("\n"));
+    const newSide = window.filter((l) => l.kind !== "-").map((l) => l.text).join("\n");
+    const oldSide = window.filter((l) => l.kind !== "+").map((l) => l.text).join("\n");
+    sources.push(newSide, oldSide);
+    current.push(found.deleted ? oldSide : newSide);
   }
   let head = null;
   const text = safeRead(readHead, path);
@@ -288,10 +297,11 @@ export function evidenceFor({ diff, location, readHead = () => null, root } = {}
       const slice = lines.slice(from - 1, to);
       head = slice.map((l, i) => `${String(from + i).padStart(5)} | ${l}`).join("\n");
       sources.push(slice.join("\n"));
+      current.push(slice.join("\n"));
     }
   }
   if (!hunk && !head) return null;
-  return { path, line, hunk, head, sources: sources.filter((s) => s.trim()) };
+  return { path, line, hunk, head, sources: sources.filter((s) => s.trim()), current: current.filter((s) => s.trim()) };
 }
 
 function safeRead(readHead, p) {
@@ -374,7 +384,9 @@ export function parseVerdict(text, evidence) {
   if (typeof v.quote !== "string") return { ok: false, class: "invalid_output", why: "quote must be a string" };
   const reason = oneLine(v.reason, MAX_REASON);
   const quote = v.quote.slice(0, MAX_QUOTE);
-  if (v.verdict !== "UNVERIFIABLE" && !quoteMatches(v.quote, evidence?.sources || [])) {
+  // A REFUTED quote from removed lines only would refute code that is gone.
+  const from = v.verdict === "REFUTED" ? evidence?.current || [] : evidence?.sources || [];
+  if (v.verdict !== "UNVERIFIABLE" && !quoteMatches(v.quote, from)) {
     return { ok: true, verdict: "UNVERIFIABLE", claimed: v.verdict, status: "quote_mismatch", reason, quote };
   }
   return { ok: true, verdict: v.verdict, status: v.verdict.toLowerCase(), reason, quote };
@@ -406,7 +418,9 @@ export function laneState({ completed, findings }) {
 /**
  * Verify the eligible findings of every completed lane.
  * @param {object} o
- * @param {Array<{key, name, model, reviewer?, completed, findings}>} o.lanes
+ * @param {Array<{key, name, model, reviewer?, completed, findings, ownFindings?}>} o.lanes
+ *   ownFindings: how many leading findings are the final review's own (lensOutcome's
+ *   `own`); the rest are carried and never verified. Omitted: every finding is own.
  * @param {string} o.diff                 the diff under review
  * @param {(path) => string|null} [o.readHead]  the head file reader
  * @param {object} o.author               resolveAuthor's result
@@ -422,7 +436,8 @@ export async function verifyFindings({ lanes, diff, readHead, root, author, chai
   for (const sev of severities) {
     for (const [li, lane] of (lanes || []).entries()) {
       if (!lane.completed) continue;
-      for (const [fi, f] of (lane.findings || []).entries()) if (f && f.severity === sev) queue.push({ li, fi, lane, finding: f });
+      const own = Number.isSafeInteger(lane.ownFindings) ? lane.ownFindings : (lane.findings || []).length;
+      for (const [fi, f] of (lane.findings || []).entries()) if (f && f.severity === sev) queue.push({ li, fi, lane, finding: f, carried: fi >= own });
     }
   }
   const records = [];
@@ -431,6 +446,8 @@ export async function verifyFindings({ lanes, diff, readHead, root, author, chai
   for (const item of queue) {
     const base = { lens: item.lane.name, lensKey: item.lane.key, location: item.finding.location, severity: item.finding.severity, reviewer: item.lane.model ?? null };
     const rec = await (async () => {
+      // Raised by an earlier, failed attempt's model, not the lane's: left as it is.
+      if (item.carried) return { ...base, status: "carried" };
       if (used >= settings.maxFindings) return { ...base, status: "over_budget" };
       if (stopped) return { ...base, status: "failed", class: stopped };
       const evidence = evidenceFor({ diff, location: item.finding.location, readHead, root });
@@ -500,6 +517,7 @@ export async function verifyFindings({ lanes, diff, readHead, root, author, chai
 const LABELS = Object.freeze({
   confirmed: "confirmed", refuted: "refuted (disputed)", unverifiable: "unverifiable", quote_mismatch: "quote not in the source (read as unverifiable)",
   failed: "verifier failed", no_verifier: "no independent verifier", no_source: "no readable source",
+  carried: "carried from a failed attempt (not verified)",
 });
 
 /** Plain lines for a runner's terminal. Model text is cut to one line. */

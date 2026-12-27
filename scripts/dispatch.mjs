@@ -268,13 +268,16 @@ export const PI_ISOLATION_ARGS = Object.freeze([
  * where the attempt ledger reads served model and cost, #213). Every other
  * isolation flag is unchanged.
  */
-export function piIsolationArgs(sessionDir) {
-  if (!sessionDir) return [...PI_ISOLATION_ARGS];
-  return PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f]));
+export function piIsolationArgs(sessionDir, { noTools = false } = {}) {
+  const args = sessionDir ? PI_ISOLATION_ARGS.flatMap((f) => (f === "--no-session" ? ["--session-dir", sessionDir] : [f])) : [...PI_ISOLATION_ARGS];
+  // A second-model verifier (#220) is given its source in the prompt and
+  // needs no tool at all: --no-tools in place of the read-only allowlist.
+  if (noTools) args.splice(args.indexOf("--tools"), 2, "--no-tools");
+  return args;
 }
 
 /** The argv for one lens. The prompt always goes on stdin, never the command line. */
-export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir }) {
+export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg, sessionDir, noTools = false }) {
   if (reviewer === "codex") {
     return ["codex", [
       "exec",
@@ -293,7 +296,7 @@ export function reviewerArgv({ reviewer, model, command }, { schemaPath, lastMsg
     // removes) pi persists the
     // session there, which is where the attempt ledger reads the served model
     // and cost (#213); without one, nothing is persisted.
-    return ["pi", ["-p", ...piIsolationArgs(sessionDir), ...(model ? ["--model", model] : [])]];
+    return ["pi", ["-p", ...piIsolationArgs(sessionDir, { noTools }), ...(model ? ["--model", model] : [])]];
   }
   if (reviewer === "command") return [command[0], command.slice(1)];
   throw new Error(`reviewer ${JSON.stringify(reviewer)} is not dispatched`);
@@ -712,7 +715,7 @@ async function reviewLens(key, signal) {
 function chainResult(key, r) {
   const o = lensOutcome(r, (v) => v.result.findings);
   const carried = o.carried.length ? { carriedFrom: [...new Set(o.carried.map((c) => c.attempt))] } : {};
-  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried, model: r.model };
+  if (r.ok) return { ...r.value, result: { ...r.value.result, findings: o.findings }, ...carried, model: r.model, ownFindings: o.own };
   if (o.state === "BLOCK") {
     return { key, ok: true, ...carried, incomplete: r.class, leads: r.last?.value?.leads || [],
       result: { lens: byKey.get(key).name, summary: `MUST FIX carried from a failed attempt; the chain did not complete (${r.class}).`, findings: o.findings } };
@@ -760,7 +763,7 @@ async function verifyOnce(model, input, meta) {
   if (reviewer.reviewer === "pi") sessionDir = privateSessionDir(repo);
   if (sessionDir) { const dir = sessionDir; dropSession = reaper.cleanup(() => removeSessionDir(dir)); }
   try {
-    const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath: join(privateOut, "verdict.schema.json"), lastMsg, sessionDir });
+    const [bin, args] = reviewerArgv({ ...reviewer, model }, { schemaPath: join(privateOut, "verdict.schema.json"), lastMsg, sessionDir, noTools: true });
     let stdout;
     try {
       started = performance.now();
@@ -809,7 +812,9 @@ if (verify.enabled) {
     return { ...r, meta: m };
   };
   const lanes = results.map((r) => ({ key: r.key, name: byKey.get(r.key).name, model: r.model ?? null, reviewer: reviewer.reviewer,
-    completed: Boolean(r.ok) && !r.incomplete && !reviewError(r.result), findings: r.ok && Array.isArray(r.result?.findings) ? r.result.findings : [] }));
+    completed: Boolean(r.ok) && !r.incomplete && !reviewError(r.result), findings: r.ok && Array.isArray(r.result?.findings) ? r.result.findings : [],
+    // Findings past the final review's own are carried from a failed attempt (#239): never verified.
+    ownFindings: Number.isSafeInteger(r.ownFindings) ? r.ownFindings : 0 }));
   try {
     verification = await verifyFindings({ lanes, diff: readFileSync(diffPath, "utf8"), readHead: repoHeadReader(repo), root: repo, author,
       chain: verifyChain, settings: verify, call, maxAttempts, onAttempt: (a) => verifyAttempts.push(a) });

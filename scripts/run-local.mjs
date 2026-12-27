@@ -397,7 +397,7 @@ const piEnv = sandbox.env(process.env);
 // contract as the spawnSync call it replaces: the prompt on stdin, stdout and
 // stderr collected (64 MiB cap each), `error` set if pi could not be run.
 const MAX_BUFFER = 64 * 1024 * 1024;
-function runPi(input, model, sessionDir) {
+function runPi(input, model, sessionDir, { noTools = false } = {}) {
   return new Promise((resolvePi) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolvePi(r); } };
@@ -410,7 +410,7 @@ function runPi(input, model, sessionDir) {
     // reads the patch and source files, so the read tools stay.
     // detached: its own process group, so the reaper reaches pi's own
     // subprocesses too. A terminal's Ctrl-C is forwarded by the reaper.
-    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...piIsolationArgs(sessionDir)], {
+    const child = spawn(PI_BIN, ["--provider", PROVIDER, "--model", model, "--thinking", THINKING, ...piIsolationArgs(sessionDir, { noTools })], {
       cwd: repo, env: piEnv, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
     });
     reaper.track(child);
@@ -587,7 +587,7 @@ function lensVerdict(key, name, r, log) {
     ? `${o.carried.length} MUST FIX carried from attempt ${[...new Set(o.carried.map((c) => c.attempt))].join(", ")}` : "";
   if (r.ok) {
     log(`  → ${join(OUT, `${key}.json`)} (${o.must} MUST FIX${r.attempts.length > 1 ? `, from ${r.model} on attempt ${r.attempts.length}` : ""}${carriedNote ? `; ${carriedNote}` : ""})`);
-    return { key, name, state: o.state, must: o.must, findings: o.findings };
+    return { key, name, state: o.state, must: o.must, findings: o.findings, ownFindings: o.own };
   }
   if (r.cancelled) log(`  ! run cancelled: no further attempts`);
   else if (r.exhausted && r.attempts.length > 1) log(`  ! no valid review after ${r.attempts.length} attempt(s)${o.state === "BLOCK" ? "" : " — lens FAILED"}`);
@@ -656,7 +656,8 @@ if (verify.enabled) {
     let res, session = "", meta;
     try {
       const started = performance.now();
-      res = await runPi(prompt, model, sessionDir);
+      // No tools: the verifier's source is in its prompt (#220).
+      res = await runPi(prompt, model, sessionDir, { noTools: true });
       const elapsedMs = performance.now() - started;
       try { session = sessionDir ? readPiSessionDir(sessionDir)?.text ?? "" : ""; } catch { session = ""; }
       let usage;
@@ -680,7 +681,9 @@ if (verify.enabled) {
     return { ok: true, text: res.stdout || "", meta };
   };
   const lanes = verdicts.map((v) => ({ key: v.key, name: v.name, model: v.model ?? null,
-    completed: Boolean(v.completed) && v.state !== "FAILED", findings: v.findings || [] }));
+    completed: Boolean(v.completed) && v.state !== "FAILED", findings: v.findings || [],
+    // Findings past the final review's own are carried from a failed attempt (#239): never verified.
+    ownFindings: Number.isSafeInteger(v.ownFindings) ? v.ownFindings : 0 }));
   try {
     verification = await verifyFindings({ lanes, diff, readHead: repoHeadReader(repo), root: repo, author, chain: verifyChain,
       settings: verify, call, maxAttempts, onAttempt: (a) => verifyAttempts.push(a) });

@@ -103,7 +103,7 @@ function failureOf(entry) {
 
 // Second-model verification (#220), as passed by a runner: allowlisted fields
 // only. Reason text is model output, rendered through display() like a finding.
-const VERIFY_STATUSES = ["confirmed", "refuted", "unverifiable", "quote_mismatch", "failed", "no_verifier", "no_source", "over_budget"];
+const VERIFY_STATUSES = ["confirmed", "refuted", "unverifiable", "quote_mismatch", "failed", "no_verifier", "no_source", "over_budget", "carried"];
 const VERIFY_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}$/;
 function verificationOf(v) {
   if (!v || typeof v !== "object" || !Array.isArray(v.records)) return null;
@@ -129,7 +129,7 @@ function renderVerification(v) {
   const c = v.counts;
   const lines = ["## Second-model verification", "",
     `Findings checked by a verifier from another model family than the author's and the raising reviewer's (${v.severities.join(", ") || "MUST FIX"}; at most ${v.maxFindings} per review; REFUTED findings ${v.refuted === "downgrade" ? "downgraded to SHOULD FIX" : "kept as reported"}). A verdict whose quote is not in the source shown to the verifier counts as unverifiable. Only a REFUTED verdict changes a finding, and only by the note on it unless the downgrade option is on.`, "",
-    `Confirmed ${c.confirmed}, refuted ${c.refuted}, unverifiable ${c.unverifiable}, quote not in the source ${c.quote_mismatch}, verifier failed ${c.failed}, no independent verifier ${c.no_verifier}, no readable source ${c.no_source}, over the budget ${c.over_budget}.`, ""];
+    `Confirmed ${c.confirmed}, refuted ${c.refuted}, unverifiable ${c.unverifiable}, quote not in the source ${c.quote_mismatch}, verifier failed ${c.failed}, no independent verifier ${c.no_verifier}, no readable source ${c.no_source}, over the budget ${c.over_budget}, carried from a failed attempt ${c.carried}.`, ""];
   if (c.disagreements) lines.push(`**The reviewer and the verifier disagree on ${c.disagreements} finding(s).** They are kept as reported and marked disputed; this review does not resolve the disagreement.`, "");
   if (v.downgraded) lines.push(`**DOWNGRADED ${v.downgraded} MUST FIX to SHOULD FIX on the verifier's say-so (verify_refuted = downgrade).**`, "");
   if (v.records.length) {

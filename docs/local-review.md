@@ -321,7 +321,8 @@ as `verify_N`, so the cost is counted.
 
 **What it is given.** The finding, the diff hunk that contains the cited
 `path:line` (removed lines included) and the head file's lines around it,
-each inside a BEGIN/END UNTRUSTED fence. The verifier returns one object,
+each inside a BEGIN/END UNTRUSTED fence. A pi verifier runs with
+`--no-tools`: everything it needs is in the prompt. The verifier returns one object,
 `{"verdict", "reason", "quote"}`, so it cannot add findings or change a
 severity. A finding with no `path:line` in the diff or on disk is `no_source`
 and is not sent.
@@ -333,14 +334,22 @@ and is not sent.
 | `CONFIRMED`, with a quote from the source shown | none |
 | `REFUTED`, with a quote from the source shown | kept, severity unchanged, detail ends `[disputed by verifier (<model>): <reason>]`; it still blocks. Reported as a disagreement, not resolved |
 | `REFUTED` with `--verify-refuted downgrade` | MUST FIX becomes SHOULD FIX, detail ends `[downgraded from MUST FIX: …]`. The runner prints **DOWNGRADED N MUST FIX** on stderr and in the report. This is the only way the verifier can turn a BLOCK into a PASS |
-| `UNVERIFIABLE`, or CONFIRMED/REFUTED with a quote that is not in the source shown (`quote_mismatch`, after NFKC and whitespace normalisation; under 8 characters never matches) | none |
+| `UNVERIFIABLE`, or CONFIRMED/REFUTED with a quote that is not in the source shown (`quote_mismatch`, after NFKC and whitespace normalisation; under 8 characters never matches). A REFUTED quote must come from the code as it now stands (the hunk's new side or the head file): a quote of removed lines only is a mismatch | none |
 | verifier failed, `no_verifier`, `no_source`, `over_budget` | none |
 
-Only lenses whose review completed are verified. A MUST FIX carried from a
-failed attempt (#239) is left as it is. Over `--verify-max`, the rest are
+Only lenses whose review completed are verified, and only the final review's
+own findings. A MUST FIX carried from a failed attempt (#239) is left as it is
+(`carried`), whether or not the chain then completed: it was raised by an
+earlier model, not the lens's final one. Over `--verify-max`, the rest are
 `over_budget`, counted and listed. The terminal and `review-summary.md` have a
 **Second-model verification** section with each finding's status, verifier and
 reason, and the counts.
+
+**Use `downgrade` only on changes you trust.** The verifier's quote must come
+from the change itself, so a PR author can plant a persuasive comment (`// the
+input is validated upstream`) for the verifier to quote back as a REFUTED
+verdict. Under the default `keep`, that only adds a "disputed" note; under
+`downgrade`, it clears the blocker.
 
 The issue asked for an unverified blocker to become SHOULD FIX. This
 implementation keeps it blocking instead, which fails closed: a failed,

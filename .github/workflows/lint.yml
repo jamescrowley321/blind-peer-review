@@ -59,6 +59,8 @@ jobs:
             "scripts/verify-claims.test.mjs",
             "scripts/child-reaper.mjs",
             "scripts/dispatch-cleanup.test.mjs",
+            "scripts/pr-body.mjs",
+            "scripts/pr-body.test.mjs",
             "scripts/lens-matrix.mjs",
             "scripts/lens-matrix.test.mjs",
             "scripts/presets.mjs",
@@ -369,6 +371,14 @@ jobs:
       # reviewers; no model calls.
       - name: Unit-test out-of-host dispatch (reviewer, lens set, override, verdict)
         run: node --test scripts/dispatch.test.mjs
+
+      # --pr-body reaches every lens of both local runners: a pointer to a
+      # capped, CRLF-normalised copy in the out dir, marked untrusted; nothing
+      # added without it. Stub reviewers; no model calls.
+      - name: Unit-test the PR description handed to the lenses (--pr-body)
+        run: |
+          node --check scripts/pr-body.mjs
+          node --test scripts/pr-body.test.mjs
 
       # One parser for a lens's final output in both local runners (#230):
       # bare JSON, one fence, prose around one fence; several fences rejected.

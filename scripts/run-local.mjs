@@ -17,7 +17,7 @@
 //   MODEL="z-ai/glm-5.2, google/gemini-3.8-flash" node scripts/run-local.mjs   # a fallback chain
 //   node scripts/run-local.mjs --max-attempts 2     # or BPR_MAX_ATTEMPTS; at most 2 models per lens (default 3)
 //   node scripts/run-local.mjs --mode documents    # or code; default auto (docs/document-review.md)
-//   node scripts/run-local.mjs --pr-body body.md   # the PR description, for document-mode source context
+//   node scripts/run-local.mjs --pr-body body.md   # the PR/task description: every lens reads it (ACs, provenance)
 //   node scripts/run-local.mjs --family-policy require   # or BPR_FAMILY_POLICY: off | warn (default) | require
 //   node scripts/run-local.mjs --author-model claude-opus-5-5   # or BPR_AUTHOR_MODEL; `human`, or model ids
 //   node scripts/run-local.mjs --verify-blockers   # or BPR_VERIFY_BLOCKERS=true; a second model checks each MUST FIX
@@ -61,6 +61,14 @@
 // existing-work index and prior uses, read from the merge base only, with the
 // base commit's `documents` config. It is written to
 // .blind-peer-review/out/source-context.md as well.
+//
+// --pr-body <file>: the PR or task description. Every lens's prompt points at
+// a copy, .blind-peer-review/out/pr-body.md (CRLF to LF, at most 64 KiB,
+// marked when cut), as untrusted data, so the Acceptance lens has criteria and
+// the Policy lens sees the provenance section; an empty file is reported to
+// the lenses as an empty description (scripts/pr-body.mjs). Its links also
+// feed the source context. Without it, no prompt changes and a stale copy is
+// removed.
 //
 // Lenses run in parallel through one pool of model-call slots: at most N pi
 // processes at once, N from --slots, else BPR_SLOTS, else 3. The pool size is
@@ -115,6 +123,7 @@ const { applyFamilyPolicy, commitMessages, scanProvenance, coverage, describeAut
 import { laneState, repoHeadReader, resolveVerifySettings, verificationLines, verifyFindings } from "./verify-findings.mjs";
 import { CLAIM_LANE, claimLines, resolveClaimSettings, verifyClaims } from "./verify-claims.mjs";
 import { nli as localNli, retrieve as localRetrieve } from "./local-evidence.mjs";
+import { prBodyPromptLines, readPrBody, writePrBodyCopy } from "./pr-body.mjs";
 import ledgerTools from "./attempt-ledger.cjs";
 const { createLedger, fallbackLabel, ledgerLines, outcomeFromPiSession, readPiSessionDir, usageFromPiSession, privateSessionDir, removeSessionDir } = ledgerTools;
 
@@ -173,7 +182,7 @@ const verifyFlags = { enabled: null, scope: null, max: null, refuted: null, mode
 // Claim verification (#237): null means not given.
 const claimFlags = { enabled: null, max: null, all: null };
 let modeFlag; // --mode: auto (default) | code | documents
-let prBodyPath = null; // --pr-body: the PR description, for source context
+let prBodyPath = null; // --pr-body: the PR description, for every lens and the source context
 // Raw reviewer output is printed to this terminal only, never into a report.
 let privateDiagnostics = false;
 const diagnose = (name, text) => { if (privateDiagnostics && text) console.error(`[private diagnostics: ${name}]\n${text}`); };
@@ -329,9 +338,16 @@ if (familySettings.policy !== "off") console.log(`Model independence: ${familySe
 // and no preamble, so a code review is unchanged; mixed adds the document
 // lenses and leaves every code lens's prompt as it was. The documents config
 // comes from the merge base, never from the branch under review.
-let plan, sourceContext = null;
+let plan, sourceContext = null, prBodyLines = [];
 try {
-  const prBody = prBodyPath === null ? "" : readFileSync(prBodyPath, "utf8");
+  // Every lens's prompt points at a capped, normalised copy in the out dir
+  // (scripts/pr-body.mjs); the source context gets the file as read, as before.
+  const body = readPrBody(prBodyPath);
+  const bodyCopy = writePrBodyCopy(OUT, body);
+  prBodyLines = prBodyPromptLines(body, bodyCopy);
+  if (body?.empty) console.error("warning: --pr-body: the file is empty; the lenses are told there is no description");
+  if (body?.truncated) console.error(`warning: --pr-body: the description is ${body.bytes} bytes; the lenses get the first ${Buffer.byteLength(body.text)}`);
+  const prBody = body === null ? "" : body.raw;
   const cfg = baseDocumentsConfig({ repo, mergeBase, manifest, modeFlag });
   if (cfg.warning) console.error(`warning: ${cfg.warning}`);
   sourceContext = sourceContextProvider({ repo, mergeBase: cfg.commit ?? mergeBase, diff, prBody, outDir: OUT });
@@ -508,6 +524,7 @@ async function reviewLens(key, log, signal) {
     `\`${patch}\` (a \`git diff\`). Read that file instead of calling any GitHub tool.`,
     "Read surrounding source files on disk to confirm findings. Do NOT modify files.",
     "",
+    ...(prBodyLines.length ? [...prBodyLines, ""] : []),
     ...(plan.prefixFor(key) ? [plan.prefixFor(key), ""] : []),
     persona,
     "",

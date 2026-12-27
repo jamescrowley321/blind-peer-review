@@ -464,6 +464,76 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     assert.ok(stage > 0 && claude > stage);
   });
 
+  // The plugin that reviews a PR is the base commit's, never the PR's own, and
+  // never a hard-coded pin that needs a bump PR after every release.
+  test("the review plugin is checked out at the staged base SHA: not head, not a branch, not a literal", () => {
+    const steps = wf.split(/\n      - /);
+    const idx = steps.findIndex((s) => /\n\s+path: \.review-plugin\n/.test(s));
+    assert.ok(idx > 0, "no .review-plugin checkout step");
+    const step = steps[idx];
+    assert.match(step, /^uses: actions\/checkout@[0-9a-f]{40} /);
+    assert.equal((step.match(/\n\s+ref: (.+)/) || [])[1], "${{ steps.trusted.outputs.base_sha }}",
+      "the plugin ref is not the validated base SHA");
+    assert.match(step, /\n\s+repository: \$\{\{ github\.repository \}\}\n/);
+    assert.match(step, /\n\s+persist-credentials: false\n/);
+    const at = (re) => steps.findIndex((s) => re.test(s));
+    const stage = at(/name: Stage trusted review inputs from the base branch/);
+    const confirm = at(/name: Confirm the review plugin is the base commit/);
+    const mode = at(/name: Precompute the review mode and source context/);
+    const lock = at(/name: Lock the review tooling against the session/);
+    const claude = at(/uses: anthropics\/claude-code-action@/);
+    assert.ok(stage > 0 && stage < idx && idx < confirm && confirm < mode && mode < lock && lock < claude,
+      "the plugin must be checked out after base_sha is staged and verified before anything runs it");
+    assert.match(steps[confirm], /BASE_SHA: \$\{\{ steps\.trusted\.outputs\.base_sha \}\}/);
+    // No other checkout of this repo, and no SHA literal left behind.
+    assert.equal(steps.filter((s) => /\n\s+path: \.review-plugin\n/.test(s)).length, 1);
+    assert.ok(!/repository: jamescrowley321\/blind-peer-review/.test(wf), "a hard-coded plugin checkout is back");
+    assert.ok(!/head\.sha|head_sha|refs\/pull/.test(step), "the plugin ref names the PR head");
+  });
+
+  test("staging fails closed when the base SHA is not a 40-hex commit, PR or not", () => {
+    const dir = scratch();
+    try {
+      const tmp = join(dir, "runner-temp");
+      mkdirSync(tmp);
+      git(dir, "init", "-q", "-b", "main");
+      const out = join(dir, "github-output");
+      writeFileSync(out, "");
+      const r = runStep("Stage trusted review inputs from the base branch", {
+        cwd: dir, env: { RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_SHA: "main", REPO: "acme/widget", PR_NUMBER: "", GH_TOKEN: "x" },
+      });
+      assert.notEqual(r.status, 0, "a non-SHA base was accepted");
+      assert.match(r.stdout + r.stderr, /::error::No valid base SHA/);
+      assert.ok(!/base_sha=/.test(readFileSync(out, "utf8")), "a base_sha output was written anyway");
+    } finally {
+      execFileSync("chmod", ["-R", "u+w", dir]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the confirm step refuses a plugin checkout that is not exactly the base commit", () => {
+    const dir = scratch();
+    try {
+      const ws = join(dir, "ws");
+      const plugin = join(ws, ".review-plugin");
+      mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+      git(plugin, "init", "-q", "-b", "main");
+      writeFileSync(join(plugin, ".claude-plugin/marketplace.json"), "{}\n");
+      git(plugin, "add", "-A");
+      git(plugin, "commit", "-qm", "base");
+      const base = git(plugin, "rev-parse", "HEAD");
+      const run = (sha) => runStep("Confirm the review plugin is the base commit", { cwd: ws, env: { RUNNER_TEMP: dir, BASE_SHA: sha } });
+      assert.equal(run(base).status, 0, "the base commit itself was refused");
+      for (const bad of ["", "main", "b".repeat(40)]) {
+        const r = run(bad);
+        assert.notEqual(r.status, 0, `accepted BASE_SHA=${JSON.stringify(bad)}`);
+        assert.match(r.stdout + r.stderr, /::error::/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("the session is pointed at the staged base copy and told the checkout's copy is data", () => {
     assert.ok(systemPrompt.includes("${{ runner.temp }}/bpr-trusted/base/.blind-peer-review/lenses/<key>.md"),
       "the system prompt does not name the base-branch persona path");

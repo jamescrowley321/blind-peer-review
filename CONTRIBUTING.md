@@ -46,7 +46,10 @@ node scripts/run-local.mjs --base origin/main
 
 (Needs the `pi` CLI and `OPENROUTER_API_KEY`.) Pull requests here are reviewed
 by `@claude` (`.github/workflows/claude.yml`) running the plugin, not by this
-action.
+action. That workflow loads the plugin from the pull request's **base commit**
+(the code already merged to the base branch), never from the PR's own head, so
+a change to the plugin is first used to review the PRs that come after it
+merges. There is no plugin pin to bump after a release.
 
 ## Making changes
 

@@ -332,7 +332,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
   // Base: a real security override, a symlink posing as a lens and a config.
   // Head: empties the security override, adds a cold_read override and
   // rewrites the config. The checkout is the head.
-  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true } = {}) {
+  function stageFixture({ headSymlink = null, extraFiles = [], baseSymlink = true, featureBase = false } = {}) {
     const dir = scratch();
     const repo = join(dir, "repo");
     const tmp = join(dir, "runner-temp");
@@ -345,6 +345,14 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     if (baseSymlink) symlinkSync("security.md", join(repo, ".blind-peer-review/lenses/red_team.md"));
     git(repo, "add", "-A");
     git(repo, "commit", "-qm", "base");
+    const fork = git(repo, "rev-parse", "HEAD");
+    // A stacked PR: its base is an unmerged branch that forked from main.
+    if (featureBase) {
+      git(repo, "checkout", "-q", "-b", "feat");
+      writeFileSync(join(repo, "plugin-change.md"), "unmerged\n");
+      git(repo, "add", "-A");
+      git(repo, "commit", "-qm", "unmerged base");
+    }
     const base = git(repo, "rev-parse", "HEAD");
     if (baseSymlink) git(repo, "rm", "-q", ".blind-peer-review/lenses/red_team.md");
     writeFileSync(join(repo, ".blind-peer-review/lenses/security.md"), "# Security Review\n");
@@ -370,9 +378,9 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     const r = runStep("Stage trusted review inputs from the base branch", {
       cwd: repo,
       env: { PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_SHA: base,
-        REPO: "acme/widget", PR_NUMBER: "14", GH_TOKEN: "x" },
+        REPO: "acme/widget", PR_NUMBER: "14", GH_TOKEN: "x", DEFAULT_BRANCH: "main" },
     });
-    return { dir, tmp, base, r, output: readFileSync(out, "utf8") };
+    return { dir, tmp, base, fork, r, output: readFileSync(out, "utf8") };
   }
 
   test("the base commit's overrides and config are staged read-only outside the workspace; the head's are not", () => {
@@ -472,8 +480,8 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     assert.ok(idx > 0, "no .review-plugin checkout step");
     const step = steps[idx];
     assert.match(step, /^uses: actions\/checkout@[0-9a-f]{40} /);
-    assert.equal((step.match(/\n\s+ref: (.+)/) || [])[1], "${{ steps.trusted.outputs.base_sha }}",
-      "the plugin ref is not the validated base SHA");
+    assert.equal((step.match(/\n\s+ref: (.+)/) || [])[1], "${{ steps.trusted.outputs.plugin_sha }}",
+      "the plugin ref is not the validated, merged base SHA");
     assert.match(step, /\n\s+repository: \$\{\{ github\.repository \}\}\n/);
     assert.match(step, /\n\s+persist-credentials: false\n/);
     const at = (re) => steps.findIndex((s) => re.test(s));
@@ -484,11 +492,37 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
     const claude = at(/uses: anthropics\/claude-code-action@/);
     assert.ok(stage > 0 && stage < idx && idx < confirm && confirm < mode && mode < lock && lock < claude,
       "the plugin must be checked out after base_sha is staged and verified before anything runs it");
-    assert.match(steps[confirm], /BASE_SHA: \$\{\{ steps\.trusted\.outputs\.base_sha \}\}/);
+    assert.match(steps[confirm], /PLUGIN_SHA: \$\{\{ steps\.trusted\.outputs\.plugin_sha \}\}/);
     // No other checkout of this repo, and no SHA literal left behind.
     assert.equal(steps.filter((s) => /\n\s+path: \.review-plugin\n/.test(s)).length, 1);
     assert.ok(!/repository: jamescrowley321\/blind-peer-review/.test(wf), "a hard-coded plugin checkout is back");
     assert.ok(!/head\.sha|head_sha|refs\/pull/.test(step), "the plugin ref names the PR head");
+  });
+
+  test("the plugin commit is the base itself when the base is on the default branch", () => {
+    const { dir, base, r, output } = stageFixture();
+    try {
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.match(output, new RegExp(`^plugin_sha=${base}$`, "m"));
+    } finally {
+      execFileSync("chmod", ["-R", "u+w", dir]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an unmerged base branch never supplies the plugin: it comes from where the base forked from main", () => {
+    // A PR author picks the base; an unreviewed branch must not choose the reviewer.
+    const { dir, base, fork, r, output } = stageFixture({ featureBase: true });
+    try {
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.notEqual(base, fork);
+      assert.match(output, new RegExp(`^base_sha=${base}$`, "m"), "lens overrides still come from the base");
+      assert.match(output, new RegExp(`^plugin_sha=${fork}$`, "m"), "the plugin came from the unmerged base");
+      assert.match(r.stdout, /::notice::Base [0-9a-f]{40} is not on main/);
+    } finally {
+      execFileSync("chmod", ["-R", "u+w", dir]);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("staging fails closed when the base SHA is not a 40-hex commit, PR or not", () => {
@@ -500,7 +534,7 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
       const out = join(dir, "github-output");
       writeFileSync(out, "");
       const r = runStep("Stage trusted review inputs from the base branch", {
-        cwd: dir, env: { RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_SHA: "main", REPO: "acme/widget", PR_NUMBER: "", GH_TOKEN: "x" },
+        cwd: dir, env: { RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_SHA: "main", REPO: "acme/widget", PR_NUMBER: "", GH_TOKEN: "x", DEFAULT_BRANCH: "main" },
       });
       assert.notEqual(r.status, 0, "a non-SHA base was accepted");
       assert.match(r.stdout + r.stderr, /::error::No valid base SHA/);
@@ -517,18 +551,37 @@ describe("claude.yml gap 2: lens definitions come from the base commit, not the 
       const ws = join(dir, "ws");
       const plugin = join(ws, ".review-plugin");
       mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+      mkdirSync(join(plugin, "scripts"));
       git(plugin, "init", "-q", "-b", "main");
-      writeFileSync(join(plugin, ".claude-plugin/marketplace.json"), "{}\n");
+      const market = (source) => writeFileSync(join(plugin, ".claude-plugin/marketplace.json"),
+        JSON.stringify({ name: "blind-peer-review", plugins: [{ name: "blind-peer-review", source }] }));
+      market("./");
+      for (const f of [".claude-plugin/plugin.json", "scripts/scope-diff.mjs", "scripts/dispatch.mjs", "scripts/review-mode.cjs"]) {
+        writeFileSync(join(plugin, f), "{}\n");
+      }
       git(plugin, "add", "-A");
       git(plugin, "commit", "-qm", "base");
       const base = git(plugin, "rev-parse", "HEAD");
-      const run = (sha) => runStep("Confirm the review plugin is the base commit", { cwd: ws, env: { RUNNER_TEMP: dir, BASE_SHA: sha } });
+      const run = (sha) => runStep("Confirm the review plugin is the base commit", { cwd: ws, env: { RUNNER_TEMP: dir, PLUGIN_SHA: sha } });
       assert.equal(run(base).status, 0, "the base commit itself was refused");
       for (const bad of ["", "main", "b".repeat(40)]) {
         const r = run(bad);
-        assert.notEqual(r.status, 0, `accepted BASE_SHA=${JSON.stringify(bad)}`);
+        assert.notEqual(r.status, 0, `accepted PLUGIN_SHA=${JSON.stringify(bad)}`);
         assert.match(r.stdout + r.stderr, /::error::/);
       }
+      // The right commit, but not a plugin this workflow can run pinned.
+      const refused = (why, re) => {
+        const r = run(base);
+        assert.notEqual(r.status, 0, why);
+        assert.match(r.stdout + r.stderr, re);
+      };
+      market({ source: "github", repo: "x/y" });
+      refused("a remote marketplace source was accepted", /does not install the local/);
+      rmSync(join(plugin, ".claude-plugin/marketplace.json"));
+      refused("a missing marketplace was accepted", /does not install the local/);
+      market("./");
+      rmSync(join(plugin, "scripts/dispatch.mjs"));
+      refused("a plugin without dispatch.mjs was accepted", /has no scripts\/dispatch\.mjs/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

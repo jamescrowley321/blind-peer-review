@@ -328,6 +328,7 @@ jobs:
           REPO: ${{ github.repository }}
           # Empty on an issue that is not a pull request.
           PR_NUMBER: ${{ github.event.pull_request.number || (github.event.issue.pull_request && github.event.issue.number) || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -375,6 +376,19 @@ jobs:
           if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "$base_sha"
           fi
+          # The review plugin must be MERGED code, not merely a branch in this
+          # repo: a PR author picks its base, and could pick (then retarget
+          # away from) an unreviewed branch holding a plugin of their own. So
+          # the plugin comes from the newest default-branch commit under the
+          # base: the base itself when it is on the default branch, else (a
+          # stacked PR, a stale branch) the commit it forked from.
+          git check-ref-format --branch "$DEFAULT_BRANCH" > /dev/null 2>&1 || fail "No valid default branch name ($DEFAULT_BRANCH)."
+          git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/bpr/default"
+          plugin_sha=$(git merge-base "$base_sha" refs/bpr/default) || fail "Base $base_sha shares no history with $DEFAULT_BRANCH; refusing to load a review plugin."
+          [[ "$plugin_sha" =~ ^[0-9a-f]{40}$ ]] || fail "No valid review plugin commit ($plugin_sha)."
+          if [ "$plugin_sha" != "$base_sha" ]; then
+            echo "::notice::Base $base_sha is not on $DEFAULT_BRANCH; the review plugin comes from $plugin_sha, where they meet."
+          fi
           # `git ls-tree` reads the base commit's own tree, so nothing in the
           # checkout (a symlink, a rewritten file) can stand in for it.
           copy_blob() { # <ls-tree line> <dest>
@@ -421,6 +435,7 @@ jobs:
             echo "dir=$trusted"
             echo "review_file=$post/review.md"
             echo "base_sha=$base_sha"
+            echo "plugin_sha=$plugin_sha"
             echo "meta=$meta"
             # From the API, so a mention event (which carries no
             # pull_request object) gets the same PR number and head SHA.
@@ -434,35 +449,45 @@ jobs:
       # agent holding the subscription token. A marketplace URL has no
       # documented `@ref` syntax (a bare URL runs whatever is on the default
       # branch), so the plugin is checked out here and loaded from the local
-      # path. It comes from this repo at the PR's BASE commit, the base_sha the
-      # staging step above validated (40-hex, base repo is this repo) and staged
-      # the lens overrides from: plugin code already reviewed and merged, under
-      # the same trust rule as those overrides. Never the PR head or the merge
-      # ref, so a PR's own changes to the plugin can never review that PR, and
-      # no pin needs bumping after a release. On pull_request and on a mention
-      # alike base_sha is the API's `.base.sha` for the PR (the base tip as of
-      # its last sync); off a PR it is GITHUB_SHA, the default branch. A stacked
-      # PR's base is another feature branch, so its plugin comes from that
-      # branch: the same trust as its lens overrides, which come from there too.
-      # No fallback to a branch tip: if base_sha did not resolve, the staging
-      # step failed and the job stopped; no plugin, no review.
+      # path. It comes from this repo at the PR's BASE commit: plugin_sha, which
+      # the staging step above derives from the base_sha it validated (40-hex,
+      # base repo is this repo) and staged the lens overrides from. Never the PR
+      # head or the merge ref, so a PR's own changes to the plugin never review
+      # that PR, and no pin needs bumping after a release. On pull_request and
+      # on a mention alike base_sha is the API's `.base.sha` for the PR (the
+      # base tip as of its last sync); off a PR it is GITHUB_SHA, the default
+      # branch. plugin_sha is base_sha when that is on the default branch. A
+      # stacked PR's base is another feature branch: its lens overrides come
+      # from that branch, but the plugin, which also supplies scripts the runner
+      # runs, comes only from merged code, the default-branch commit the base
+      # forked from. A long-lived PR gets the plugin its base had at the last
+      # sync; update it from its base for a newer one. No fallback to a branch
+      # tip: if either SHA did not resolve, staging failed and the job stopped.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
-          ref: ${{ steps.trusted.outputs.base_sha }}
+          ref: ${{ steps.trusted.outputs.plugin_sha }}
           path: .review-plugin
           persist-credentials: false
 
+      # Also fails closed on a base too old for this workflow: the marketplace
+      # must install the local checkout (a remote `source` would be unpinned
+      # again) and the helpers the allowlist and lock name must exist.
       - name: Confirm the review plugin is the base commit
         env:
-          BASE_SHA: ${{ steps.trusted.outputs.base_sha }}
+          PLUGIN_SHA: ${{ steps.trusted.outputs.plugin_sha }}
         run: |
           set -euo pipefail
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::No valid base SHA to load the review plugin from; refusing to review."; exit 1; }
+          fail() { echo "::error::$1 Refusing to review; update the PR from its base."; exit 1; }
+          [[ "$PLUGIN_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "No valid commit to load the review plugin from."
           got=$(git -C .review-plugin rev-parse HEAD)
-          [ "$got" = "$BASE_SHA" ] || { echo "::error::.review-plugin is at $got, not the base commit $BASE_SHA; refusing to review."; exit 1; }
-          [ -f .review-plugin/.claude-plugin/marketplace.json ] || { echo "::error::The base commit $BASE_SHA has no review plugin marketplace; refusing to review."; exit 1; }
-          echo "Review plugin loaded from base commit $BASE_SHA."
+          [ "$got" = "$PLUGIN_SHA" ] || fail ".review-plugin is at $got, not $PLUGIN_SHA."
+          jq -e '[.plugins[] | select(.name == "blind-peer-review")] | length == 1 and .[0].source == "./"' \
+            .review-plugin/.claude-plugin/marketplace.json > /dev/null 2>&1 || fail "$PLUGIN_SHA's marketplace does not install the local blind-peer-review plugin."
+          for f in .claude-plugin/plugin.json scripts/scope-diff.mjs scripts/dispatch.mjs scripts/review-mode.cjs; do
+            [ -f ".review-plugin/$f" ] || fail "$PLUGIN_SHA's plugin has no $f; it is too old for this workflow."
+          done
+          echo "Review plugin loaded from base commit $PLUGIN_SHA."
 
       # The check skill (v3.14+) picks code, documents or mixed mode with
       # review-mode.cjs and builds the document lenses' source context with

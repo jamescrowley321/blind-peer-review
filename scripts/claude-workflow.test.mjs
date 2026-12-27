@@ -241,6 +241,10 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     // An emoji before the verdict, and a gated lens's bare (skipped), are fine.
     assert.equal(postFixture({ review: good().replace("| Cold Read | PASS |", "| Cold Read | ✅ PASS |")
       .replace("| OWASP Web Top 10 | PASS |", "| OWASP Web Top 10 | (skipped) |") }).status, 0);
+    // "not selected" on a staged lens is refused even when it is surface-gated.
+    assert.notEqual(postFixture({ review: good().replace("| OWASP Web Top 10 | PASS |", "| OWASP Web Top 10 | (skipped: not selected in documents mode) |") }).status, 0);
+    assert.notEqual(postFixture({ review: docsReview({ ran: new Set(["Security Review", "OWASP LLM Top 10", ...DOC_ROWS]) }), env: docsEnv }).status, 0,
+      "documents mode: a staged Red Team marked not selected was posted");
     // A glossary row that merely starts with a lens name is not that lens's row.
     assert.notEqual(postFixture({ review: docsReview({ docs: DOC_ROWS.filter((d) => d !== "Terms") }) + "\n| Terms of use | PASS |", env: docsEnv }).status, 0);
     // A surface-gated lens may self-skip, and a finding may quote the phrases.
@@ -858,6 +862,11 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `node ${S}/dispatch.mjs --print-reviewer --repo ${T}/bpr-trusted/base`]) {
       assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
     }
+    // Routine reads that only mention the denied words stay allowed.
+    for (const cmd of [`grep -n -C 3 foo ${O}/review-diff.patch`, "grep -n -- --import .github/workflows/claude.yml",
+      "git log --oneline -- scripts/", "grep -n GIT_CONFIG_COUNT .github/workflows/claude.yml", "git diff origin/main...HEAD"]) {
+      assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
+    }
     // And the grants themselves, as written in the workflow.
     for (const g of NODE_GRANTS) {
       const cmd = expand(g.slice(5, -1).replace(/:\*$/, ""));
@@ -892,6 +901,10 @@ describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked"
       `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out  /home/runner/.bashrc --base ${SHA}`,
       // a repository built under the output directory
       `cd ${O}/x`, `cd .blind-peer-review/out/x && git diff`, `git -C ${O}/x diff`,
+      // ... or named explicitly, or configured inline
+      `GIT_DIR=${O}/x git diff --no-index a b`, `git --git-dir=${O}/x diff`, `git --work-tree=/tmp diff`,
+      `GIT_CONFIG_COUNT=9 GIT_CONFIG_KEY_8=diff.external GIT_CONFIG_VALUE_8=/tmp/x git diff`, `git -c diff.external=/tmp/x diff`,
+      `git diff --no-index /tmp/a /tmp/b`,
       // node's own code loading, disguised as a granted helper call
       `node --import ${O}/x.mjs ${S}/scope-diff.mjs --base ${SHA}`,
       `node -r ${O}/x.cjs ${S}/scope-diff.mjs --base ${SHA}`,

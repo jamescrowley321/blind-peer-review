@@ -57,7 +57,7 @@
 # not sign-off.
 #
 # WHICH LENSES RUN is the plugin's decision, not this workflow's or the loop's.
-# Nothing here names or narrows lenses; bump the pinned plugin to change it.
+# Nothing here names or narrows lenses; the plugin on the base branch decides.
 # "Precompute the review mode" only runs the plugin's own mode selection, and
 # the post checks require exactly the lenses it selected.
 
@@ -209,19 +209,6 @@ jobs:
           # the repo is public and `gh` uses the action's own token.
           persist-credentials: false
 
-      # The review plugin is the one dependency that supplies INSTRUCTIONS to an
-      # agent holding the subscription token, and it was the only unpinned one:
-      # `plugin_marketplaces` took a bare git URL, so every run installed and ran
-      # whatever was on that repo's default branch. A marketplace URL has no
-      # documented `@ref` syntax, so pin it by checking the tag out and pointing
-      # at the local path instead. Bump this SHA deliberately.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: jamescrowley321/blind-peer-review
-          ref: a923b292c40e81cc5d57732543356653f944b1f5 # v3.14.1
-          path: .review-plugin
-          persist-credentials: false
-
       # Pin the Node major instead of inheriting the runner image's default,
       # which changes underneath us. Keep in step with package.json `engines`.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -341,6 +328,7 @@ jobs:
           REPO: ${{ github.repository }}
           # Empty on an issue that is not a pull request.
           PR_NUMBER: ${{ github.event.pull_request.number || (github.event.issue.pull_request && github.event.issue.number) || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -383,8 +371,23 @@ jobs:
             # Not a pull request: the run checked out the default branch, which is trusted.
             base_sha="$GITHUB_SHA"
           fi
+          # The review plugin is checked out at this commit too (next step).
+          [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || fail "No valid base SHA ($base_sha); refusing to review."
           if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "$base_sha"
+          fi
+          # The review plugin must be MERGED code, not merely a branch in this
+          # repo: a PR author picks its base, and could pick (then retarget
+          # away from) an unreviewed branch holding a plugin of their own. So
+          # the plugin comes from the newest default-branch commit under the
+          # base: the base itself when it is on the default branch, else (a
+          # stacked PR, a stale branch) the commit it forked from.
+          git check-ref-format --branch "$DEFAULT_BRANCH" > /dev/null 2>&1 || fail "No valid default branch name ($DEFAULT_BRANCH)."
+          git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/bpr/default"
+          plugin_sha=$(git merge-base "$base_sha" refs/bpr/default) || fail "Base $base_sha shares no history with $DEFAULT_BRANCH; refusing to load a review plugin."
+          [[ "$plugin_sha" =~ ^[0-9a-f]{40}$ ]] || fail "No valid review plugin commit ($plugin_sha)."
+          if [ "$plugin_sha" != "$base_sha" ]; then
+            echo "::notice::Base $base_sha is not on $DEFAULT_BRANCH; the review plugin comes from $plugin_sha, where they meet."
           fi
           # `git ls-tree` reads the base commit's own tree, so nothing in the
           # checkout (a symlink, a rewritten file) can stand in for it.
@@ -432,6 +435,7 @@ jobs:
             echo "dir=$trusted"
             echo "review_file=$post/review.md"
             echo "base_sha=$base_sha"
+            echo "plugin_sha=$plugin_sha"
             echo "meta=$meta"
             # From the API, so a mention event (which carries no
             # pull_request object) gets the same PR number and head SHA.
@@ -441,15 +445,59 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Lens overrides staged from base commit $base_sha: $(find "$lenses" -maxdepth 1 -type f | wc -l)."
 
+      # The review plugin is the one dependency that supplies INSTRUCTIONS to an
+      # agent holding the subscription token. A marketplace URL has no
+      # documented `@ref` syntax (a bare URL runs whatever is on the default
+      # branch), so the plugin is checked out here and loaded from the local
+      # path. It comes from this repo at the PR's BASE commit: plugin_sha, which
+      # the staging step above derives from the base_sha it validated (40-hex,
+      # base repo is this repo) and staged the lens overrides from. Never the PR
+      # head or the merge ref, so a PR's own changes to the plugin never review
+      # that PR, and no pin needs bumping after a release. On pull_request and
+      # on a mention alike base_sha is the API's `.base.sha` for the PR (the
+      # base tip as of its last sync); off a PR it is GITHUB_SHA, the default
+      # branch. plugin_sha is base_sha when that is on the default branch. A
+      # stacked PR's base is another feature branch: its lens overrides come
+      # from that branch, but the plugin, which also supplies scripts the runner
+      # runs, comes only from merged code, the default-branch commit the base
+      # forked from. A long-lived PR gets the plugin its base had at the last
+      # sync; update it from its base for a newer one. No fallback to a branch
+      # tip: if either SHA did not resolve, staging failed and the job stopped.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.trusted.outputs.plugin_sha }}
+          path: .review-plugin
+          persist-credentials: false
+
+      # Also fails closed on a base too old for this workflow: the marketplace
+      # must install the local checkout (a remote `source` would be unpinned
+      # again) and the helpers the allowlist and lock name must exist.
+      - name: Confirm the review plugin is the base commit
+        env:
+          PLUGIN_SHA: ${{ steps.trusted.outputs.plugin_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1 Refusing to review; update the PR from its base."; exit 1; }
+          [[ "$PLUGIN_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "No valid commit to load the review plugin from."
+          got=$(git -C .review-plugin rev-parse HEAD)
+          [ "$got" = "$PLUGIN_SHA" ] || fail ".review-plugin is at $got, not $PLUGIN_SHA."
+          jq -e '[.plugins[] | select(.name == "blind-peer-review")] | length == 1 and .[0].source == "./"' \
+            .review-plugin/.claude-plugin/marketplace.json > /dev/null 2>&1 || fail "$PLUGIN_SHA's marketplace does not install the local blind-peer-review plugin."
+          for f in .claude-plugin/plugin.json scripts/scope-diff.mjs scripts/dispatch.mjs scripts/review-mode.cjs; do
+            [ -f ".review-plugin/$f" ] || fail "$PLUGIN_SHA's plugin has no $f; it is too old for this workflow."
+          done
+          echo "Review plugin loaded from base commit $PLUGIN_SHA."
+
       # The check skill (v3.14+) picks code, documents or mixed mode with
       # review-mode.cjs and builds the document lenses' source context with
       # source-context.mjs. The session holds no grant for either, on purpose:
       # every granted command that runs git or takes paths is attack surface.
-      # So the runner runs both here, from the pinned plugin, on the same diff
+      # So the runner runs both here, from the base-commit plugin, on the same diff
       # scope-diff.mjs makes (same git flags, merge base with origin/<base>
       # through the tree the session reviews), and stages the results in
       # bpr-trusted/mode/, read-only. Any failure warns, leaves mode
-      # `unknown`, and the session runs the v3.13.0 code-lens review; only a
+      # `unknown`, and the session runs the code-lens review; only a
       # trusted directory still writable afterwards fails the job.
       - name: Precompute the review mode and source context
         id: mode
@@ -540,7 +588,7 @@ jobs:
       # reviewer set there is executed, and the repo config is barred from
       # setting one precisely because the repo is untrusted.
       #
-      # So, before the session starts: the pinned plugin checkout becomes
+      # So, before the session starts: the base-commit plugin checkout becomes
       # read-only (directories too, so neither an overwrite nor an atomic
       # write-and-rename can land), and the user-config directory must be
       # empty and becomes read-only. Defense in depth: the session runs as the
@@ -720,8 +768,8 @@ jobs:
           # comment. A local run given the number posted on the first try.
           prompt: ${{ steps.prompt.outputs.text }}
 
-          # Pinned: this reads the tag checked out above, not the marketplace's
-          # default branch. See that step for why.
+          # The base commit checked out above, not the marketplace's default
+          # branch or the PR head. See that step for why.
           plugin_marketplaces: |
             ./.review-plugin
           plugins: |
@@ -774,7 +822,7 @@ jobs:
           # only script it aimed at (the plugin's codex dispatch) never runs in
           # CI because the codex CLI is not installed here.
           #
-          # The two `node .review-plugin/scripts/...` entries are the pinned
+          # The two `node .review-plugin/scripts/...` entries are the base-commit
           # plugin's own helpers, and the only scripts the check skill runs:
           # scope-diff.mjs writes the diff the lenses read, and dispatch.mjs
           # resolves the configured reviewer. Plugin v3.9.0 and later need both; without them

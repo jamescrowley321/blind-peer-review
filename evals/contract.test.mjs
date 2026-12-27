@@ -2652,9 +2652,11 @@ describe("claude.yml: Write plus a by-path node grant needs a locked path (#189)
     // its own x/.review-plugin/scripts/ and cd into x.
     assert.ok(nodeGrants.length > 0);
     for (const grant of nodeGrants) {
-      const script = grant.replace(/ --print-reviewer$/, ""); // the path itself contains spaces
+      // The path itself contains spaces (`${{ github.workspace }}`), so split
+      // at the script's extension, not at the first space.
+      const script = (grant.match(/^\S+ github\.workspace \}\}\S*?\.(?:mjs|cjs)(?= |$)/) || [grant])[0];
       assert.ok(script.startsWith(ABS), `${script} is not an absolute path under the locked checkout`);
-      assert.match(script.slice(ABS.length), /^[\w-]+\.mjs$/, `${script} escapes the scripts directory`);
+      assert.match(script.slice(ABS.length), /^[\w-]+\.(mjs|cjs)$/, `${script} escapes the scripts directory`);
     }
   });
 

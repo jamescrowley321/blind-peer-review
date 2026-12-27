@@ -193,6 +193,22 @@ describe("claude.yml gap 1: nothing in the session can post, and the post step p
     assert.notEqual(postFixture({ review: good().replace(HEAD, "b".repeat(40)) }).status, 0);
   });
 
+  test("a documents-mode review that lists the code lenses it skipped is posted (#256)", () => {
+    const docs = ["Decision Consistency", "Terms", "Requirements Quality", "Evidence", "Plain Language", "Existing Work"];
+    const ran = new Set(["Security Review", "Red Team", "OWASP LLM Top 10"]);
+    const review = [
+      "## Blind peer review — PR #14", `head \`${HEAD}\``, "", "| Lens | Result |", "|---|---|",
+      ...LENS_ROWS.map((l) => `| ${l} | ${ran.has(l) ? "PASS" : "(skipped: not selected in documents mode)"} |`),
+      ...docs.map((l) => `| ${l} | PASS |`), "", "Verdict: **PASS**",
+    ].join("\n");
+    const r = postFixture({ review });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    // Without the skipped rows the same review is refused, so the system
+    // prompt's "always a row for each code lens" is load-bearing.
+    const bare = review.split("\n").filter((l) => !/\(skipped: not selected/.test(l)).join("\n");
+    assert.notEqual(postFixture({ review: bare }).status, 0);
+  });
+
   test("the session is told to write the fixed file, not to post", () => {
     const staging = extractStepScript(wf, "Stage trusted review inputs from the base branch", "run");
     assert.match(staging, /review_file=\$post\/review\.md/);
@@ -661,5 +677,125 @@ describe("claude.yml: the Bash sandbox's masks stay out of the scope, and the sa
     // The action's `settings` input writes user settings, which --settings
     // outranks; it must not reappear carrying a looser sandbox either.
     assert.doesNotMatch(wf, /\n          settings:/, "the action's settings input is set; check it keeps the sandbox mandatory");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Plugin v3.14.0's check skill runs two more helpers: review-mode.cjs (which
+// lenses: code, documents or mixed) and source-context.mjs (the evidence and
+// existing_work lenses' pinned context). Each is granted by absolute path with
+// its file arguments fixed, its redirecting flags denied, and it and every
+// local module it loads locked before the session starts (#189).
+describe("claude.yml: the v3.14.0 skill helpers are granted narrowly and locked", () => {
+  const WS = "${{ github.workspace }}";
+  const SC = `${WS}/.review-plugin/scripts`;
+  const OUT = `${WS}/.blind-peer-review/out`;
+  const NODE_GRANTS = [
+    `Bash(node ${SC}/scope-diff.mjs:*)`,
+    `Bash(node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --repo ${WS} --base:*)`,
+    `Bash(node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base:*)`,
+    `Bash(node ${SC}/dispatch.mjs --print-reviewer:*)`,
+  ];
+  const bashDenies = denied.split(",").filter((d) => d.startsWith("Bash(")).map((d) => new RegExp(
+    "^" + d.slice(5, -1).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*") + "$"));
+  const bashDenied = (cmd) => bashDenies.some((re) => re.test(cmd));
+  const W = "/home/runner/work/repo/repo"; // what ${{ github.workspace }} expands to
+  const S = `${W}/.review-plugin/scripts`;
+  const O = `${W}/.blind-peer-review/out`;
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+  test("the node grants are exactly these four", () => {
+    assert.deepEqual(grants.filter((g) => /^Bash\(node\b/.test(g)), NODE_GRANTS);
+  });
+
+  test("the system prompt gives each helper's command in the granted form", () => {
+    for (const cmd of [`node ${SC}/scope-diff.mjs --base origin/`,
+      `node ${SC}/review-mode.cjs --diff ${OUT}/review-diff.patch --repo ${WS} --base origin/`,
+      `node ${SC}/source-context.mjs --diff ${OUT}/review-diff.patch --out ${OUT}/source-context.md --base <`,
+      `node ${SC}/dispatch.mjs --print-reviewer --repo \${{ runner.temp }}/bpr-trusted/base`]) {
+      assert.ok(systemPrompt.includes(cmd), `the system prompt does not give: ${cmd}`);
+    }
+    assert.match(systemPrompt, /lenses array review-mode\.cjs prints/);
+    assert.match(systemPrompt, /Do not pass --add, --lens, --skip or --mode/);
+    assert.match(systemPrompt, /a row for each of the eight code lenses/);
+  });
+
+  test("the commands the skill runs are not denied", () => {
+    for (const cmd of [`node ${S}/scope-diff.mjs --base origin/main`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --repo ${W} --base origin/main`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA}`,
+      `node ${S}/dispatch.mjs --print-reviewer --repo /home/runner/work/_temp/bpr-trusted/base`]) {
+      assert.ok(!bashDenied(cmd), `wrongly denied: ${cmd}`);
+    }
+  });
+
+  test("a granted helper cannot be aimed outside the output directory, or told to drop the code lenses", () => {
+    for (const cmd of [
+      `node ${S}/scope-diff.mjs --base origin/main --out /home/runner/.bashrc`,
+      `node ${S}/scope-diff.mjs --base origin/main --repo /tmp/x`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --repo ${W} --base origin/main --out /tmp`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --repo ${W} --base origin/main --mode documents`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --repo ${W} --base origin/main --repo /tmp/x`,
+      `node ${S}/review-mode.cjs --diff ${O}/review-diff.patch --repo ${W} --base origin/main --diff /tmp/d`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --out /home/runner/.bashrc`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --diff /tmp/d`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --repo-dir /tmp/x`,
+      `node ${S}/source-context.mjs --diff ${O}/review-diff.patch --out ${O}/source-context.md --base ${SHA} --pr-body /tmp/b`,
+    ]) {
+      assert.ok(bashDenied(cmd), `not denied: ${cmd}`);
+    }
+  });
+
+  // Local modules a script loads: import ... from "./x", import("./x"),
+  // require("./x") and createRequire(...)("./x").
+  const localDeps = (entry) => {
+    const seen = new Set();
+    const stack = [entry];
+    while (stack.length) {
+      const f = stack.pop();
+      if (seen.has(f)) continue;
+      seen.add(f);
+      const src = readFileSync(join(ROOT, "scripts", f), "utf8");
+      for (const m of src.matchAll(/(?:\bfrom\s+|\bimport\s*\(\s*|\brequire\(\s*|\)\(\s*)["']\.\/([\w.-]+)["']/g)) stack.push(m[1]);
+    }
+    return [...seen];
+  };
+  const lock = extractStepScript(wf, "Lock the review tooling against the session", "run");
+
+  test("the lock proves every granted script and its local requires unwritable, then the whole checkout", () => {
+    for (const entry of ["scope-diff.mjs", "review-mode.cjs", "source-context.mjs"]) {
+      const deps = localDeps(entry);
+      assert.ok(deps.includes("safe-output.cjs"), `${entry}'s requires were not found (the parser is stale)`);
+      for (const dep of deps) assert.ok(lock.includes(`"$s/${dep}"`), `the lock does not name ${dep} (loaded by ${entry})`);
+    }
+    assert.ok(lock.includes(`"$s/dispatch.mjs"`));
+    // dispatch.mjs loads ~20 modules even for --print-reviewer: the tree-wide
+    // check covers those, and anything a later pin adds.
+    assert.ok(localDeps("dispatch.mjs").length > 10, "dispatch.mjs's import graph was not found (the parser is stale)");
+    assert.match(lock, /find \.review-plugin -writable -print -quit/);
+    assert.match(lock, /^set -euo pipefail$/m, "a failing find would pass the check silently");
+  });
+
+  test("the lock step, run for real, passes on a complete plugin and fails on a missing granted script", (t) => {
+    const dir = scratch();
+    const cfgHome = join(dir, "xdg");
+    t.after(() => { spawnSync("chmod", ["-R", "u+w", dir]); rmSync(dir, { recursive: true, force: true }); });
+    const run = () => runStep("Lock the review tooling against the session",
+      { cwd: dir, env: { RUNNER_TEMP: dir, XDG_CONFIG_HOME: cfgHome } });
+    if (process.getuid?.() === 0) return t.skip("mode bits do not bind root");
+    mkdirSync(join(dir, ".review-plugin/scripts"), { recursive: true });
+    mkdirSync(join(dir, ".review-plugin/lenses"), { recursive: true });
+    writeFileSync(join(dir, ".review-plugin/lenses/manifest.json"), "{}");
+    for (const f of ["dispatch.mjs", "scope-diff.mjs", "review-mode.cjs", "source-context.mjs", "doc-sections.cjs", "safe-output.cjs", "verify-claims.mjs"]) {
+      writeFileSync(join(dir, ".review-plugin/scripts", f), "");
+    }
+    const ok = run();
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    spawnSync("chmod", ["-R", "u+w", dir]);
+    rmSync(join(cfgHome, "blind-peer-review"), { recursive: true });
+    rmSync(join(dir, ".review-plugin/scripts/source-context.mjs"));
+    const missing = run();
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stdout, /source-context\.mjs does not exist/);
   });
 });

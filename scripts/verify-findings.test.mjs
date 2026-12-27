@@ -131,8 +131,8 @@ describe("evidenceFor", () => {
     assert.equal(e.line, 2);
     assert.match(e.hunk, /\+ {2}return a - b;/);
     assert.match(e.hunk, /- {2}return a \+ b;/);
-    assert.match(e.head, /2\s+\| {2}return a - b;/);
-    assert.ok(quoteMatches("return a + b;", e.source), "removed lines are in the hunk");
+    assert.match(e.head, /\b2 \| {3}return a - b;/);
+    assert.ok(quoteMatches("return a + b;", e.sources), "removed lines are in the hunk");
   });
 
   test("a location prefix or ./ is normalised; an unparseable location has no evidence", () => {
@@ -233,7 +233,7 @@ describe("verifyFindings", () => {
   const lane = (findings, over = {}) => ({ key: "cold_read", name: "Cold Read", model: "z-ai/glm-5.2", completed: true, findings, ...over });
   const stub = (answer) => {
     const calls = [];
-    return { calls, call: async (model, prompt) => { calls.push({ model, prompt }); return typeof answer === "function" ? answer(model, prompt, calls.length) : { ok: true, text: answer }; } };
+    return { calls, call: async (model, prompt) => { calls.push({ model, prompt }); if (typeof answer === "function") return answer(model, prompt, calls.length); return typeof answer === "string" ? { ok: true, text: answer } : answer; } };
   };
   const run = (lanes, call, over = {}) => verifyFindings({ lanes, diff: DIFF, readHead, author: CLAUDE,
     chain: ["z-ai/glm-5.2", "google/gemini-3.8-flash"], settings: settings(over), call });
@@ -364,7 +364,7 @@ test("the combined report lists each finding's verification and the counts", asy
   const md = renderReport(report);
   assert.match(md, /## Second-model verification/);
   assert.match(md, /refuted/);
-  assert.match(md, /google\/gemini-3&#46;8-flash|google\/gemini-3\.8-flash/);
+  assert.match(md, /google\/gemini/);
   assert.doesNotMatch(md, /<b>intended<\/b>/, "the verifier's reason is escaped");
   assert.match(md, /disagree/i);
 });

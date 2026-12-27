@@ -101,9 +101,12 @@ function failureOf(entry) {
   return given && given.class === entry.failure.class ? given : classifyFailure({ text: entry.note });
 }
 
-function buildReport(entries, { verdict, context = "", ledger = null, independence = null } = {}) {
+function buildReport(entries, { verdict, context = "", ledger = null, independence = null, evidenceGaps: runnerGaps = [] } = {}) {
   const groups = new Map();
-  const tooling = [], evidenceGaps = [], leads = [];
+  const tooling = [], leads = [];
+  // Gaps the runner itself knows of (an incomplete source-context bundle, #234),
+  // listed first: they hold whatever any lens concluded about existing work.
+  const evidenceGaps = (runnerGaps || []).map((g) => ({ lens: String(g.lens), location: String(g.location), label: String(g.label) }));
   for (const entry of entries) {
     if (isFailedRow(entry)) {
       const f = failureOf(entry);
@@ -271,8 +274,8 @@ function citationLines(detail) {
   return lines.length ? [...lines, ""] : [];
 }
 
-function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null } = {}) {
-  const report = buildReport(entries, { verdict, ledger, independence, context: "Local review; original per-lens JSON is preserved beside this report." });
+function writeLocalReport(outDir, entries, verdict, { ledger = null, independence = null, evidenceGaps = [] } = {}) {
+  const report = buildReport(entries, { verdict, ledger, independence, evidenceGaps, context: "Local review; original per-lens JSON is preserved beside this report." });
   writeOutput(path.join(outDir, "review-summary.json"), JSON.stringify(report, null, 2) + "\n");
   writeOutput(path.join(outDir, "review-summary.md"), renderReport(report));
 }

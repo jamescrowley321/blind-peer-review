@@ -4,11 +4,18 @@
 // line counts, so the ratio may only ever ADD reviewers, never remove one.
 //
 //   auto, no document files            → code       (exactly today's review)
-//   auto, only document files          → documents  (document lenses only)
+//   auto, only document files          → documents  (document lenses, plus the
+//                                                     security lenses: SECURITY_LENSES)
 //   auto, both, documents ≥ threshold  → mixed      (every code lens, unchanged,
 //                                                     plus the document lenses)
 //   auto, both, documents < threshold  → code
 //   --mode code / documents            → as asked: the caller chose, not the PR
+//
+// Documents mode, auto or explicit, always keeps security, red_team and
+// owasp_llm: Markdown can be imported as agent instructions (`@docs/x.md` from
+// CLAUDE.md) or executed by site tooling (MDX-in-.md, Liquid, VitePress
+// `<script setup>`, doctest globs). The surface-gated ones self-skip when the
+// diff gives them nothing to look at.
 //
 // Padding a code PR with Markdown therefore cannot move its code out of the
 // code lenses' sight (CWE-807 / LLM01, found in review of #256). The threshold
@@ -20,7 +27,9 @@
 // `paths` glob whose extension is a prose format (.txt, .rst, .adoc, …). Never
 // a document, whatever the config says: instruction Markdown that agents
 // execute (CLAUDE.md, AGENTS.md, SKILL.md, .github/, .claude/, agents/,
-// lenses/, prompts/ …) and any file with a code or config extension.
+// lenses/, prompts/ …), build and dependency lists that happen to end in .txt
+// (requirements*.txt, constraints*.txt, CMakeLists.txt …), and any file with a
+// code or config extension.
 //
 // CommonJS so the CI config step (github-script) and the local runners share it.
 
@@ -28,6 +37,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const { parseDiffFiles } = require("./doc-sections.cjs");
 
 const MODES = ["auto", "code", "documents"];
@@ -45,7 +55,18 @@ const INSTRUCTION_PATHS = [
   "**/.github/**", "**/.claude/**", "**/.claude-plugin/**", "**/.cursor/**", "**/.codex/**", "**/.blind-peer-review/**",
   "**/.windsurf/**", "**/.clinerules/**", "**/.gemini/**", "**/.roo/**", "**/.kiro/**", "**/.amazonq/**", "**/.junie/**",
   "**/agents/**", "**/lenses/**", "**/prompts/**", "**/skills/**", "**/commands/**", "**/hooks/**", "**/contracts/**",
+  "**/agents.override.md", "**/crush.md", "**/qwen.md", "**/warp.md",
+  "**/.opencode/**", "**/.continue/**", "**/.trae/**", "**/.augment/**", "**/.openhands/**", "**/memory-bank/**",
+  "**/.agent/**", "**/.agents/**", "**/.kilocode/**",
 ];
+// Build inputs and dependency lists with a prose extension: a `paths` glob
+// such as "**" must not turn them into documents. Lower-case, like the above.
+const BUILD_PATHS = [
+  "**/*requirements*.txt", "**/requirements/**/*.txt", "**/*constraints*.txt",
+  "**/cmakelists.txt", "**/cmakecache.txt", "**/runtime.txt", "**/packages.txt", "**/apt.txt",
+];
+// Kept in every documents-mode review, whatever the configured lens set.
+const SECURITY_LENSES = ["security", "red_team", "owasp_llm"];
 
 /** "documents" | "code" | "auto"; undefined means auto. Anything else is an error. */
 function parseModeFlag(raw) {
@@ -91,7 +112,8 @@ const matchesAny = (p, globs = []) => globs.some((g) => globToRegExp(g).test(p))
  */
 function isDocumentPath(p, documents = {}) {
   if (typeof p !== "string" || !p) return false;
-  if (matchesAny(p.toLowerCase(), INSTRUCTION_PATHS) || matchesAny(p, documents.exclude)) return false;
+  const lower = p.toLowerCase();
+  if (matchesAny(lower, INSTRUCTION_PATHS) || matchesAny(lower, BUILD_PATHS) || matchesAny(p, documents.exclude)) return false;
   return DOCUMENT_EXTENSIONS.test(p) || (PROSE_EXTENSIONS.test(p) && matchesAny(p, documents.paths));
 }
 
@@ -147,6 +169,8 @@ function documentLensKeys(manifest) {
  * The default lens set for a mode. Code mode is the manifest's default set,
  * exactly as before document mode existed; the documents config cannot reach
  * it. Documents mode is the configured `lenses`, else every document lens.
+ * Documents mode then adds SECURITY_LENSES (those the manifest has, not
+ * already listed), so a Markdown-only change still gets a security review.
  * Mixed is the code set (or `codeLenses`, e.g. CI's `enabled`) followed by the
  * document set, deduplicated. A lens library with no document lenses (an
  * older vendored copy) falls back to the code set: fewer lenses is never the
@@ -157,7 +181,10 @@ function lensesForMode({ manifest, mode, documents = {}, codeLenses = null }) {
   if (mode === "code") return [...code];
   const docs = documents.lenses ? [...documents.lenses] : documentLensKeys(manifest);
   if (!docs.length) return [...code];
-  if (mode === "documents") return docs;
+  if (mode === "documents") {
+    const known = new Set(manifest.lenses.map((l) => l.key));
+    return [...docs, ...SECURITY_LENSES.filter((k) => known.has(k) && !docs.includes(k))];
+  }
   // The code list goes through as given (lens-matrix rejects duplicates in it).
   return [...code, ...docs.filter((k) => !code.includes(k))];
 }
@@ -229,7 +256,7 @@ function validateDocumentsConfig(raw, { knownLenses, documentLenses = [], source
   }
   if (raw.budgets !== undefined) {
     if (!object(raw.budgets)) fail("budgets must be an object");
-    const bad = Object.keys(raw.budgets).filter((k) => !(k in BUDGET_CEILINGS));
+    const bad = Object.keys(raw.budgets).filter((k) => !Object.hasOwn(BUDGET_CEILINGS, k));
     if (bad.length) fail(`budgets: unknown key(s): ${bad.join(", ")} (known: ${Object.keys(BUDGET_CEILINGS).join(", ")})`);
     out.budgets = {};
     for (const [k, v] of Object.entries(raw.budgets)) {
@@ -279,6 +306,52 @@ function templateFor(p, documents = {}) {
   return (documents.templates || []).find((t) => matchesAny(p, t.paths)) || null;
 }
 
+// ───────────────────────────── the base-commit config ─────────────────────────────
+
+const CONFIG_PATH = ".blind-peer-review/config.json";
+const DEFAULT_BASES = ["origin/HEAD", "origin/main", "main", "origin/master", "master"];
+
+/** The validated `documents` object of a parsed repo config; {} when absent. */
+function documentsFromConfig(config, manifest, source = CONFIG_PATH) {
+  if (!config || config.documents === undefined) return {};
+  return validateDocumentsConfig(config.documents, { knownLenses: manifest.lenses.map((l) => l.key), documentLenses: documentLensKeys(manifest), source });
+}
+
+/**
+ * The merge base of HEAD and `base` (or the first default branch that
+ * resolves), or null. A ref that starts with "-" is never passed to git.
+ */
+function resolveMergeBase(repo, base = null) {
+  for (const ref of base ? [base] : DEFAULT_BASES) {
+    if (typeof ref !== "string" || !ref || ref.startsWith("-")) continue;
+    const r = spawnSync("git", ["merge-base", "HEAD", ref], { cwd: repo, encoding: "utf8" });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  }
+  return null;
+}
+
+/**
+ * The validated `documents` config as it stands on the BASE side of the
+ * review: the merge base of HEAD and `base` (or the first default branch that
+ * resolves). A branch that edits its own config therefore cannot steer its own
+ * review; its config takes effect once merged, as in CI. `--mode code` reads
+ * nothing, so a code review cannot fail on it.
+ *   Returns { documents, source, commit, warning? }; commit is the merge base
+ *   (null when none resolves, or in code mode).
+ */
+function readBaseDocumentsConfig({ repo, base = null, mergeBase = null, manifest, modeFlag }) {
+  if (parseModeFlag(modeFlag) === "code") return { documents: {}, source: null, commit: null };
+  const commit = mergeBase || resolveMergeBase(repo, base);
+  if (!commit) return { documents: {}, source: null, commit: null, warning: `no base commit found, so ${CONFIG_PATH} "documents" is not applied (it is read from the base, never the branch under review)` };
+  const shown = spawnSync("git", ["show", `${commit}:${CONFIG_PATH}`], { cwd: repo, encoding: "utf8" });
+  if (shown.status !== 0) return { documents: {}, source: null, commit };
+  const source = `${CONFIG_PATH} at ${commit.slice(0, 12)}`;
+  let parsed;
+  try { parsed = JSON.parse(shown.stdout); } catch (e) { throw new Error(`${source}: not valid JSON: ${e.message}`); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${source}: must be a JSON object`);
+  return { documents: documentsFromConfig(parsed, manifest, source), source, commit };
+}
+
 // ───────────────────────────── CI (mode=config) ─────────────────────────────
 
 const parseList = (raw) => String(raw || "").split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean);
@@ -324,7 +397,7 @@ async function run({ core, github, context, env }) {
     if (havePr) {
       const { files } = await listFiles();
       const skipped = selectReviewMode({ files, documents }).nonDocumentFiles;
-      if (skipped.length) core.warning(`review_mode documents: these non-document files get document lenses only: ${list(skipped)}. Use review_mode auto or code to code-review them.`);
+      if (skipped.length) core.warning(`review_mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${list(skipped)}. Use review_mode auto or code to code-review them.`);
     }
   } else if (!havePr) {
     core.warning("review_mode auto: no pull request number, so the changed files are unknown — reviewing as code.");
@@ -348,7 +421,61 @@ async function run({ core, github, context, env }) {
   core.setOutput("enabled", lensesForMode({ manifest, mode, documents, codeLenses }).join("\n"));
 }
 
+// ───────────────────────────── CLI (the check skill) ─────────────────────────────
+
+const CLI_USAGE = "usage: review-mode.cjs --diff <patch> [--mode auto|code|documents] [--base <ref>] [--repo <dir>] [--out <dir>]";
+
+/**
+ * Classify a patch the way the local runners do, for a host that runs the
+ * lenses itself (skills/check): the host model must not decide which files are
+ * documents. Prints one JSON object: { mode, source, reason, lenses,
+ * document_files, non_document_files, merge_base, config_source, warnings }.
+ * `lenses` is the mode's default set; --lens / --skip are applied by the
+ * caller. It removes `<out>/source-context.md` and `<out>/review-sections.json`
+ * left by an earlier run, so a host lens never reads context for another diff.
+ * Exit 0 on success, 2 on misuse or an invalid config.
+ */
+function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = process.cwd() } = {}) {
+  const opt = { diff: null, mode: undefined, base: null, repo: cwd, out: null };
+  const flags = { "--diff": "diff", "--mode": "mode", "--base": "base", "--repo": "repo", "--out": "out" };
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "-h" || a === "--help") { stdout.write(`${CLI_USAGE}\n`); return 0; }
+      if (!Object.hasOwn(flags, a)) throw new Error(`unknown argument ${JSON.stringify(a)}`);
+      const v = argv[++i];
+      if (v === undefined || v.startsWith("-")) throw new Error(`${a} requires a value`);
+      opt[flags[a]] = v;
+    }
+    if (!opt.diff) throw new Error("--diff is required");
+    const mode = parseModeFlag(opt.mode);
+    const repo = path.resolve(cwd, opt.repo);
+    const out = path.resolve(repo, opt.out ?? ".blind-peer-review/out");
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "lenses", "manifest.json"), "utf8"));
+    const diff = fs.readFileSync(path.resolve(cwd, opt.diff), "utf8");
+    const { removeOutput } = require("./safe-output.cjs");
+    for (const f of ["source-context.md", "review-sections.json"]) removeOutput(path.join(out, f));
+    const cfg = readBaseDocumentsConfig({ repo, base: opt.base, manifest, modeFlag: mode });
+    const warnings = cfg.warning ? [cfg.warning] : [];
+    const sel = selectReviewMode({ files: fileStats(diff), override: mode, documents: cfg.documents });
+    if (sel.mode === "documents" && sel.nonDocumentFiles.length) {
+      warnings.push(`review mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${sel.nonDocumentFiles.slice(0, 20).join(", ")}${sel.nonDocumentFiles.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
+    }
+    stdout.write(`${JSON.stringify({
+      mode: sel.mode, source: sel.source, reason: sel.reason, lenses: lensesForMode({ manifest, mode: sel.mode, documents: cfg.documents }),
+      document_files: sel.documentFiles, non_document_files: sel.nonDocumentFiles,
+      merge_base: cfg.commit ?? resolveMergeBase(repo, opt.base), config_source: cfg.source, warnings,
+    }, null, 2)}\n`);
+    return 0;
+  } catch (e) {
+    stderr.write(`review-mode: ${e.message}\n${CLI_USAGE}\n`);
+    return 2;
+  }
+}
+
+if (require.main === module) process.exitCode = cli(process.argv.slice(2));
+
 module.exports = {
-  MODES, DEFAULT_THRESHOLD, parseModeFlag, globToRegExp, matchesAny, isDocumentPath, fileStats, selectReviewMode,
-  documentLensKeys, lensesForMode, validateDocumentsConfig, templateFor, run,
+  MODES, DEFAULT_THRESHOLD, SECURITY_LENSES, parseModeFlag, globToRegExp, matchesAny, isDocumentPath, fileStats, selectReviewMode,
+  documentLensKeys, lensesForMode, validateDocumentsConfig, templateFor, documentsFromConfig, resolveMergeBase, readBaseDocumentsConfig, cli, run,
 };

@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -160,6 +160,12 @@ test("parseDiff handles spaces (git's trailing tab) and C-quoted paths", () => {
   ].join("\n");
   const files = parseDiff(diff);
   assert.deepEqual(files.map((f) => f.path), ["d d/new f.md", "café.md"]);
+});
+
+test("parseDiff reads diff.mnemonicPrefix and diff.noprefix paths, and a leading BOM", () => {
+  const file = (src, dst, path) => [`diff --git ${src}${path} ${dst}${path}`, `--- ${src}${path}`, `+++ ${dst}${path}`, "@@ -1 +1 @@", "-x", "+y"];
+  const diff = "\uFEFF" + [...file("i/", "w/", "docs/a.md"), ...file("c/", "i/", "docs/b.md"), ...file("", "", "a/notes.md"), ...file("a/", "b/", "w/c.md")].join("\n");
+  assert.deepEqual(parseDiff(diff).map((f) => f.path), ["docs/a.md", "docs/b.md", "a/notes.md", "w/c.md"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -651,6 +657,22 @@ test("prior uses are searched in the base tree only", (t) => {
   assert.ok(!allText(bundle).includes("mentioned on the head only"));
 });
 
+test("the branch's own .gitattributes cannot hide base-commit prior uses (CWE-807)", (t) => {
+  const fx = repoFixture(t);
+  // Committed AND left in the working tree: git grep would read it from there.
+  change(fx, {
+    ".gitattributes": "*.md binary\n*.md -text -diff\n",
+    "docs/proposal.md": "# Widget registry\n\nThe **Dispatcher** is new.\n",
+  });
+  // The runner's own diff is textual (--text), whatever the attributes say.
+  const diff = execFileSync("git", ["diff", "--text", `${fx.base}...HEAD`], { cwd: fx.repo, encoding: "utf8" });
+  const bundle = buildSourceContext({ repoDir: fx.repo, base: "main", diff, prBody: "" });
+  assert.equal(bundle.ok, true, JSON.stringify(bundle.error));
+  const byTerm = Object.fromEntries(bundle.prior_uses.searched.map((s) => [s.term, s]));
+  assert.deepEqual(byTerm["Widget registry"].hits.map((h) => h.path).sort(), ["docs/legacy.md", "docs/plans/q3 roadmap.md"]);
+  assert.deepEqual(byTerm.Dispatcher.hits.map((h) => h.path), ["docs/decisions/0002-queue.md"]);
+});
+
 test("git grep treats hostile terms literally and never through a shell", (t) => {
   const fx = repoFixture(t);
   const marker = join(fx.repo, "pwned");
@@ -865,4 +887,60 @@ test("a full document-review-mode (#256) config parses; index and budgets stay s
   bad({ ...config.documents, surprise: true }, /unknown key.*surprise/);
   bad({ ...config.documents, index: { glossary: ["../x.md"] } }, /glob/);
   bad({ ...config.documents, budgets: { maxDocuments: 0 } }, /maxDocuments/);
+});
+
+// ── #261 review: header parsing, status and end marker, safe output ──
+
+test("parseDiff: an unquoted path with a space next to a C-quoted path loses its b/ prefix", () => {
+  const diff = [
+    'diff --git a/a b.md "b/caf\\303\\251.md"',
+    "similarity index 90%",
+    "rename from a b.md",
+    'rename to "caf\\303\\251.md"',
+    "--- a/a b.md\t",
+    '+++ "b/caf\\303\\251.md"',
+    "@@ -1 +1 @@", "-x", "+y",
+  ].join("\n");
+  assert.deepEqual(parseDiff(diff).map((f) => f.path), ["café.md"]);
+});
+
+test("parseDiff: the rename to / copy to path wins, even under noprefix", () => {
+  const diff = [
+    "diff --git 1/intro.md 2/intro.md", "similarity index 90%", "rename from 1/intro.md", "rename to 2/intro.md",
+    "--- 1/intro.md", "+++ 2/intro.md", "@@ -1 +1 @@", "-x", "+y",
+    "diff --git docs/a.md docs/copy.md", "similarity index 90%", "copy from docs/a.md", "copy to docs/copy.md",
+    "--- docs/a.md", "+++ docs/copy.md", "@@ -1 +1 @@", "-x", "+z",
+  ].join("\n");
+  assert.deepEqual(parseDiff(diff).map((f) => f.path), ["2/intro.md", "docs/copy.md"]);
+});
+
+test("rendered: an explicit Status line and an end marker, ok or failed", (t) => {
+  const fx = repoFixture(t);
+  const good = buildSourceContext({ repoDir: fx.repo, base: "main", diff: change(fx, { "docs/p.md": "# P\n" }), prBody: "" });
+  assert.match(good.rendered, /^Status: ok$/m);
+  assert.match(good.rendered, /\n----- END OF SOURCE CONTEXT BUNDLE \(bpr\.source-context\/v1\) -----$/);
+  const bad = buildSourceContext({ repoDir: fx.repo, base: "no-such-ref", diff: "", prBody: "" });
+  assert.match(bad.rendered, /^Status: FAILED \(base_unresolved\)/m);
+  assert.match(bad.rendered, /END OF SOURCE CONTEXT BUNDLE/);
+});
+
+test("CLI --out writes the rendered bundle through the safe writer and refuses a symlinked out dir", (t) => {
+  const fx = repoFixture(t);
+  const diffFile = join(fx.repo, "..", `${fx.repo.split("/").pop()}.patch`);
+  writeFileSync(diffFile, change(fx, { "docs/p.md": "# P\n" }));
+  t.after(() => rmSync(diffFile, { force: true }));
+  const out = join(fx.repo, ".blind-peer-review/out/source-context.md");
+  const ok = cli(["--base", "main", "--diff", diffFile, "--repo-dir", fx.repo, "--out", out]);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, "");
+  assert.match(readFileSync(out, "utf8"), /^Status: ok$/m);
+
+  const elsewhere = mkdtempSync(join(tmpdir(), "bpr-elsewhere-"));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  rmSync(join(fx.repo, ".blind-peer-review/out"), { recursive: true, force: true });
+  symlinkSync(elsewhere, join(fx.repo, ".blind-peer-review/out"));
+  const refused = cli(["--base", "main", "--diff", diffFile, "--repo-dir", fx.repo, "--out", out]);
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, /symlink/);
+  assert.equal(existsSync(join(elsewhere, "source-context.md")), false);
 });

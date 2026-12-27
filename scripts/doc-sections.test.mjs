@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { splitSections, parseDiffFiles, changedSections, renderSectionIndex, attachContext } = require("./doc-sections.cjs");
+const { splitSections, parseDiffFiles, headerPaths, changedSections, renderSectionIndex, attachContext } = require("./doc-sections.cjs");
 
 const md = (...lines) => lines.join("\n");
 const headings = (doc) => splitSections(doc).sections.map((s) => s.heading);
@@ -305,6 +305,69 @@ test("a +++ line inside a hunk body is content, not a header", () => {
   const [f] = parseDiffFiles(diff);
   assert.equal(f.path, "a.md");
   assert.deepEqual(f.added, [2]);
+});
+
+// ── byte-order marks and non-default diff prefixes (#256 review) ──
+
+test("a diff that starts with a byte-order mark still parses its first file", () => {
+  const diff = "\uFEFF" + md("diff --git a/a.md b/a.md", "--- a/a.md", "+++ b/a.md", "@@ -1 +1,2 @@", " x", "+y", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.path, f.added]), [["a.md", [2]]]);
+});
+
+test("a file with a BOM agrees with a diff that shows the BOM on new line 1", () => {
+  // Both sides lose the BOM before the comparison, so the split is not marked partial.
+  const diff = md("diff --git a/a.md b/a.md", "new file mode 100644", "--- /dev/null", "+++ b/a.md", "@@ -0,0 +1,3 @@", "+\uFEFF# Title", "+", "+Body.", "");
+  const [f] = changedSections({ diff, readFile: () => "\uFEFF# Title\n\nBody.\n", isDocument: () => true });
+  assert.equal(f.partial, false);
+  assert.deepEqual(f.sections.map((s) => [s.heading, s.addedLines]), [["Title", [1, 2, 3]]]);
+});
+
+const prefixed = (src, dst, path = "docs/a b.md") => md(`diff --git ${src}${path} ${dst}${path}`, `index 1111111..2222222 100644`, `--- ${src}${path}`, `+++ ${dst}${path}`, "@@ -1 +1,2 @@", " # A", "+new", "");
+
+test("diff.mnemonicPrefix paths (c/ i/ w/ o/, and 1/ 2/ for --no-index) are stripped like a/ and b/", () => {
+  for (const [src, dst] of [["i/", "w/"], ["c/", "w/"], ["c/", "i/"], ["o/", "w/"], ["1/", "2/"], ["a/", "b/"],
+    ["b/", "a/"], ["w/", "i/"], ["w/", "c/"], ["i/", "c/"], ["w/", "o/"], ["2/", "1/"]]) {
+    const [f] = parseDiffFiles(prefixed(src, dst));
+    assert.deepEqual([f.path, f.oldPath, f.status], ["docs/a b.md", "docs/a b.md", "modified"], `${src} ${dst}`);
+  }
+});
+
+test("diff.noprefix paths are taken as written, even a path that starts with a/", () => {
+  for (const path of ["docs/a b.md", "a/notes.md", "b/x.md", "w/y.md"]) {
+    const [f] = parseDiffFiles(prefixed("", "", path));
+    assert.deepEqual([f.path, f.oldPath], [path, path], path);
+  }
+});
+
+test("a diff.noprefix rename from a/… to b/… keeps the rename lines' paths", () => {
+  const diff = md("diff --git a/x.md b/x.md", "similarity index 90%", "rename from a/x.md", "rename to b/x.md", "--- a/x.md", "+++ b/x.md", "@@ -1 +1 @@", "-x", "+y", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path, f.status]), [["a/x.md", "b/x.md", "renamed"]]);
+});
+
+test("an unquoted path with a space next to a C-quoted path parses, prefixes stripped", () => {
+  const diff = md('diff --git a/a b.md "b/caf\\303\\251.md"', "similarity index 90%", "rename from a b.md", 'rename to "caf\\303\\251.md"',
+    "--- a/a b.md\t", '+++ "b/caf\\303\\251.md"', "@@ -1 +1 @@", "-x", "+y", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path]), [["a b.md", "café.md"]]);
+  const { paths, prefix } = headerPaths('a/a b.md "b/caf\\303\\251.md"');
+  assert.deepEqual([paths, prefix], [["a b.md", "café.md"], ["a/", "b/"]]);
+  const rev = headerPaths('"a/caf\\303\\251.md" b/a b.md');
+  assert.deepEqual([rev.paths, rev.prefix], [["café.md", "a b.md"], ["a/", "b/"]]);
+});
+
+test("copy from / copy to set the copy's paths", () => {
+  const diff = md("diff --git docs/a.md docs/copy.md", "similarity index 90%", "copy from docs/a.md", "copy to docs/copy.md",
+    "--- docs/a.md", "+++ docs/copy.md", "@@ -1 +1 @@", "-x", "+z", "");
+  assert.deepEqual(parseDiffFiles(diff).map((f) => [f.oldPath, f.path, f.status]), [["docs/a.md", "docs/copy.md", "copied"]]);
+});
+
+test("a mnemonic-prefix new file and a rename keep their real paths", () => {
+  const added = md("diff --git i/docs/new.md w/docs/new.md", "new file mode 100644", "--- /dev/null", "+++ w/docs/new.md", "@@ -0,0 +1 @@", "+# New", "");
+  assert.deepEqual(parseDiffFiles(added).map((f) => [f.path, f.status]), [["docs/new.md", "added"]]);
+  const renamed = md("diff --git c/docs/old.md w/docs/new.md", "similarity index 90%", "rename from docs/old.md", "rename to docs/new.md",
+    "--- c/docs/old.md", "+++ w/docs/new.md", "@@ -1 +1 @@", "-x", "+y", "");
+  assert.deepEqual(parseDiffFiles(renamed).map((f) => [f.oldPath, f.path, f.status]), [["docs/old.md", "docs/new.md", "renamed"]]);
+  const binary = md("diff --git i/docs/img.md w/docs/img.md", "Binary files i/docs/img.md and w/docs/img.md differ", "");
+  assert.deepEqual(parseDiffFiles(binary).map((f) => [f.path, f.oldPath]), [["docs/img.md", "docs/img.md"]]);
 });
 
 // ── mapping a diff onto sections ──

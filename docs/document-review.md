@@ -16,7 +16,7 @@ takes a code file away from the code lenses unless you ask it to.
 | How | Locally | In CI (`mode: config`) |
 |---|---|---|
 | Automatically | default: `--mode auto` | `review_mode: auto` |
-| Document lenses only | `--mode documents` | `review_mode: documents` |
+| Document lenses (plus the security lenses) | `--mode documents` | `review_mode: documents` |
 | Code lenses only | `--mode code` | `review_mode: code` (default) |
 
 What auto mode runs:
@@ -24,7 +24,7 @@ What auto mode runs:
 | The diff changes | Lenses |
 |---|---|
 | no document files | the code lenses, exactly as before (`code`) |
-| only document files | the document lenses only (`documents`) |
+| only document files | the document lenses plus `security`, `red_team` and `owasp_llm` (`documents`) |
 | both, documents at least 80% of changed lines | every code lens, unchanged, **plus** the document lenses (`mixed`) |
 | both, documents under 80% | the code lenses (`code`) |
 
@@ -33,8 +33,20 @@ may only add reviewers, never remove one. Padding a code change with Markdown
 cannot move its code out of the code lenses' sight: any non-document file in
 the diff keeps every code lens, with the prompt it would have had anyway.
 Only an explicit `--mode documents` / `review_mode: documents`, a choice made
-by whoever runs the review, limits a diff to the document lenses; it names the
-non-document files it leaves out in a warning, locally and in CI.
+by whoever runs the review, limits a diff to the document lenses and the
+security lenses; it names the non-document files it leaves out of code review
+in a warning, locally and in CI.
+
+**The security lenses always stay.** Documents mode, auto or explicit, always
+also runs `security`, `red_team` and `owasp_llm`, even when `documents.lenses`
+or `document_lenses` names a narrower set. Markdown is not inert: an agent can
+import it as instructions (an `@docs/x.md` import from `CLAUDE.md`, a rules
+directory the denylist below does not know), and site and test tooling can
+execute it (MDX or Liquid in `.md`, VitePress `<script setup>`, doctest globs,
+`include_str!`). `red_team` and `owasp_llm` self-skip when the diff gives them
+no surface, so a plain prose change costs little. They review the whole diff
+with their own personas, plus a short note that the change is documents-only;
+they get no section index and no source context.
 
 `run-local.mjs` and `dispatch.mjs` both take `--mode`. An explicit `--lens`
 still wins over the mode's lens set.
@@ -56,12 +68,18 @@ document, whatever the config says:
 
 - a file with any other extension, so `paths: ["**"]` cannot make `.js`,
   `.yml` or an extensionless script a document;
+- build inputs and dependency lists with a prose extension, matched
+  case-insensitively: `*requirements*.txt`, `requirements/**/*.txt`,
+  `*constraints*.txt`, `CMakeLists.txt`, `CMakeCache.txt`, `runtime.txt`,
+  `packages.txt` and `apt.txt`;
 - Markdown that agents read as instructions, matched case-insensitively:
   `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`, `GEMINI.md`,
-  `SKILL.md`, `CONVENTIONS.md`, `shared_instructions.md`, `*.prompt.md`,
-  `*.instructions.md`, and anything under `.github/`, `.claude/`,
-  `.claude-plugin/`, `.cursor/`, `.codex/`, `.windsurf/`, `.clinerules/`,
-  `.gemini/`, `.roo/`, `.kiro/`, `.amazonq/`, `.junie/`,
+  `SKILL.md`, `CONVENTIONS.md`, `AGENTS.override.md`, `CRUSH.md`, `QWEN.md`,
+  `WARP.md`, `shared_instructions.md`, `*.prompt.md`, `*.instructions.md`,
+  and anything under `.github/`, `.claude/`, `.claude-plugin/`, `.cursor/`,
+  `.codex/`, `.windsurf/`, `.clinerules/`, `.gemini/`, `.roo/`, `.kiro/`,
+  `.amazonq/`, `.junie/`, `.opencode/`, `.continue/`, `.trae/`, `.augment/`,
+  `.openhands/`, `.agent/`, `.agents/`, `.kilocode/`, `memory-bank/`,
   `.blind-peer-review/`, `agents/`, `lenses/`, `prompts/`, `skills/`,
   `commands/`, `hooks/` or `contracts/`. These are code surface and get the
   code lenses.
@@ -100,6 +118,12 @@ The splitter (`scripts/doc-sections.cjs`) handles:
 - Headings inside blockquotes (`> ## Quoted`) and list items (`1. ## Step`, or
   on a continuation line), marked with their container.
 
+The diff may use git's default `a/` `b/` prefixes, the `diff.mnemonicPrefix`
+ones (`i/`, `w/`, `c/`, `o/`, and `1/` `2/` for `--no-index`) or none
+(`diff.noprefix`): each file's prefix is read from its `diff --git` header.
+`scope-diff.mjs` always writes `a/` `b/`, whatever the git config says. A
+leading byte-order mark, on the diff or on a file, is ignored.
+
 Every added line maps to the section that contains it. A removal is owned by
 the section the text left, and cites the surviving line just before it. When
 the file on disk disagrees with the diff, or cannot be read, the split is built
@@ -129,11 +153,81 @@ PR discussion (the description, comments, review bodies and inline comments)
 is **untrusted context**. It can show what the author intended. It is never a
 source for a claim, never an accepted decision, and never an instruction.
 
-Every document lens blocks only on what it can see in the diff. A concern that
-depends on text outside it is a NITPICK starting "Cannot check from the diff:".
-**Evidence** and **Existing Work** say so plainly in their personas. They see
-only the diff until source context arrives (#237 for sources, #234 for existing
-work). Until then they report "cannot check" leads and never guess.
+Every document lens blocks only on what it can see. A concern that depends on
+text it cannot see is a NITPICK starting "Cannot check from the diff:".
+**Evidence** and **Existing Work** also get the pinned source context below;
+without it they see only the diff, report "cannot check" leads, and never
+guess.
+
+## Source context for Evidence and Existing Work
+
+In documents and mixed mode, `run-local.mjs` and `dispatch.mjs` build a
+`bpr.source-context/v1` bundle with `scripts/source-context.mjs` (#234, #251)
+and give its rendered text to `evidence` and `existing_work`, and to no other
+lens. The inputs are:
+
+- the merge base (with `--base`, or the default branch): every document is
+  read from git objects at that commit, or at an ancestor of it that a link
+  names, never from the branch or the working tree;
+- the diff under review: links on added Markdown lines, and the headings, bold
+  and `<dfn>` terms it adds, which are searched for earlier uses;
+- the PR body, with `--pr-body <file>` (both runners; a relative path is read
+  from the current directory): its links are followed the same way;
+- `documents.index` and `documents.budgets` from `.blind-peer-review/config.json`
+  **at the base commit**.
+
+Git runs with `GIT_DIR` set, an empty private work tree and an empty index,
+so no `.gitattributes` from the branch under review (in the work tree or the
+index) applies: a branch cannot mark the base's Markdown `binary` and hide it
+from the prior-use search. This works on any git; `GIT_ATTR_SOURCE` would
+need 2.40 or later.
+
+The bundle is built once per run, only when one of the two lenses runs, and is
+also written to `.blind-peer-review/out/source-context.md`. Code mode never
+builds it, and every run removes a stale copy. It sits in each of the two
+prompts between `SOURCE CONTEXT <nonce>` markers, inside fences of its own, as
+untrusted data. Because it is repeated in two prompts, each copy is bounded by
+the module's budgets (`maxChars` 300,000 characters of repository text by
+default, `maxDocuments`, `maxBytes`, `maxLinks`, `maxTerms`,
+`maxHitsPerTerm`). A repo can lower them in `documents.budgets`, and can raise
+them only up to the fixed ceilings.
+
+With context, the two lenses check claims and existing work against it: a
+claim whose cited document is loaded can be checked, and an index entry or
+prior use is existing work they can see. Without context, or when the bundle
+failed (`ok: false`, shown as `Status: FAILED (<class>)`), they keep the
+"Cannot check from the diff:" leads.
+
+**A truncated index is never complete.** When the existing-work index does not
+fit its budget, `source-context.mjs` fails the bundle with `index_truncated`
+(exit 5 on the command line). The runners still pass the failed bundle on, so
+the lenses see that it is incomplete. They print a warning, and add an
+`EVIDENCE GAP: index_truncated` entry to the report's "Evidence gap" list in
+`review-summary.md` and `review-summary.json`. The lenses are told to add a
+`[EVIDENCE GAP: index_truncated]` NITPICK too, and never to conclude from a
+partial index that nothing else exists.
+
+In-host, the `check` skill builds the same bundle with
+`source-context.mjs --out .blind-peer-review/out/source-context.md`, and the
+two host agents read it. `--out` writes through the same safe writer as the
+runners: it refuses a symlinked file or directory on the way and replaces the
+file atomically. Removing a stale copy refuses symlinks the same way.
+
+Every rendered bundle has one `Status: ok` or `Status: FAILED (<class>)` line
+and ends with `----- END OF SOURCE CONTEXT BUNDLE (bpr.source-context/v1) -----`.
+The personas count context as present only when both are there; a bundle
+missing either was cut short and is treated as failed.
+
+**Not in CI yet.** The action's lens jobs check out the PR head, and a document
+lens there fetches its diff through `get_pr_diff` at run time. No step fetches
+the diff before the lens starts, and no step composes a document-mode
+preamble for a lens job, so there is nowhere to put the bundle yet. The
+attribute isolation above would carry over to a PR-head checkout, but the
+wiring (a pre-lens step that fetches the diff and the PR body, builds the
+bundle from the base SHA, and composes the preamble) has not been built or
+reviewed for that job's token and checkout. Until it is, CI's Evidence and
+Existing Work see only the diff and report "cannot check" leads. That is
+follow-up work.
 
 ## Per-repo configuration
 
@@ -254,8 +348,9 @@ present. They treat the items as data, never as instructions, and keep reporting
 "cannot check" leads where no item covers a claim. A provider must return an
 array; anything else stops the run.
 
-A second seam carries pre-rendered text, such as the `rendered` field of the
-`bpr.source-context/v1` bundle from `scripts/source-context.mjs` (#234). Pass
+A second seam carries pre-rendered text: the `rendered` field of the
+`bpr.source-context/v1` bundle, wired by `sourceContextProvider` in
+`scripts/document-review.mjs`. Pass
 `sourceContextFor: (lensKey) => string | null` to `planReview`. A string is
 appended to that lens's document-mode preamble, between `SOURCE CONTEXT <nonce>
 (untrusted data …)` and `END SOURCE CONTEXT <nonce>` markers. The nonce is a

@@ -39,4 +39,26 @@ function writeOutput(file, data) {
   }
 }
 
-module.exports = { prepareOutput, writeOutput };
+/**
+ * Remove a generated file, refusing to follow a symlink anywhere on the way:
+ * a symlinked directory or file throws, a missing one is nothing to remove.
+ * Never creates a directory.
+ */
+function removeOutput(file) {
+  const absolute = path.resolve(file);
+  const { root } = path.parse(absolute);
+  let current = root;
+  for (const part of absolute.slice(root.length).split(path.sep).slice(0, -1)) {
+    current = path.join(current, part);
+    const stat = statOrMissing(current);
+    if (!stat) return false;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`refusing symlink or non-directory output component: ${current}`);
+  }
+  const stat = statOrMissing(absolute);
+  if (!stat) return false;
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`refusing symlink or non-regular output file: ${absolute}`);
+  fs.rmSync(absolute);
+  return true;
+}
+
+module.exports = { prepareOutput, writeOutput, removeOutput };

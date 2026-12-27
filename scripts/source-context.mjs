@@ -37,21 +37,27 @@
 //
 // Markdown only: no PDF, table or binary extraction.
 //
-// Inputs: the diff must use git's default a/ and b/ prefixes (no
-// diff.noprefix or mnemonicPrefix). maxChars bounds repository text (document
+// Inputs: a unified git diff, with git's default a/ b/ prefixes, the
+// diff.mnemonicPrefix ones, or none (diff.noprefix); each file's prefix is read
+// from its `diff --git` header (doc-sections.cjs headerPaths). maxChars bounds repository text (document
 // content, index summaries, prior-use lines); quoted link targets, terms and
 // overrun details are bounded by maxLinks, MAX_LISTED and MAX_SCAN_CHARS instead:
 // past a limit, links, unsearched terms and skipped index files become counts.
 //
-// Integration: scripts/dispatch.mjs readConfig allows only reviewer, model and
-// command today, so a config that sets "documents" must be added to its
-// allowlist when document review mode (#233) wires this module in.
+// Integration: the local runners build this bundle in document review mode
+// (scripts/document-review.mjs sourceContextProvider) for the evidence and
+// existing_work lenses only.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const { headerPaths: diffHeaderPaths } = createRequire(import.meta.url)("./doc-sections.cjs");
+const { writeOutput } = createRequire(import.meta.url)("./safe-output.cjs");
 
 export const SCHEMA = "bpr.source-context/v1";
 export const CONFIG_PATH = ".blind-peer-review/config.json";
@@ -87,6 +93,9 @@ export const EXIT = Object.freeze({
   index_truncated: 5,
   git_failed: 6,
 });
+
+/** The last line of every rendered bundle; without it the bundle is truncated. */
+export const END_MARKER = `----- END OF SOURCE CONTEXT BUNDLE (${SCHEMA}) -----`;
 
 export const TRUST_NOTICE =
   "All text loaded into this bundle (document content, index titles, headings and terms, " +
@@ -126,10 +135,38 @@ export class SourceContextError extends Error {
 // Replace refs could substitute an object for the one the sha names.
 const GIT_ENV = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0" };
 
+// Every read here is of git objects, yet git still reads .gitattributes from
+// the WORK TREE (git grep -I honours `binary` / `-diff`), and the work tree is
+// the branch under review: a branch could hide base-commit Markdown from the
+// prior-use search. So each repository is read with GIT_DIR set and
+// GIT_WORK_TREE pointed at an empty private directory, where no
+// .gitattributes exists, and an empty index. GIT_ATTR_SOURCE would also do,
+// but needs git 2.40+.
+let emptyTree = null;
+const gitDirs = new Map();
+function isolatedEnv(repoDir) {
+  if (!gitDirs.has(repoDir)) {
+    const r = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: repoDir, env: GIT_ENV, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    gitDirs.set(repoDir, r.status === 0 ? r.stdout.trim() : null);
+  }
+  const gitDir = gitDirs.get(repoDir);
+  if (!gitDir) return GIT_ENV; // not a repository: the command fails as it would have
+  if (!emptyTree) {
+    emptyTree = mkdtempSync(join(tmpdir(), "bpr-srcctx-empty-"));
+    process.once("exit", () => { try { rmSync(emptyTree, { recursive: true, force: true }); } catch { /* best effort */ } });
+  }
+  // An index that does not exist, too: with no work-tree copy git falls back
+  // to the .gitattributes in the INDEX, which is the branch's as well.
+  return { ...GIT_ENV, GIT_DIR: gitDir, GIT_WORK_TREE: emptyTree, GIT_INDEX_FILE: join(emptyTree, "index") };
+}
+
 function gitRaw(repoDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) {
+  const env = isolatedEnv(repoDir);
   return spawnSync("git", ["-c", "core.quotePath=false", ...args], {
-    cwd: repoDir,
-    env: GIT_ENV,
+    // Run from the empty work tree itself: from a directory outside it, git
+    // still finds the repository's own .gitattributes.
+    cwd: env.GIT_WORK_TREE ?? repoDir,
+    env,
     maxBuffer,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -228,12 +265,14 @@ function unquoteCPath(s) {
   return Buffer.from(bytes).toString("utf8");
 }
 
-function headerPath(rest) {
+function headerPath(rest, prefix = "b/") {
   // git appends a TAB to ---/+++ names that contain a space.
   const raw = rest.replace(/\t$/, "");
   if (raw === "/dev/null") return null;
   const p = unquoteCPath(raw);
-  return p.replace(/^[ab]\//, "");
+  // The destination prefix this file's `diff --git` header uses: b/ by
+  // default, w/ i/ … under diff.mnemonicPrefix, none under diff.noprefix.
+  return prefix && p.startsWith(prefix) ? p.slice(prefix.length) : p;
 }
 
 /**
@@ -257,7 +296,8 @@ export function parseDiff(diff) {
     }
     return codeFence !== null;
   };
-  for (const line of String(diff || "").split("\n")) {
+  let dstPrefix = "b/", movedTo = null;
+  for (const line of String(diff || "").replace(/^\uFEFF/, "").split("\n")) {
     if (oldLeft > 0 || newLeft > 0) {
       if (line.startsWith("+")) {
         const text = line.slice(1);
@@ -272,9 +312,11 @@ export function parseDiff(diff) {
       oldLeft = newLeft = 0; // malformed hunk: fall through to header parsing
     }
     if (line.startsWith("\\")) continue;
-    if (line.startsWith("diff --git ")) { cur = null; continue; }
+    if (line.startsWith("diff --git ")) { cur = null; movedTo = null; dstPrefix = diffHeaderPaths(line.slice("diff --git ".length)).prefix[1]; continue; }
+    // A rename or copy names its new path exactly, with no prefix: it wins.
+    if (line.startsWith("rename to ") || line.startsWith("copy to ")) { movedTo = unquoteCPath(line.slice(line.indexOf(" to ") + 4)); continue; }
     if (line.startsWith("+++ ")) {
-      const p = headerPath(line.slice(4));
+      const p = movedTo ?? headerPath(line.slice(4), dstPrefix);
       cur = p === null ? null : { path: p, added: [] };
       if (cur) files.push(cur);
       continue;
@@ -1041,7 +1083,10 @@ export function renderBundle(bundle) {
     "terms and budget details are quoted from the change under review or its PR body, and are labelled so.",
     "",
   );
-  if (!bundle.ok) {
+  // Always one Status line, and an end marker after the last block: a reader
+  // that finds either missing has a truncated bundle and must treat it as failed.
+  if (bundle.ok) out.push("Status: ok", "");
+  else {
     out.push(`Status: FAILED (${bundle.error?.class ?? "unknown"}). This context is incomplete and must not be treated as a full picture of existing work.`, "");
     if (bundle.error?.message) {
       const f = fence("error", bundle.error.message);
@@ -1064,7 +1109,7 @@ export function renderBundle(bundle) {
   if (invisible) {
     out.push(`Invisible or bidirectional-control characters: ${invisible}, shown inside the fences as <U+XXXX>. Hidden text is a finding.`);
   }
-  out.push("", ...blocks);
+  out.push("", ...blocks, END_MARKER);
   return out.join("\n");
 }
 
@@ -1072,11 +1117,11 @@ export function renderBundle(bundle) {
 // CLI
 // ---------------------------------------------------------------------------
 
-const USAGE = "usage: source-context.mjs --base <ref> --diff <file|-> [--pr-body <file>] [--repo owner/name] [--repo-dir <dir>] [--json]";
+const USAGE = "usage: source-context.mjs --base <ref> --diff <file|-> [--pr-body <file>] [--repo owner/name] [--repo-dir <dir>] [--json] [--out <file>]";
 
 export function parseArgs(argv) {
-  const opt = { base: null, diff: null, prBody: null, repo: null, repoDir: process.cwd(), json: false };
-  const flags = { "--base": "base", "--diff": "diff", "--pr-body": "prBody", "--repo": "repo", "--repo-dir": "repoDir" };
+  const opt = { base: null, diff: null, prBody: null, repo: null, repoDir: process.cwd(), json: false, out: null };
+  const flags = { "--base": "base", "--diff": "diff", "--pr-body": "prBody", "--repo": "repo", "--repo-dir": "repoDir", "--out": "out" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") { opt.json = true; continue; }
@@ -1106,7 +1151,13 @@ function main(argv) {
     return EXIT.usage;
   }
   const bundle = buildSourceContext({ repoDir: resolve(opt.repoDir), base: opt.base, diff, prBody, repo: opt.repo });
-  process.stdout.write(opt.json ? `${JSON.stringify(bundle, null, 2)}\n` : `${bundle.rendered}\n`);
+  const text = opt.json ? `${JSON.stringify(bundle, null, 2)}\n` : `${bundle.rendered}\n`;
+  if (opt.out) {
+    // Through the safe writer: no symlinked file or directory on the way, and
+    // an atomic rename, so a reader never sees half a bundle.
+    try { writeOutput(resolve(opt.out), text); }
+    catch (e) { process.stderr.write(`error: ${e.message}\n`); return EXIT.usage; }
+  } else process.stdout.write(text);
   if (bundle.ok) return EXIT.ok;
   process.stderr.write(`error: ${bundle.error.class}: ${bundle.error.message}\n`);
   return EXIT[bundle.error.class] ?? EXIT.git_failed;

@@ -44,20 +44,33 @@ local twin of the CI merge gate; the personas are the same markdown files.
 ## 2. Choose the lenses
 
 - Read `${CLAUDE_PLUGIN_ROOT}/lenses/manifest.json` — the lens registry.
-- Default set = every lens in the manifest with `default_enabled: true`. Read
-  the flag; do not hard-code a list here, or a lens added upstream silently
-  stops running. Lenses with `"mode": "documents"` are document lenses and are
-  off by default: they run only in document review mode
-  (`${CLAUDE_PLUGIN_ROOT}/docs/document-review.md`). When the diff changes
-  only Markdown documents, select the document lenses instead of the default
-  set. When it changes documents and code, and at least 80% of its changed
-  lines are documents, ADD the document lenses to the default set: never drop
-  a code lens because a diff is mostly Markdown. Instruction Markdown
-  (CLAUDE.md, AGENTS.md, SKILL.md, agents/, lenses/, .github/ …) is code, not
-  a document. With a dispatched reviewer, let `dispatch.mjs` pick in step 4
-  (auto by default; `--mode documents` only when the user asks for a
-  document-only review): it picks the lenses and writes the section index they
-  read.
+- Classify the diff with the bundled helper. Do NOT decide yourself which files
+  are documents or which mode applies:
+
+  ```
+  node ${CLAUDE_PLUGIN_ROOT}/scripts/review-mode.cjs \
+    --diff .blind-peer-review/out/review-diff.patch --repo . [--base <ref>] [--mode documents|code]
+  ```
+
+  Pass `--base` when the user gave one, and `--mode` only when the user asked
+  for a document-only or code-only review (the default is auto). It prints one
+  JSON object: `mode` (`code`, `documents` or `mixed`), `reason`, `lenses` (the
+  mode's default set), `document_files`, `non_document_files`, `merge_base`,
+  `config_source` and `warnings`. It reads the repo's `documents` config from
+  the merge base, never from the branch under review, and removes any
+  `source-context.md` or `review-sections.json` an earlier run left in
+  `.blind-peer-review/out/`. It refuses (exit 2) when that directory, or any
+  directory above it, is a symlink. If it exits non-zero, stop and report its error.
+  Repeat every warning to the user.
+- The default set is that `lenses` array, as printed. Do not hard-code a list
+  here, and do not edit it: in code mode it is every manifest lens with
+  `default_enabled: true`; in documents mode it is the document lenses plus
+  `security`, `red_team` and `owasp_llm`, because Markdown can be imported as
+  agent instructions or executed by site tooling; in mixed mode it is every
+  code lens plus the document lenses. Never drop a code lens because a diff is
+  mostly Markdown. With a dispatched reviewer, `dispatch.mjs` repeats the same
+  choice in step 4 and writes the section index and source context itself
+  (`${CLAUDE_PLUGIN_ROOT}/docs/document-review.md`).
 - Four of them carry an `activation` other than `always` and self-skip when the
   diff has no matching surface (`red_team` → auth/crypto/infra, `owasp_web` →
   web/HTTP, `owasp_llm` → LLM/AI). A self-skip is a PASS with an explaining
@@ -68,6 +81,25 @@ local twin of the CI merge gate; the personas are the same markdown files.
 - Validate every requested/removed key against the manifest and stop on unknown
   keys. Deduplicate the final selected set. If no lenses remain after selection
   and skips, stop with an error; zero reviewers cannot produce PASS.
+- **Source context (host only, documents or mixed mode).** If the final set
+  includes `evidence` or `existing_work` and the mode is not `code`, build the
+  pinned source context for them, from the merge base the helper printed:
+
+  ```
+  node ${CLAUDE_PLUGIN_ROOT}/scripts/source-context.mjs --base <merge_base> \
+    --diff .blind-peer-review/out/review-diff.patch --out .blind-peer-review/out/source-context.md
+  ```
+
+  Use `--out`, never a shell redirect: it refuses a symlinked output file or
+  directory and writes atomically, so a lens never reads half a bundle. It
+  reads git objects at that commit only. Exit 0 is a complete bundle
+  (`Status: ok`). Exits 3 to 6 (5 is `index_truncated`) write a bundle marked
+  `Status: FAILED`: keep it, tell the user, and list it under an "Evidence
+  gap" heading in your summary. It is never a complete picture of existing
+  work. ANY other exit code (2, a crash, a signal, a missing `node`) is an
+  error: remove `.blind-peer-review/out/source-context.md` if it exists,
+  report the error, and run the two lenses without context. With no
+  `merge_base`, skip this step; the two lenses then see only the diff.
 
 ## 3. Resolve each persona (local override wins)
 

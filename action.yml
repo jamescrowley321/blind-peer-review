@@ -53,9 +53,10 @@ inputs:
       mode=config: code (default), documents or auto. code builds the matrix
       from `enabled` exactly as before. documents builds it from the document
       lenses (decision consistency, terms, requirements quality, evidence,
-      plain language, existing work) or from `document_lenses`, and warns
-      about the non-document files it leaves out. auto reads the pull
-      request's file list: only documents → the document lenses; no
+      plain language, existing work) or from `document_lenses`, always adds
+      security, red_team and owasp_llm, and warns about the non-document
+      files it leaves out. auto reads the pull request's file list: only
+      documents → the document lenses plus those three security lenses; no
       documents → `enabled`, as code; both → `enabled` plus the document
       lenses when at least 80% of changed lines are in documents, else code.
       Auto never drops a lens from `enabled`.
@@ -75,7 +76,8 @@ inputs:
     description: |
       mode=config with review_mode documents or auto: the lens keys a document
       review runs, ONE PER LINE. Empty means every document lens in
-      lenses/manifest.json. Unknown keys fail the job.
+      lenses/manifest.json. security, red_team and owasp_llm are added in
+      documents mode whatever this lists. Unknown keys fail the job.
     required: false
     default: ''
   lens_models:

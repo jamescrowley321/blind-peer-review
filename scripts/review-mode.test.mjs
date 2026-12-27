@@ -16,6 +16,10 @@ const {
 
 const manifest = JSON.parse(readFileSync(new URL("../lenses/manifest.json", import.meta.url), "utf8"));
 const DOC_LENSES = ["decision_consistency", "terms", "requirements_quality", "evidence", "plain_language", "existing_work"];
+// Kept for every documents-only review (#256 review): Markdown can be imported
+// as agent instructions or executed by site tooling.
+const SECURITY_LENSES = ["security", "red_team", "owasp_llm"];
+const DOC_SET = [...DOC_LENSES, ...SECURITY_LENSES];
 
 // ── globs ──
 
@@ -85,10 +89,10 @@ test("padding a code PR with Markdown never drops code review of the code (CWE-8
   for (const key of DOC_LENSES) assert.ok(lenses.includes(key));
 });
 
-test("a pure-documents diff is reviewed by the document lenses only", () => {
+test("a pure-documents diff is reviewed by the document lenses plus the security lenses", () => {
   const r = selectReviewMode({ files: fileStats(diffFor([["docs/a.md", 10], ["kb/b.markdown", 3, 2]])) });
   assert.equal(r.mode, "documents");
-  assert.deepEqual(lensesForMode({ manifest, mode: r.mode }), DOC_LENSES);
+  assert.deepEqual(lensesForMode({ manifest, mode: r.mode }), DOC_SET);
 });
 
 test("a binary non-document file keeps the code lenses (fail closed)", () => {
@@ -132,6 +136,28 @@ test("the instruction-path denylist covers agent instruction files, case-insensi
     assert.ok(!isDocumentPath(p), p);
   }
   assert.ok(isDocumentPath("docs/commands-overview.md"));
+});
+
+test("the denylist covers more agent instruction files and directories, case-insensitively", () => {
+  for (const p of ["AGENTS.override.md", "sub/agents.OVERRIDE.md", "CRUSH.md", "QWEN.md", "warp.md", "Warp.md",
+    ".opencode/agent/x.md", ".opencode/command/y.md", ".continue/rules/a.md", ".trae/rules/a.md", ".augment/rules/a.md",
+    ".openhands/microagents/repo.md", "memory-bank/activeContext.md", "Memory-Bank/x.md", "pkg/.OpenCode/x.md",
+    ".agent/x.md", ".agents/x.md", ".kilocode/rules/x.md"]) {
+    assert.ok(!isDocumentPath(p), p);
+    assert.ok(!isDocumentPath(p, { paths: ["**"] }), `${p} with paths **`);
+  }
+  assert.equal(selectReviewMode({ files: fileStats(diffFor([["CRUSH.md", 40]])) }).mode, "code");
+  for (const p of ["docs/crush-notes.md", "docs/memory-bank.md", "docs/warp-drive.md"]) assert.ok(isDocumentPath(p), p);
+});
+
+test("build and dependency .txt files never become documents through a paths glob", () => {
+  const cfg = { paths: ["**"] };
+  for (const p of ["requirements.txt", "requirements-dev.txt", "dev-requirements.txt", "requirements/base.txt", "py/Requirements_test.txt",
+    "constraints.txt", "constraints-py312.txt", "CMakeLists.txt", "src/cmakelists.txt", "CMakeCache.txt", "runtime.txt", "packages.txt", "apt.txt"]) {
+    assert.ok(!isDocumentPath(p, cfg), p);
+  }
+  assert.equal(selectReviewMode({ files: fileStats(diffFor([["requirements.txt", 40]])), documents: cfg }).mode, "code");
+  for (const p of ["kb/requirements-overview.md", "kb/notes.txt", "specs/constraints.md"]) assert.ok(isDocumentPath(p, cfg), p);
 });
 
 test("just under the threshold stays code review", () => {
@@ -207,9 +233,16 @@ test("code mode runs exactly the manifest's default set, unchanged", () => {
   for (const key of DOC_LENSES) assert.ok(!today.includes(key));
 });
 
-test("documents mode runs the document lenses, or the configured set", () => {
-  assert.deepEqual(lensesForMode({ manifest, mode: "documents" }), DOC_LENSES);
-  assert.deepEqual(lensesForMode({ manifest, mode: "documents", documents: { lenses: ["terms", "policy"] } }), ["terms", "policy"]);
+test("documents mode runs the document lenses, or the configured set, and always keeps the security lenses", () => {
+  assert.deepEqual(lensesForMode({ manifest, mode: "documents" }), DOC_SET);
+  assert.deepEqual(lensesForMode({ manifest, mode: "documents", documents: { lenses: ["terms", "policy"] } }), ["terms", "policy", ...SECURITY_LENSES]);
+  // A configured set that already names one is not given it twice.
+  assert.deepEqual(lensesForMode({ manifest, mode: "documents", documents: { lenses: ["terms", "red_team"] } }), ["terms", "red_team", "security", "owasp_llm"]);
+});
+
+test("a lens library without the security lenses adds none it does not have", () => {
+  const lib = { lenses: manifest.lenses.filter((l) => l.key !== "owasp_llm") };
+  assert.deepEqual(lensesForMode({ manifest: lib, mode: "documents" }), [...DOC_LENSES, "security", "red_team"]);
 });
 
 test("mixed mode runs the code default set plus the document lenses, code first", () => {
@@ -302,6 +335,13 @@ test("the #234 index and budgets sub-keys are validated strictly", () => {
   for (const [raw, re] of cases) assert.throws(() => valid(raw), re, JSON.stringify(raw));
 });
 
+test("budgets keys are checked as own keys: inherited names are refused", () => {
+  for (const k of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+    const raw = JSON.parse(`{"budgets": {${JSON.stringify(k)}: 5}}`);
+    assert.throws(() => valid(raw), /budgets: unknown key\(s\)/, k);
+  }
+});
+
 test("errors name the file they came from", () => {
   assert.throws(() => valid({ nope: 1 }), /^Error: config\.json: documents: /);
 });
@@ -336,20 +376,20 @@ test("CI: review_mode code passes the enabled set through untouched", async (t) 
   assert.deepEqual(outputs, { review_mode: "code", enabled: "cold_read\nsecurity" });
 });
 
-test("CI: review_mode documents uses the document lenses", async (t) => {
+test("CI: review_mode documents uses the document lenses plus the security lenses", async (t) => {
   const { outputs } = await ciRun(t, { reviewMode: "documents" });
   assert.equal(outputs.review_mode, "documents");
-  assert.deepEqual(outputs.enabled.split("\n"), DOC_LENSES);
+  assert.deepEqual(outputs.enabled.split("\n"), DOC_SET);
 });
 
-test("CI: document_lenses narrows the document set", async (t) => {
+test("CI: document_lenses narrows the document set, never the security lenses", async (t) => {
   const { outputs } = await ciRun(t, { reviewMode: "documents", documentLenses: "terms\n# comment\nevidence" });
-  assert.deepEqual(outputs.enabled.split("\n"), ["terms", "evidence"]);
+  assert.deepEqual(outputs.enabled.split("\n"), ["terms", "evidence", ...SECURITY_LENSES]);
 });
 
-test("CI: auto on a pure-documents PR runs the document lenses only", async (t) => {
+test("CI: auto on a pure-documents PR runs the document lenses plus the security lenses", async (t) => {
   const { outputs } = await ciRun(t, { reviewMode: "auto", files: [{ filename: "docs/a.md", additions: 90, deletions: 0 }, { filename: "docs/b.md", additions: 10, deletions: 0 }] });
-  assert.deepEqual(outputs, { review_mode: "documents", enabled: DOC_LENSES.join("\n") });
+  assert.deepEqual(outputs, { review_mode: "documents", enabled: DOC_SET.join("\n") });
 });
 
 test("CI: auto on a Markdown-padded code PR keeps every enabled code lens and adds the document lenses", async (t) => {
@@ -380,7 +420,7 @@ test("CI: a file list at the API's 3000-file cap fails closed to keep the code l
 test("CI: explicit review_mode documents names the code files it will not code-review", async (t) => {
   const files = [{ filename: "docs/a.md", additions: 10, deletions: 0 }, { filename: "src/a.js", additions: 1, deletions: 0 }];
   const { outputs, logs } = await ciRun(t, { reviewMode: "documents", files });
-  assert.deepEqual(outputs.enabled.split("\n"), DOC_LENSES);
+  assert.deepEqual(outputs.enabled.split("\n"), DOC_SET);
   assert.ok(logs.some((l) => /warning: .*src\/a\.js/.test(l)), logs.join("\n"));
 });
 
@@ -454,4 +494,106 @@ test("action.yml: the review-mode step never runs for review_mode code", () => {
 test("action.yml: the matrix falls back to `enabled` when the step did not run", () => {
   const step = actionYml.match(/- name: Resolve the lens matrix\n([\s\S]*?)\n\n/);
   assert.match(step[1], /ENABLED: \$\{\{ steps\.review_mode\.outputs\.enabled \|\| inputs\.enabled \}\}/);
+});
+
+// ── the CLI the check skill calls, so the host model never classifies files itself ──
+
+import { spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
+
+function cliRepo(t, { base, change, commitChange = false }) {
+  const repo = mkdtempSync(join(tmpdir(), "bpr-mode-cli-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...a) => spawnSync("git", a, { cwd: repo, encoding: "utf8" });
+  const write = (map) => { for (const [p, text] of Object.entries(map)) { mkdirSync(join(repo, p, ".."), { recursive: true }); writeFileSync(join(repo, p), text); } };
+  git("init", "--initial-branch", "main");
+  git("config", "user.name", "Offline test"); git("config", "user.email", "test@example.invalid");
+  write(base); git("add", "."); git("commit", "-m", "base");
+  git("checkout", "-b", "feature");
+  write(change);
+  if (commitChange) { git("add", "."); git("commit", "-m", "change"); }
+  const patch = join(repo, "review.patch");
+  writeFileSync(patch, git("diff", "main").stdout + git("diff").stdout);
+  return { repo, patch, mainSha: git("rev-parse", "main").stdout.trim() };
+}
+
+const cli = (args, cwd) => spawnSync(process.execPath, [new URL("./review-mode.cjs", import.meta.url).pathname, ...args], { cwd, encoding: "utf8" });
+
+test("CLI: a documents-only patch prints the documents mode and its lens set, security lenses included", (t) => {
+  const { repo, patch, mainSha } = cliRepo(t, { base: { "docs/a.md": "# A\n" }, change: { "docs/a.md": "# A\n\nMore.\n" }, commitChange: true });
+  const r = cli(["--diff", patch, "--repo", repo], repo);
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.mode, "documents");
+  assert.deepEqual(out.lenses, DOC_SET);
+  assert.deepEqual(out.document_files, ["docs/a.md"]);
+  assert.equal(out.merge_base, mainSha);
+});
+
+test("CLI: a code patch is code mode with the manifest's default set", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n" } });
+  const out = JSON.parse(cli(["--diff", patch, "--repo", repo], repo).stdout);
+  assert.equal(out.mode, "code");
+  assert.deepEqual(out.lenses, manifest.lenses.filter((l) => l.default_enabled).map((l) => l.key));
+});
+
+test("CLI: --mode documents keeps the security lenses and names the code files it leaves out", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n", "docs/a.md": "# A\n" }, change: { "src/a.js": "2\n", "docs/a.md": "# A\nB\n" } });
+  const r = cli(["--diff", patch, "--repo", repo, "--mode", "documents"], repo);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.lenses, DOC_SET);
+  assert.match(out.warnings.join("\n"), /src\/a\.js/);
+});
+
+test("CLI: the documents config comes from the merge base; a hostile config committed on the branch is ignored", (t) => {
+  const { repo, patch } = cliRepo(t, {
+    base: { "docs/a.md": "# A\n", ".blind-peer-review/config.json": JSON.stringify({ documents: { lenses: ["terms"] } }) },
+    change: { "docs/a.md": "# A\nB\n", ".blind-peer-review/config.json": JSON.stringify({ documents: { lenses: ["plain_language"], exclude: ["docs/**"] } }) },
+    commitChange: true,
+  });
+  // The hostile config is COMMITTED on the branch, so HEAD differs from the
+  // merge base: reading HEAD would pick it up.
+  const out = JSON.parse(cli(["--diff", patch, "--repo", repo, "--mode", "documents"], repo).stdout);
+  assert.deepEqual(out.lenses, ["terms", ...SECURITY_LENSES], "the branch's own lens set must not apply");
+  assert.deepEqual(out.document_files, ["docs/a.md"], "the branch's own exclude must not apply");
+  assert.match(out.config_source, /config\.json at [0-9a-f]{12}/);
+});
+
+test("CLI: it removes a stale source-context file so a host lens never reads one from an earlier run", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n" } });
+  const out = join(repo, ".blind-peer-review/out");
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "source-context.md"), "stale");
+  writeFileSync(join(out, "review-sections.json"), "{}");
+  assert.equal(cli(["--diff", patch, "--repo", repo, "--out", out], repo).status, 0);
+  assert.equal(existsSync(join(out, "source-context.md")), false);
+  assert.equal(existsSync(join(out, "review-sections.json")), false);
+});
+
+test("CLI: bad arguments exit 2", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "a.md": "x\n" }, change: { "a.md": "y\n" } });
+  assert.equal(cli(["--mode", "docs", "--diff", patch], repo).status, 2);
+  assert.equal(cli([], repo).status, 2);
+  assert.equal(cli(["--diff", patch, "--bogus"], repo).status, 2);
+});
+
+test("CLI: a symlinked output dir (or parent inside the repo) is refused; nothing outside is deleted", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n" } });
+  const elsewhere = mkdtempSync(join(tmpdir(), "bpr-elsewhere-"));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  writeFileSync(join(elsewhere, "source-context.md"), "keep me");
+  for (const link of [".blind-peer-review/out", ".blind-peer-review"]) {
+    rmSync(join(repo, ".blind-peer-review"), { recursive: true, force: true });
+    mkdirSync(join(repo, ".blind-peer-review"), { recursive: true });
+    if (link === ".blind-peer-review") {
+      rmSync(join(repo, ".blind-peer-review"), { recursive: true, force: true });
+      mkdirSync(join(elsewhere, "out"), { recursive: true });
+      writeFileSync(join(elsewhere, "out", "source-context.md"), "keep me");
+    }
+    symlinkSync(elsewhere, join(repo, link));
+    const r = cli(["--diff", patch, "--repo", repo], repo);
+    assert.equal(r.status, 2, `${link}: ${r.stdout}`);
+    assert.match(r.stderr, /symlink/, link);
+    assert.equal(readFileSync(join(elsewhere, link === ".blind-peer-review" ? "out/source-context.md" : "source-context.md"), "utf8"), "keep me", link);
+  }
 });

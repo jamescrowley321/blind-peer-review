@@ -313,3 +313,16 @@ test("untracked block devices and sockets are skipped with their kind named", (t
   assert.match(scoped.diff, /\+still reviewed/);
   assert.doesNotMatch(scoped.diff, /b\/(blk|sock)\b/);
 });
+
+test("the patch always uses a/ and b/ prefixes, whatever diff.mnemonicPrefix or diff.noprefix say", (t) => {
+  for (const [key, value] of [["diff.mnemonicPrefix", "true"], ["diff.noprefix", "true"]]) {
+    const { repo, git, write } = fixture(t);
+    git("config", key, value);
+    write("source.txt", "edited\n");
+    write("new.md", "# New\n");
+    const { diff } = scopeDiff({ repo });
+    assert.match(diff, /^diff --git a\/source\.txt b\/source\.txt$/m, key);
+    assert.match(diff, /^\+\+\+ b\/new\.md$/m, key);
+    assert.doesNotMatch(diff, /^(?:---|\+\+\+) [ciwo12]\//m, key);
+  }
+});

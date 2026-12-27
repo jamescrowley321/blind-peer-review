@@ -10,7 +10,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { PR_BODY_FILE, PR_BODY_MAX_BYTES, prBodyPromptLines, readPrBody, writePrBodyCopy } from "./pr-body.mjs";
 
@@ -37,17 +38,18 @@ test("readPrBody: a missing file or a directory is a clear error", (t) => {
   assert.throws(() => readPrBody(dir), /--pr-body: .* is a directory, not a file/);
 });
 
-test("readPrBody: a pipe is read, as before (--pr-body <(gh pr view ...))", { skip: process.platform === "win32" }, (t) => {
+test("readPrBody: a pipe is read, as before (--pr-body <(gh pr view ...))", { skip: process.platform === "win32" }, async (t) => {
   const dir = tmp(t, "bpr-prbody-");
   const fifo = join(dir, "body.fifo");
   assert.equal(spawnSync("mkfifo", [fifo]).status, 0, "mkfifo");
-  // A writer in another process; the read below blocks until it opens the FIFO.
-  const mod = new URL("./pr-body.mjs", import.meta.url).href;
-  const r = spawnSync("sh", ["-c", `printf 'piped\\r\\nbody\\n' > "$1" & exec "$2" --input-type=module -e "$3"`, "sh", fifo, process.execPath,
-    `import { readPrBody } from ${JSON.stringify(mod)}; process.stdout.write(JSON.stringify(readPrBody(${JSON.stringify(fifo)})));`],
-  { encoding: "utf8", timeout: 10_000 });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(JSON.parse(r.stdout).text, "piped\nbody\n");
+  // The writer is a separate node process (no shell), so the synchronous read
+  // below can block on the FIFO until the writer opens it.
+  const writer = spawn(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'piped\\r\\nbody\\n')", fifo], { stdio: "ignore" });
+  const exited = once(writer, "exit");
+  const b = readPrBody(fifo);
+  const [code] = await exited;
+  assert.equal(code, 0, "writer");
+  assert.equal(b.text, "piped\nbody\n");
 });
 
 test("readPrBody: CRLF, lone CR and a BOM are normalised for the lenses; raw is kept for the source context", (t) => {

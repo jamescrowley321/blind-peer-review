@@ -507,7 +507,8 @@ jobs:
           # HEAD is still the default branch: give it a HEAD at the reviewed
           # commit. --no-checkout: no PR file is written, no filter runs.
           git worktree add --quiet --detach --no-checkout "$work/tree" "$target" || fallback "git worktree add failed"
-          node "$scripts/review-mode.cjs" --diff "$diff" --repo "$work/tree" --base "$merge_base" \
+          # Bounded: a hung helper must fall back, not eat the job's timeout.
+          timeout 120 node "$scripts/review-mode.cjs" --diff "$diff" --repo "$work/tree" --base "$merge_base" \
             --out "$work/out" > "$work/review-mode.json" 2> "$work/review-mode.err"
           rc=$?
           git worktree remove --force "$work/tree" || echo "::warning::Could not remove $work/tree."
@@ -519,12 +520,12 @@ jobs:
           cp -- "$work/review-mode.json" "$out/review-mode.json" || fallback "could not stage review-mode.json"
           if [ "$mode" != code ]; then
             jq -r '.body // ""' "$META/pr.json" > "$work/pr-body.md" 2>/dev/null || : > "$work/pr-body.md"
-            node "$scripts/source-context.mjs" --base "$merge_base" --diff "$diff" --pr-body "$work/pr-body.md" \
+            timeout 300 node "$scripts/source-context.mjs" --base "$merge_base" --diff "$diff" --pr-body "$work/pr-body.md" \
               --repo "$REPO" --repo-dir "$GITHUB_WORKSPACE" --out "$out/source-context.md" 2> "$work/source-context.err"
             rc=$?
             if [ "$rc" -ne 0 ]; then show "$work/source-context.err"; fi
             case $rc in
-              0) [ -s "$out/source-context.md" ] || echo "::warning::source-context.mjs wrote no bundle: evidence and existing_work run without source context." ;;
+              0) [ -s "$out/source-context.md" ] || { rm -f -- "$out/source-context.md"; echo "::warning::source-context.mjs wrote no bundle: evidence and existing_work run without source context."; } ;;
               3|4|5|6) echo "::warning::source-context.mjs exited $rc: the staged bundle says Status: FAILED (an evidence gap)." ;;
               *) rm -f -- "$out/source-context.md"; echo "::warning::source-context.mjs exited $rc: evidence and existing_work run without source context." ;;
             esac

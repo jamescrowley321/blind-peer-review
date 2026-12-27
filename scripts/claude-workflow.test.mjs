@@ -679,7 +679,7 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
 
   // The checkout is the base (as on a mention, before the action checks out
   // the PR), so a step that diffed the working tree would see nothing.
-  function modeFixture({ files, baseRef = "main", originRef = true, unrelated = false, plugin = ROOT, diverged = false } = {}) {
+  function modeFixture({ files, baseRef = "main", originRef = true, unrelated = false, plugin = ROOT, diverged = false, event = "issue_comment", sourceContextExit } = {}) {
     const dir = scratch();
     const ws = join(dir, "ws");
     const tmp = join(dir, "tmp");
@@ -699,16 +699,21 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
     git(ws, "add", "-A"); git(ws, "commit", "-qm", "head");
     const head = git(ws, "rev-parse", "HEAD");
     git(ws, "checkout", "-q", "main");
+    // pull_request: the checkout is the merge commit of the PR into its base.
+    if (event === "pull_request") { git(ws, "checkout", "-q", "--detach", "main"); git(ws, "merge", "-q", "--no-ff", "--no-edit", "feature"); }
     if (originRef) git(ws, "update-ref", `refs/remotes/origin/${baseRef}`, base);
     // A copy, not a symlink: an ESM script run through a symlink does not see itself as main.
     for (const d of plugin ? ["scripts", "lenses"] : []) cpSync(join(plugin, d), join(ws, ".review-plugin", d), { recursive: true });
+    // A stand-in source-context.mjs that writes a FAILED bundle, then exits with the given code.
+    if (sourceContextExit !== undefined) writeFileSync(join(ws, ".review-plugin", "scripts", "source-context.mjs"),
+      `import { writeFileSync } from "node:fs"; const a = process.argv; writeFileSync(a[a.indexOf("--out") + 1], "Status: FAILED\\n"); process.exit(${sourceContextExit});\n`);
     writeFileSync(join(meta, "pr.json"), JSON.stringify({ number: 14, body: "Adds a guide." }));
     writeFileSync(join(trusted, "ignored-overrides.md"), "");
     chmodSync(trusted, 0o555);
     const out = join(dir, "github-output");
     writeFileSync(out, "");
     const r = runStep(STEP, { cwd: ws, env: { RUNNER_TEMP: tmp, GITHUB_OUTPUT: out, GITHUB_WORKSPACE: ws,
-      EVENT: "issue_comment", REPO: "acme/widget", TRUSTED_DIR: trusted, META: meta,
+      EVENT: event, REPO: "acme/widget", TRUSTED_DIR: trusted, META: meta,
       BASE_REF: baseRef, BASE_SHA: base, HEAD_SHA: head } });
     const output = readFileSync(out, "utf8");
     const get = (k) => (output.match(new RegExp(`^${k}=(.*)$`, "m")) || [])[1];
@@ -774,6 +779,25 @@ describe("claude.yml: the review mode is precomputed outside the session, and ne
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(JSON.parse(r.json).merge_base, r.base, "review-mode.cjs read the documents config at another commit");
     assert.equal(r.worktrees, 1, "the temporary worktree was left behind");
+  });
+
+  test("a pull_request run reviews the merge commit, at the PR's merge base", () => {
+    const r = modeFixture({ files: { "docs/guide.md": "# Guide\n\nThe **widget** does one thing.\n" }, event: "pull_request" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(r.mode, "documents", r.stdout);
+    assert.equal(JSON.parse(r.json).merge_base, r.base);
+    assert.equal(r.worktrees, 1, "the temporary worktree was left behind");
+  });
+
+  test("source-context.mjs exit 3-6 keeps its FAILED bundle; any other exit removes it; the step never fails", () => {
+    const kept = modeFixture({ files: { "docs/guide.md": "# Guide\n" }, sourceContextExit: 4 });
+    assert.equal(kept.status, 0, kept.stdout + kept.stderr);
+    assert.equal(kept.mode, "documents");
+    assert.match(kept.context ?? "", /Status: FAILED/);
+    const dropped = modeFixture({ files: { "docs/guide.md": "# Guide\n" }, sourceContextExit: 1 });
+    assert.equal(dropped.status, 0, dropped.stdout + dropped.stderr);
+    assert.equal(dropped.mode, "documents");
+    assert.equal(dropped.context, null, "a bundle from a crashed source-context.mjs was kept");
   });
 
   test("a deleted base branch falls back to the base SHA", () => {

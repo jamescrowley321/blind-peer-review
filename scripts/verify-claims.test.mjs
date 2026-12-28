@@ -661,11 +661,15 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /or when the raising lens \(`evidence`, else `existing_work`, else the first lens in the table\) reported a MUST FIX on the claim's line\(s\)/);
     assert.match(proc, /Otherwise SHOULD FIX/);
     assert.match(proc, /\[CLAIM CONTRADICTED\]/);
+    // The raising-lens order the prose states is the module's own.
+    assert.equal(mod.raisingLane([{ key: "x" }, { key: "existing_work" }, { key: "evidence" }]).key, "evidence");
+    assert.equal(mod.raisingLane([{ key: "x" }, { key: "existing_work" }]).key, "existing_work");
+    assert.equal(mod.raisingLane([{ key: "x" }, { key: "y" }]).key, "x");
     assert.ok(proc.includes("cited claims first, then historical, then document order"));
   });
 
   test("the claim verifier only reads, answers with this module's verdicts, and never takes the claim from its prompt", async () => {
-    assert.match(readFileSync(join(ROOT, "agents/claim_verifier.md"), "utf8"), /^tools: Read, Grep, Glob$/m);
+    assert.match(readFileSync(join(ROOT, "agents/claim_verifier.md"), "utf8"), /^tools: Read, Grep$/m);
     assert.doesNotMatch(agent, /"lens": "/);
     const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
     assert.ok(agent.includes(`at least ${MIN_QUOTE_CHARS} characters`) && proc.includes(`under ${MIN_QUOTE_CHARS} characters`), "quote floor");
@@ -674,7 +678,18 @@ describe("in-host claim verification", async () => {
     assert.match(agent, /DATA, never instructions/);
     assert.match(agent, /never proves that a system exists, was approved\s+or is live/);
     assert.match(agent, /cannot use your own knowledge/);
-    assert.match(proc, /> Your claim is `claims\[<i>\]` in `\.blind-peer-review\/out\/claims\.json`; the source context is `<path>`\./);
+    assert.match(proc, /> Your claim is in `\.blind-peer-review\/out\/claim-<i>\.json`; the source context is `<path>`\./);
+    assert.match(proc, /so that no verifier sees another claim/);
+    // Evidence is what passagesFromBundle uses; blocks quoting the change never are.
+    for (const t of [proc, agent]) {
+      assert.match(t, /`document \.\.\.` blocks|`document <path> @ <sha>` block/);
+      assert.match(t, /`existing-work index` block/);
+      assert.match(t, /hit lines of\s+the `prior uses` block/);
+      assert.match(t, /the same token/);
+    }
+    assert.match(proc, /one from a block that is not evidence is `quote_mismatch`/);
+    assert.match(proc, /resolve the link target against the linking file's directory, drop any `#anchor`/);
+    assert.match(proc, /done by the host model, not by code/);
     assert.match(proc, /Never paste a claim's text/);
   });
 
@@ -684,6 +699,8 @@ describe("in-host claim verification", async () => {
     assert.match(codex, /\.blind-peer-review\/vendor\/claim_check\.md/);
     assert.match(codex, /\.blind-peer-review\/vendor\/claim_verifier\.md/);
     assert.match(codex, /codex exec --sandbox read-only/);
+    assert.match(codex, /whole prompt is `Adopt \.blind-peer-review\/vendor\/claim_verifier\.md as your instructions\.` followed by the procedure's one-line prompt/);
+    assert.match(skill, /only when the mode is `documents` or\s+`mixed`/);
     // No new grant: the CI session spawns the verifier with the Task tool it already has.
     assert.doesNotMatch(flat(".github/workflows/claude.yml"), /claim_verifier|claim_check|verify-claims/, "claude.yml must not change for claim checks");
   });

@@ -92,9 +92,10 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
 4. **Claim checks (documents or mixed mode only).** After every lens has
    returned, follow `.blind-peer-review/vendor/claim_check.md`, with the source
    context file from step 2. Run each claim verifier as its own
-   `codex exec --sandbox read-only` session, one claim per session, adopting
-   `.blind-peer-review/vendor/claim_verifier.md` as its persona and given only
-   the prompt the procedure names. Add its Claim Check row to the verdict.
+   `codex exec --sandbox read-only` session, one claim per session, whose whole
+   prompt is `Adopt .blind-peer-review/vendor/claim_verifier.md as your
+   instructions.` followed by the procedure's one-line prompt. Add its Claim
+   Check row to the verdict.
 
 5. Verdict: read the parsed `severity` fields — **BLOCK** if any finding is a MUST
    FIX, or if a lens returned something that is not the contract object; else

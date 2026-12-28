@@ -63,7 +63,7 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    has that line; exit 0 without them is an error, as below. Exits 3 to 6 write a bundle
    marked `Status: FAILED`: keep it, say so, and list it under an "Evidence
    gap" heading in your summary. Any other exit is an error: remove
-   `.blind-peer-review/out/source-context.md` if it exists, report it, and run
+   the `--out` file above if it exists, report it, and run
    the two lenses without context. With no `merge_base`, skip this step.
 
 3. **Run each lens in its own agent session — one lens per invocation.** In Codex

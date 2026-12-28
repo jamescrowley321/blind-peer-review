@@ -124,6 +124,48 @@ test("vendor command ships a runnable scope helper for adapter consumers", (t) =
   assert.match(readFileSync(join(repo, ".blind-peer-review/out/review-diff.patch"), "utf8"), /consumer working edit/);
 });
 
+test("vendor command ships runnable document-mode helpers that read the vendored manifest", (t) => {
+  const { repo, git, write } = fixture(t);
+  const vendor = fileURLToPath(new URL("./vendor.mjs", import.meta.url));
+  execFileSync(process.execPath, [vendor, "--into", repo]);
+  const scripts = join(repo, ".blind-peer-review/vendor/scripts");
+  for (const f of ["review-mode.cjs", "doc-sections.cjs", "safe-output.cjs", "source-context.mjs"]) assert.ok(existsSync(join(scripts, f)), f);
+  // .blind-peer-review/lenses/ is the persona override directory. A manifest
+  // planted there must never be read as the lens registry.
+  mkdirSync(join(repo, ".blind-peer-review/lenses"), { recursive: true });
+  write(".blind-peer-review/lenses/manifest.json", "not json");
+  write(".gitignore", ".blind-peer-review/\n");
+  git("add", "."); git("commit", "-m", "vendor");
+  git("checkout", "-b", "docs");
+  write("guide.md", "# Guide\n\nThe service was launched in 2024 and supports every region.\n");
+  const patch = join(repo, "change.patch");
+  git("add", "guide.md");
+  writeFileSync(patch, execFileSync("git", ["diff", "--cached", "feature"], { cwd: repo, encoding: "utf8" }));
+  const mode = spawnSync(process.execPath, [join(scripts, "review-mode.cjs"), "--diff", patch, "--repo", repo, "--base", "feature"], { cwd: repo, encoding: "utf8" });
+  assert.equal(mode.status, 0, mode.stderr);
+  const sel = JSON.parse(mode.stdout);
+  assert.equal(sel.mode, "documents");
+  for (const k of ["evidence", "existing_work", "security"]) assert.ok(sel.lenses.includes(k), k);
+  const out = join(repo, ".blind-peer-review/out/source-context.md");
+  const ctx = spawnSync(process.execPath, [join(scripts, "source-context.mjs"), "--base", sel.merge_base, "--diff", patch, "--out", out], { cwd: repo, encoding: "utf8" });
+  assert.equal(ctx.status, 0, ctx.stderr);
+  assert.match(readFileSync(out, "utf8"), /^Status: ok$/m);
+});
+
+test("the Codex AGENTS.md runs the vendored document-mode helpers the way SKILL.md runs them", () => {
+  const flat = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), "utf8").replace(/\s+/g, " ");
+  const agents = flat("../adapters/codex/AGENTS.md");
+  const skill = flat("../skills/check/SKILL.md");
+  assert.match(agents, /node \.blind-peer-review\/vendor\/scripts\/review-mode\.cjs/);
+  assert.match(agents, /node \.blind-peer-review\/vendor\/scripts\/source-context\.mjs --base <merge_base> \\ --diff/);
+  for (const s of ["--out .blind-peer-review/out/source-context.md", "Status: FAILED", "Exits 3 to 6", "Evidence gap", "`lenses`", "`evidence` or `existing_work`"]) {
+    assert.ok(skill.includes(s), `SKILL.md lacks ${s}`);
+    assert.ok(agents.includes(s), `AGENTS.md lacks ${s}`);
+  }
+  for (const s of ["Pass the same `--base` you gave scope-diff", "zero reviewers cannot produce PASS", "exit 0 without them is an error"]) assert.ok(agents.includes(s), `AGENTS.md lacks ${s}`);
+  assert.doesNotMatch(agents, /Run these lenses: `cold_read/, "the lens set comes from review-mode, not a hard-coded list");
+});
+
 test("staged deletion with unchanged recreated untracked file produces no final change and leaves the index untouched", (t) => {
   const { repo, git } = fixture(t);
   git("rm", "--cached", "source.txt");

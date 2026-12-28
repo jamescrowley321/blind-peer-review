@@ -74,6 +74,15 @@ const vendoredManifest = { ...manifest, shared_instructions: "../shared_review_c
 writeFileSync(join(lensDir, "manifest.json"), `${JSON.stringify(vendoredManifest, null, 2)}\n`);
 writeFileSync(join(dest, "safe-output.cjs"), readFileSync(join(ROOT, "scripts", "safe-output.cjs")));
 writeFileSync(join(dest, "scope-diff.mjs"), readFileSync(join(ROOT, "scripts", "scope-diff.mjs")));
+// Document mode (#233, #234): the mode classifier and the pinned source
+// context, with their only dependencies. They go in scripts/ so that
+// review-mode.cjs's ../lenses/manifest.json is the vendored manifest, never
+// .blind-peer-review/lenses/ (the override directory, which holds personas).
+const docDir = join(dest, "scripts");
+mkdirSync(docDir, { recursive: true });
+for (const f of ["review-mode.cjs", "doc-sections.cjs", "safe-output.cjs", "source-context.mjs"]) {
+  writeFileSync(join(docDir, f), readFileSync(join(ROOT, "scripts", f)));
+}
 writeFileSync(join(dest, "shared_review_contract.md"), readFileSync(join(ROOT, "contracts", "shared_review_contract.md")));
 
 writeFileSync(join(dest, "SOURCE.md"), `# Vendored lens library

@@ -32,6 +32,8 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
      --diff .blind-peer-review/out/review-diff.patch --repo . [--base <ref>] [--mode documents|code]
    ```
 
+   Pass the same `--base` you gave scope-diff in step 1, if any, so the mode,
+   its config and the source context all use the reviewed patch's merge base.
    Pass `--mode` only when asked for a document-only or code-only review. It
    prints one JSON object: `mode` (`code`, `documents` or `mixed`), `lenses`
    (the mode's default set), `merge_base` and `warnings`, reading the repo's
@@ -41,7 +43,11 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    Markdown. In documents mode that is the document lenses plus `security`,
    `red_team` and `owasp_llm`; in mixed mode, every code lens plus the document
    lenses. `red_team`, `owasp_web` and `owasp_llm` self-skip (a PASS) when the
-   diff has no matching surface.
+   diff has no matching surface. If `lenses` is empty or names a key that is not
+   in `.blind-peer-review/vendor/lenses/manifest.json`, stop with an error:
+   zero reviewers cannot produce PASS. If the patch touches
+   `.blind-peer-review/vendor/`, say so: the helpers that choose the lenses are
+   then part of the change under review.
 
    **Source context (documents or mixed mode).** If the set includes
    `evidence` or `existing_work` and the mode is not `code`, build the pinned
@@ -53,7 +59,8 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    ```
 
    Use `--out`, never a shell redirect. It reads git objects at that commit
-   only. Exit 0 is a complete bundle (`Status: ok`). Exits 3 to 6 write a bundle
+   only. Exit 0 is a complete bundle (`Status: ok`) only if the file exists and
+   has that line; exit 0 without them is an error, as below. Exits 3 to 6 write a bundle
    marked `Status: FAILED`: keep it, say so, and list it under an "Evidence
    gap" heading in your summary. Any other exit is an error: remove
    `.blind-peer-review/out/source-context.md` if it exists, report it, and run

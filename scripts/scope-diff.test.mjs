@@ -162,6 +162,7 @@ test("the Codex AGENTS.md runs the vendored document-mode helpers the way SKILL.
     assert.ok(skill.includes(s), `SKILL.md lacks ${s}`);
     assert.ok(agents.includes(s), `AGENTS.md lacks ${s}`);
   }
+  for (const s of ["Pass the same `--base` you gave scope-diff", "zero reviewers cannot produce PASS", "exit 0 without them is an error"]) assert.ok(agents.includes(s), `AGENTS.md lacks ${s}`);
   assert.doesNotMatch(agents, /Run these lenses: `cold_read/, "the lens set comes from review-mode, not a hard-coded list");
 });
 

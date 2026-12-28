@@ -83,6 +83,9 @@ mkdirSync(docDir, { recursive: true });
 for (const f of ["review-mode.cjs", "doc-sections.cjs", "safe-output.cjs", "source-context.mjs"]) {
   writeFileSync(join(docDir, f), readFileSync(join(ROOT, "scripts", f)));
 }
+// In-host claim verification (#281): the procedure and the claim verifier persona.
+writeFileSync(join(dest, "claim_check.md"), readFileSync(join(ROOT, "contracts", "claim_check.md")));
+writeFileSync(join(dest, "claim_verifier.md"), readFileSync(join(ROOT, "agents", "claim_verifier.md")));
 writeFileSync(join(dest, "shared_review_contract.md"), readFileSync(join(ROOT, "contracts", "shared_review_contract.md")));
 
 writeFileSync(join(dest, "SOURCE.md"), `# Vendored lens library

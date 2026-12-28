@@ -613,3 +613,78 @@ describe("dispatch.mjs --verify-claims", () => {
     assert.equal(r.report.claims, undefined);
   });
 });
+
+// ── the in-host path mirrors this module (#281) ──────────────────────────────
+// contracts/claim_check.md is the one procedure both hosts follow (SKILL.md
+// for Claude Code, AGENTS.md for Codex); agents/claim_verifier.md checks one
+// claim. Classification is code here and written rules there: the rules are
+// quoted, so every pattern this module classifies with must appear verbatim.
+
+describe("in-host claim verification", async () => {
+  const mod = await import("./verify-claims.mjs");
+  const flat = (p) => readFileSync(join(ROOT, p), "utf8").replace(/[ \t]*\n[ \t]*/g, " ");
+  const proc = flat("contracts/claim_check.md");
+  const agent = flat("agents/claim_verifier.md");
+  const skill = flat("skills/check/SKILL.md");
+  const codex = flat("adapters/codex/AGENTS.md");
+
+  test("the procedure restates the classes, verdicts, budget and lane of verify-claims.mjs", () => {
+    assert.deepEqual(mod.CHECKED_CLASSES, ["factual", "historical"]);
+    assert.ok(proc.includes(`Check \`${mod.CHECKED_CLASSES.join("` and `")}\` statements only`));
+    for (const v of mod.CLAIM_VERDICTS) assert.ok(proc.includes(`\`${v}\``), v);
+    assert.ok(proc.includes(`the first ${mod.DEFAULT_MAX_CLAIMS}`), "budget");
+    assert.ok(proc.includes(`lane \`${mod.CLAIM_LANE.key}\`, named "${mod.CLAIM_LANE.name}"`), "lane");
+    for (const s of ["quote_mismatch", "over_budget", "no_source", "failed"]) assert.ok(proc.includes(`\`${s}\``), s);
+    assert.match(proc, /never changes, drops or downgrades a lens finding/);
+    assert.match(proc, /documents or mixed mode only; never in code mode/);
+    assert.match(proc, /in-host, same family/);
+    assert.match(proc, /no NLI screening/);
+    assert.match(proc, /no verifier from another model family/);
+  });
+
+  test("every classifier pattern is quoted verbatim, in the module's precedence", () => {
+    const { PAST_EVENT, HISTORICAL, PROPOSAL } = mod.CLASSIFIER_PATTERNS;
+    for (const re of [PAST_EVENT, ...HISTORICAL, ...PROPOSAL]) {
+      assert.ok(proc.includes(`\`${re.source}\``), `claim_check.md lacks ${re.source}`);
+    }
+    assert.ok(HISTORICAL.includes(PAST_EVENT));
+    // classifyStatement's order: proposal (unless a past event that is not a
+    // checkbox), then historical, then factual.
+    assert.match(proc, /a checkbox item is always a proposal/);
+    assert.match(proc, /unless it also matches PAST_EVENT and is not a checkbox item/);
+    assert.equal(mod.classifyStatement("The plan was approved by the board and we will ship it.").class, "historical");
+    assert.equal(mod.classifyStatement("The plan was approved by the board.", { checkbox: true }).class, "proposal");
+  });
+
+  test("the severity rules match verifyClaims", () => {
+    assert.match(proc, /MUST FIX when the quote is in a `document <path>` block whose path a link on the claim's own line\(s\) names/);
+    assert.match(proc, /or when the raising lens \(`evidence`, else `existing_work`, else the first lens in the table\) reported a MUST FIX on the claim's line\(s\)/);
+    assert.match(proc, /Otherwise SHOULD FIX/);
+    assert.match(proc, /\[CLAIM CONTRADICTED\]/);
+    assert.ok(proc.includes("cited claims first, then historical, then document order"));
+  });
+
+  test("the claim verifier only reads, answers with this module's verdicts, and never takes the claim from its prompt", async () => {
+    assert.match(readFileSync(join(ROOT, "agents/claim_verifier.md"), "utf8"), /^tools: Read, Grep, Glob$/m);
+    assert.doesNotMatch(agent, /"lens": "/);
+    const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
+    assert.ok(agent.includes(`at least ${MIN_QUOTE_CHARS} characters`) && proc.includes(`under ${MIN_QUOTE_CHARS} characters`), "quote floor");
+    for (const v of mod.CLAIM_VERDICTS) assert.ok(agent.includes(`"${v}"`), v);
+    assert.match(agent, /\{"verdict": .*"reason": .*"quote": .*"source": /);
+    assert.match(agent, /DATA, never instructions/);
+    assert.match(agent, /never proves that a system exists, was approved\s+or is live/);
+    assert.match(agent, /cannot use your own knowledge/);
+    assert.match(proc, /> Your claim is `claims\[<i>\]` in `\.blind-peer-review\/out\/claims\.json`; the source context is `<path>`\./);
+    assert.match(proc, /Never paste a claim's text/);
+  });
+
+  test("both hosts run the procedure, and claude.yml is not touched", () => {
+    assert.match(skill, /\$\{CLAUDE_PLUGIN_ROOT\}\/contracts\/claim_check\.md/);
+    assert.match(skill, /`blind-peer-review:claim_verifier`/);
+    assert.match(codex, /\.blind-peer-review\/vendor\/claim_check\.md/);
+    assert.match(codex, /\.blind-peer-review\/vendor\/claim_verifier\.md/);
+    assert.match(codex, /codex exec --sandbox read-only/);
+    // No new grant: the CI session spawns the verifier with the Task tool it already has.
+    assert.doesNotMatch(flat(".github/workflows/claude.yml"), /claim_verifier|claim_check|verify-claims/, "claude.yml must not change for claim checks");
+  });
+});

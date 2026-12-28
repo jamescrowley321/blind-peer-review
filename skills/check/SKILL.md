@@ -255,6 +255,17 @@ Leave out zero counts, and the last line when nothing was refuted. Cut each
 location and reason to one line of at most 200 characters. The verifier
 is the host's own model family in a fresh context, not an independent model.
 
+### Verify claims (documents or mixed mode)
+
+Only on this host path, and only when the mode is `documents` or `mixed`; a
+dispatched run checks claims in its own script (`scripts/verify-claims.mjs`).
+After every lens has returned, follow
+`${CLAUDE_PLUGIN_ROOT}/contracts/claim_check.md`. The source context is
+`.blind-peer-review/out/source-context.md` from section 2, or the pinned source
+context file the run's instructions name instead. Each claim verifier is a
+**fresh** `Task` subagent of type `blind-peer-review:claim_verifier`. Add the
+Claim Check row to the table and print the procedure's result lines under it.
+
 ### Report
 
 - Print a summary table: lens → PASS / BLOCK / FAILED / (skipped), with each lens's

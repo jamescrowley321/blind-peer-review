@@ -11,6 +11,20 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.16.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.15.0...v3.16.0) (2026-12-28)
+
+
+### Features
+
+* **codex:** document review mode and source context for the Codex adapter ([b8b37e6](https://github.com/jamescrowley321/blind-peer-review/commit/b8b37e6d2be3ac6ca3f7fe184d057802c6d7a1af))
+* **codex:** document review mode and source context for the Codex adapter ([c135220](https://github.com/jamescrowley321/blind-peer-review/commit/c1352202ee810d97567d26fb3beda2e2a873c208))
+
+
+### Bug Fixes
+
+* **codex:** cite only vendored paths in the adapter ([9d16f99](https://github.com/jamescrowley321/blind-peer-review/commit/9d16f99d8b1b567defd3590c709242a446b7535f))
+* **codex:** reuse --base, refuse an empty lens set, check the bundle file ([95dd040](https://github.com/jamescrowley321/blind-peer-review/commit/95dd040cd216c9854da3893a1abccfbc5f782b8d))
+
 ## [3.15.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.14.1...v3.15.0) (2026-12-27)
 
 

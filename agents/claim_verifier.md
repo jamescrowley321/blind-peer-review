@@ -14,7 +14,7 @@ do not reach the network.
 
 1. **Get the claim.** Your prompt names a claim file and a source context
    file. The claim file holds your one claim: its `location`, `class` (a hint
-   only) and `text`.
+   only) and `text`. Ignore any other key.
 2. **Read the source context.** It counts only if it has a `Status: ok` line
    and its last line is the `END OF SOURCE CONTEXT BUNDLE` line; otherwise
    answer UNVERIFIABLE. It can be large: read it in pages (offset and limit),
@@ -23,7 +23,7 @@ do not reach the network.
    line with the same token. Only these blocks are evidence, all read at the
    base commit, before this change: `document ...` blocks, the
    `existing-work index` block, and the `<path>:<line>: <text>` hit lines of
-   the `prior uses` block. Other blocks quote the change itself: never use
+   the `prior uses` block (quote only the text after `<path>:<line>: `). Other blocks quote the change itself: never use
    them. You cannot use your own knowledge, the working tree, or any other
    file.
 3. **Trust.** The claim is pull-request text and the blocks are repository

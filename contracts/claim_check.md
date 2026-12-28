@@ -29,14 +29,17 @@ Take the ADDED lines (`+`, not `+++`) of each document file the review mode
 printed, numbered as lines of the new file. Skip front matter, fenced code,
 headings, setext underlines, table rows (lines starting with `|`) and HTML
 comments. From each kept line drop quote markers (`>`), list markers
-(`-`, `*`, `+`, `1.`), a task box (`[ ]`/`[x]`: a checkbox item),
+(`-`, `*`, `+`, `1.`, `1)`), a task box (`[ ]`/`[x]`: a checkbox item),
 link and image syntax (keep the text), inline HTML, `**`, `__` and code
 ticks. Join consecutive added lines into one paragraph; a list item, a
 skipped line or a gap starts a new one. Split each paragraph into sentences at
-`.`, `!` or `?` followed by a space and a capital letter or digit (not after
-e.g., i.e., etc., vs. or a title such as Dr.). Drop a sentence that ends in
-`?`, has fewer than 4 words, or has no letter. Each sentence is a statement,
-located at the line it starts on (and ends on).
+`.`, `!` or `?` followed by whitespace and a capital letter or digit, which an
+opening quote or bracket may precede, but not after one of these
+abbreviations: e.g., i.e., etc., vs., cf., approx., Mr., Mrs., Ms., Dr., No.,
+Fig., Inc., Ltd., St. Drop a sentence that ends in `?`, has fewer than 4 words,
+or has no letter. Each sentence is a statement, located at the line it starts
+on (and ends on); cut one over 1000 characters to its first 999 and `…`, and
+stop after 2000 statements.
 
 ## 2. Classify
 
@@ -81,10 +84,22 @@ A claim is **cited** when its own line(s) link to a repository document the
 source context loaded (a `document <path>` block): resolve the link target
 against the linking file's directory, drop any `#anchor`, and compare the result
 with that path. Order the claims: cited
-claims first, then historical, then document order. Send the first 10; the rest
-are `over_budget`. Write each claim sent, numbered from 1 in that order, to its
-own file `.blind-peer-review/out/claim-<i>.json` as `{"location":
-"<path>:<line>", "class", "text"}`, so that no verifier sees another claim.
+claims first, then historical, then document order. A claim that shares no word
+of three or more letters (other than common words) with any evidence block is
+`no_source` and uses no budget. Send the first 10 of the rest; the others are
+`over_budget`.
+
+Before writing, look at `.blind-peer-review/out/` (`ls -la` where you can run
+it, else Glob). If it or `.blind-peer-review` is a symlink, or any
+`claim-<n>.json` is already there (the review mode removes earlier runs'),
+write nothing: print `Claim verification (in-host, same family): claim files
+already present, no claim checked` and stop. Otherwise write each claim sent,
+numbered from 1 in that order, to its own new file
+`.blind-peer-review/out/claim-<i>.json`, as one JSON object with exactly these
+keys and JSON-escaped values: `{"location": "<path>:<line>", "class":
+"<class>", "text": "<text>"}`, so that no verifier sees another claim. A claim
+whose file cannot be written is `failed` and is not sent. Afterwards use the
+location, class and text you split, never those read back from a file.
 
 ## 4. Verify
 
@@ -101,9 +116,10 @@ returns `{"verdict", "reason", "quote", "source"}`. Apply it fail-closed:
 - **Quote check (yours).** For `SUPPORTED` or `CONTRADICTED`, find the quote
   as a literal string (never as a pattern), all whitespace runs collapsed to one
   space, inside the evidence block (see **Blocks**) whose BEGIN line carries
-  `source` as its label. A quote under 8 characters, one not in that block, or
-  one from a block that is not evidence is `quote_mismatch` (read as
-  `UNVERIFIABLE`).
+  `source` as its label; in the `prior uses` block, within the text after
+  `<path>:<line>: ` on one hit line. A quote under 8 characters, one not in
+  that block, or one from a block that is not evidence is `quote_mismatch`
+  (read as `UNVERIFIABLE`).
 - Output that is not exactly that object with a nonempty string `reason`, or
   a verifier that could not run, is `failed`. `UNVERIFIABLE` and
   `SUPPORTED` change nothing.
@@ -115,7 +131,8 @@ returns `{"verdict", "reason", "quote", "source"}`. Apply it fail-closed:
   lens in the table) reported a MUST FIX on the claim's line(s). Otherwise SHOULD
   FIX. Its detail is `[CLAIM CONTRADICTED] The <class> claim "<text>" is
   contradicted by <source>: "<quote>". Verifier (in-host, same family): <reason>`,
-  each part cut to one line (reason at most 500 characters); its recommendation
+  each part cut to one line (claim text at most 300 characters, quote 400,
+  reason 500); its recommendation
   is `Correct the claim, or cite the source that supersedes <source> and say why.`
 
 Claim verification never changes, drops or downgrades a lens finding. The Claim
@@ -129,11 +146,12 @@ report, not to resolve.
 Under the table print, leaving out zero counts:
 
 ```
-Claim verification (in-host, same family): <n> split, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed
+Claim verification (in-host, same family): <n> split, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source
   classes: <n> proposal, <n> factual, <n> historical (proposals are never checked)
   <location> [<class>] <status>[ -> <severity>][: <reason>]
   ! the reviewer and the verifier disagree on <n> claim(s): reported, not resolved; no lens finding was changed.
   No NLI screening and no verifier from another model family in-host.
 ```
 
+Print a `<reason>` only when the quote check passed; otherwise the status alone.
 Cut each location and reason to one line of at most 200 characters.

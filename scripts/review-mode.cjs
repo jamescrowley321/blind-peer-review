@@ -432,7 +432,8 @@ const CLI_USAGE = "usage: review-mode.cjs --diff <patch> [--mode auto|code|docum
  * document_files, non_document_files, merge_base, config_source, warnings }.
  * `lenses` is the mode's default set; --lens / --skip are applied by the
  * caller. It removes `<out>/source-context.md` and `<out>/review-sections.json`
- * left by an earlier run, so a host lens never reads context for another diff.
+ * left by an earlier run, so a host lens never reads context for another diff,
+ * and any `<out>/claim-<n>.json` (the in-host claim files).
  * Exit 0 on success, 2 on misuse or an invalid config.
  */
 function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = process.cwd() } = {}) {
@@ -455,6 +456,10 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
     const diff = fs.readFileSync(path.resolve(cwd, opt.diff), "utf8");
     const { removeOutput } = require("./safe-output.cjs");
     for (const f of ["source-context.md", "review-sections.json"]) removeOutput(path.join(out, f));
+    // In-host claim files (contracts/claim_check.md): a stale one would stand in for this run's claim.
+    let names = [];
+    try { names = fs.readdirSync(out); } catch { names = []; }
+    for (const f of names) if (/^claim-\d+\.json$/.test(f)) removeOutput(path.join(out, f));
     const cfg = readBaseDocumentsConfig({ repo, base: opt.base, manifest, modeFlag: mode });
     const warnings = cfg.warning ? [cfg.warning] : [];
     const sel = selectReviewMode({ files: fileStats(diff), override: mode, documents: cfg.documents });

@@ -570,6 +570,26 @@ test("CLI: it removes a stale source-context file so a host lens never reads one
   assert.equal(existsSync(join(out, "review-sections.json")), false);
 });
 
+test("CLI: it removes stale claim files, and refuses a planted claim-file symlink without following it (#281)", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n" } });
+  const out = join(repo, ".blind-peer-review/out");
+  mkdirSync(out, { recursive: true });
+  for (const f of ["claim-1.json", "claim-12.json"]) writeFileSync(join(out, f), "{}");
+  writeFileSync(join(out, "claim-notes.json"), "keep");
+  assert.equal(cli(["--diff", patch, "--repo", repo, "--out", out], repo).status, 0);
+  assert.equal(existsSync(join(out, "claim-1.json")), false);
+  assert.equal(existsSync(join(out, "claim-12.json")), false);
+  assert.equal(existsSync(join(out, "claim-notes.json")), true);
+  const elsewhere = mkdtempSync(join(tmpdir(), "bpr-elsewhere-"));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  writeFileSync(join(elsewhere, "target"), "keep me");
+  symlinkSync(join(elsewhere, "target"), join(out, "claim-1.json"));
+  const r = cli(["--diff", patch, "--repo", repo, "--out", out], repo);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /symlink/);
+  assert.equal(readFileSync(join(elsewhere, "target"), "utf8"), "keep me");
+});
+
 test("CLI: bad arguments exit 2", (t) => {
   const { repo, patch } = cliRepo(t, { base: { "a.md": "x\n" }, change: { "a.md": "y\n" } });
   assert.equal(cli(["--mode", "docs", "--diff", patch], repo).status, 2);

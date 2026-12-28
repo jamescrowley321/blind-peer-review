@@ -156,7 +156,7 @@ const PROPOSAL = [
 ];
 const STRONG_FACT = [/\d/, /\b(?:all|every|none|no|only|always|never)\b/i];
 /** The patterns above, for the in-host procedure's guard test (contracts/claim_check.md quotes each one). */
-export const CLASSIFIER_PATTERNS = Object.freeze({ PAST_EVENT, HISTORICAL, PROPOSAL });
+
 
 /**
  * A statement's class: a hint, never proof. `checkbox` marks a Markdown task
@@ -226,7 +226,11 @@ function cleanLine(line) {
   return { text: s.trim(), item, checkbox };
 }
 
+/** The patterns contracts/claim_check.md quotes or lists (its guard test checks each one). */
+export const CLASSIFIER_PATTERNS = Object.freeze({ PAST_EVENT, HISTORICAL, PROPOSAL });
 const ABBREV = /\b(?:e\.g|i\.e|etc|vs|cf|approx|Mr|Mrs|Ms|Dr|No|Fig|Inc|Ltd|St)\.$/i;
+
+export const SPLIT_ABBREVIATIONS = Object.freeze(ABBREV.source.match(/\(\?:(.*)\)/)[1].split("|").map((a) => a.replace(/\\/g, "")));
 
 /** Sentences of a paragraph, each with its offset in it. */
 function sentences(text) {

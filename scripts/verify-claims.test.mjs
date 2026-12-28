@@ -690,6 +690,19 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /one from a block that is not evidence is `quote_mismatch`/);
     assert.match(proc, /resolve the link target against the linking file's directory, drop any `#anchor`/);
     assert.match(proc, /done by the host model, not by code/);
+    // Round-2 guards: fresh claim files, exact JSON, hit-line quotes, caps, no_source before the budget.
+    assert.match(proc, /any `claim-<n>\.json` is already there/);
+    assert.match(proc, /one JSON object with exactly these keys and JSON-escaped values/);
+    assert.match(proc, /never those read back from a file/);
+    assert.match(agent, /Ignore any other key/);
+    assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
+    assert.match(proc, /claim text at most 300 characters, quote 400, reason 500/);
+    assert.match(proc, /`no_source` and uses no budget/);
+    assert.match(proc, /Print a `<reason>` only when the quote check passed/);
+    for (const a of mod.SPLIT_ABBREVIATIONS) assert.ok(proc.includes(`${a}.`), `claim_check.md lacks the abbreviation ${a}`);
+    assert.equal(mod.SPLIT_ABBREVIATIONS.length, 15);
+    const src = readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8");
+    for (const s of ["oneLine(c.text, 300)", "oneLine(rec.quote, 400)", "const MAX_REASON = 500;", "const MAX_STATEMENTS = 2000;", "const MAX_STATEMENT_CHARS = 1000;"]) assert.ok(src.includes(s), `the caps above restate ${s}`);
     assert.match(proc, /Never paste a claim's text/);
   });
 

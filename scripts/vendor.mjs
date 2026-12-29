@@ -86,6 +86,9 @@ for (const f of ["review-mode.cjs", "doc-sections.cjs", "safe-output.cjs", "sour
 // In-host claim verification (#281): the procedure and the splitter and verifier personas.
 writeFileSync(join(dest, "claim_check.md"), readFileSync(join(ROOT, "contracts", "claim_check.md")));
 for (const f of ["claim_splitter.md", "claim_verifier.md"]) writeFileSync(join(dest, f), readFileSync(join(ROOT, "agents", f)));
+// In-host MUST FIX verification (#285): the procedure and the second-reader persona.
+writeFileSync(join(dest, "verify_findings.md"), readFileSync(join(ROOT, "contracts", "verify_findings.md")));
+writeFileSync(join(dest, "verifier.md"), readFileSync(join(ROOT, "agents", "verifier.md")));
 writeFileSync(join(dest, "shared_review_contract.md"), readFileSync(join(ROOT, "contracts", "shared_review_contract.md")));
 
 writeFileSync(join(dest, "SOURCE.md"), `# Vendored lens library

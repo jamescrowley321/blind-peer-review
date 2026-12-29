@@ -563,7 +563,11 @@ describe("in-host verifier", () => {
   const skill = readFileSync(join(ROOT, "skills/check/SKILL.md"), "utf8");
   const start = skill.indexOf("### Verify each MUST FIX"), end = skill.indexOf("\n### ", start + 1);
   assert.ok(start >= 0 && end > start, "SKILL.md §5 lost its Verify or Report heading");
-  const section = skill.slice(start, end);
+  const skillSection = skill.slice(start, end);
+  // The procedure itself is shared by both hosts (#285).
+  const section = readFileSync(join(ROOT, "contracts/verify_findings.md"), "utf8");
+  const flat = (t) => t.replace(/[ \t]*\n[ \t]*/g, " ");
+  const codex = flat(readFileSync(join(ROOT, "adapters/codex/AGENTS.md"), "utf8"));
 
   test("the agent can only read, and answers with this module's verdict object", async () => {
     const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
@@ -578,8 +582,10 @@ describe("in-host verifier", () => {
 
   test("SKILL.md verifies MUST FIX only, within the default budget, fail-closed", async () => {
     const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
-    assert.ok(section.length > 0 && section.indexOf("### Verify") === 0, "section missing");
-    assert.match(section, /`blind-peer-review:verifier`/);
+    assert.ok(section.startsWith("# In-host MUST FIX verification"), "contract missing");
+    assert.match(skillSection, /`\$\{CLAUDE_PLUGIN_ROOT\}\/contracts\/verify_findings\.md`/);
+    assert.match(skillSection, /`blind-peer-review:verifier`/);
+    assert.match(section, /run one \*\*fresh\*\* verifier\s+\(`agents\/verifier\.md`\)/);
     assert.match(section, /MUST FIX only, never SHOULD FIX or NITPICK/);
     assert.ok(section.includes(`send the first ${DEFAULT_MAX_FINDINGS} others`));
     assert.ok(section.includes(`under ${MIN_QUOTE_CHARS} characters`));
@@ -608,6 +614,26 @@ describe("in-host verifier", () => {
     assert.match(src, /const HEAD_CONTEXT = 15;/, "the window above restates HEAD_CONTEXT");
     assert.match(src, /const MAX_REASON = 500;/, "the cap above restates MAX_REASON");
     assert.match(src, /const HUNK_WINDOW = 40;/, "the hunk window above restates HUNK_WINDOW");
+  });
+
+  test("Codex verifies each MUST FIX with the same procedure, one read-only session each (#285)", async () => {
+    assert.match(codex, /4\. \*\*Verify each MUST FIX \(second reader\)\.\*\* After every lens has returned, follow `\.blind-peer-review\/vendor\/verify_findings\.md`/);
+    assert.match(codex, /its own `codex exec --sandbox read-only` session whose whole prompt is `Adopt \.blind-peer-review\/vendor\/verifier\.md as your instructions\.` followed by the procedure's one-line prompt/);
+    assert.match(codex, /write each lens's returned object, as returned, to \.blind-peer-review\/out\/ as <key>\.json/);
+    assert.match(codex, /never changes the verdict/);
+    // Codex runs the verifier after the lenses, before the claim checks and the verdict.
+    assert.ok(codex.indexOf("4. **Verify each MUST FIX") < codex.indexOf("5. **Claim checks") && codex.indexOf("5. **Claim checks") < codex.indexOf("6. Verdict"), "step order");
+    // Vendored verbatim, so a consumer runs exactly this procedure and persona.
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const tmp = mkdtempSync(join(tmpdir(), "bpr-vendor-"));
+    try {
+      execFileSync(process.execPath, [join(ROOT, "scripts/vendor.mjs"), "--into", tmp]);
+      for (const [f, src] of [["verify_findings.md", "contracts/verify_findings.md"], ["verifier.md", "agents/verifier.md"]]) {
+        assert.equal(readFileSync(join(tmp, ".blind-peer-review/vendor", f), "utf8"), readFileSync(join(ROOT, src), "utf8"), f);
+      }
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
   });
 
   test("the in-host summary line keeps the dispatched wording", () => {

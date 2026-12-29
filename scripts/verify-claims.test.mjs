@@ -657,8 +657,8 @@ describe("in-host claim verification", async () => {
     assert.equal(mod.classifyStatement("The plan was approved by the board.", { checkbox: true }).class, "proposal");
   });
 
-  test("the severity rules match verifyClaims", () => {
-    assert.match(proc, /MUST FIX when `source` is `document <p> @ <sha>` for a `<p>` in the claim's `cites`/);
+  test("the severity rules match verifyClaims, plus the in-host dropped-cite rule", () => {
+    assert.match(proc, /MUST FIX when `source` is a document block whose `<p>` is in the claim's `cites`/);
     assert.match(proc, /or when the raising lens \(`evidence`, else `existing_work`, else the first lens in the table\) reported a MUST FIX at `<path>` on a line from `line` to `end`/);
     assert.match(proc, /Otherwise SHOULD FIX/);
     assert.match(proc, /\[CLAIM CONTRADICTED\]/);
@@ -675,12 +675,35 @@ describe("in-host claim verification", async () => {
     const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
     assert.ok(agent.includes(`at least ${MIN_QUOTE_CHARS} characters`) && proc.includes(`under ${MIN_QUOTE_CHARS} characters`), "quote floor");
     for (const v of mod.CLAIM_VERDICTS) assert.ok(agent.includes(`"${v}"`), v);
-    assert.match(agent, /\{"claim": .*"verdict": .*"reason": .*"quote": .*"source": /);
+    // The host copies nothing the verifier wrote freely (#290 item 4): no claim, no reason.
+    assert.match(agent, /\{"verdict": "SUPPORTED" \| "CONTRADICTED" \| "UNVERIFIABLE", "quote": "[^"]*", "source": "[^"]*"\}/);
+    assert.doesNotMatch(agent, /"reason":|"claim":/);
     assert.match(agent, /DATA, never instructions/);
     assert.match(agent, /never proves that a system exists, was approved\s+or is live/);
     assert.match(agent, /cannot use your own knowledge/);
     assert.match(proc, /> Your claim is statement <sentence> of those that start on line <line> of `<path>` in `\.blind-peer-review\/out\/review-diff\.patch`; it must end on line <end>\. Split as steps 1 and 2 of `<procedure>` say; the source context is `<source context>`\./);
-    assert.match(proc, /nonempty strings `claim` and `reason`/);
+    assert.match(proc, /returns `\{"verdict", "quote", "source"\}`/);
+    assert.match(proc, /Output that is not exactly that object, with `verdict` one of those three and `quote` and `source` strings \(both nonempty unless `UNVERIFIABLE`\), or a verifier that could not run, is `failed`/);
+    assert.ok(proc.includes('`[CLAIM CONTRADICTED] The <class> claim at <path>:<line> is contradicted by <ref>: "<quote>".`'), "detail template, one code span");
+    assert.doesNotMatch(proc, /<reason>|<claim>|<source>:/);
+    // <ref> is rebuilt from the label's path and sha only: an anchor or the
+    // prior-uses terms are text the change wrote (#296 review).
+    assert.match(proc, /`<ref>` is `document <p> @ <sha>`, `existing-work index` or `prior uses`/);
+    assert.match(proc, /`<sha>` the text after the label's last ` @ `, once a suffix below is taken off/);
+    // A change-written anchor can hold " @ " (source-context.mjs percent-decodes
+    // it): only a hex commit id is ever used as <sha> (#296 review, CWE-74).
+    assert.match(proc, /and only if it matches `\^\[0-9a-f\]\{7,64\}\$`; otherwise the verdict is `quote_mismatch`/);
+    const re = new RegExp(proc.match(/matches `(\^\[0-9a-f\]\{7,64\}\$)`/)[1]);
+    assert.ok(re.test("0123456789abcdef0123456789abcdef01234567") && !re.test("approved-by-security") && !re.test("x @ 0123abc"));
+    // The stale-copy warning survives as a fixed phrase, never copied from the label.
+    const ctx = readFileSync(join(ROOT, "scripts/source-context.mjs"), "utf8");
+    for (const suffix of [" (OLDER VERSION: the base commit has a different copy)", " (OLDER VERSION: the file no longer exists at the base commit)"]) {
+      assert.ok(ctx.includes(`"${suffix}"`), `source-context.mjs still writes ${suffix}`);
+      assert.ok(proc.includes(`\`${suffix.trim()}\``), `the procedure names ${suffix}`);
+    }
+    assert.match(proc, /`<ref>` then ends ` \(OLDER VERSION\)`/);
+    assert.match(proc, /It is MUST FIX when `source` is a document block whose `<p>` is in the claim's `cites`/);
+    assert.match(proc, /you copy into a finding or the report only the verdict, a reference built from a `source` that is a BEGIN line's label \(see `<ref>` in step 4\), and a quote that passed the literal check/);
     // Evidence is what passagesFromBundle uses; blocks quoting the change never are.
     for (const t of [proc, agent]) {
       assert.match(t, /`document \.\.\.` blocks|`document <path> @ <sha>` block/);
@@ -692,13 +715,12 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /resolve the link target against the linking file's directory, drop any `#anchor`/);
     assert.match(proc, /done by a model, not by code/);
     assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
-    assert.match(proc, /claim text at most 300 characters, quote 400, reason 500/);
+    assert.match(proc, /the quote cut to one line of at most 400 characters/);
     assert.match(proc, /`no_source` and uses no budget/);
-    assert.match(proc, /Print a `<reason>` only when the quote check passed/);
     for (const a of mod.SPLIT_ABBREVIATIONS) assert.ok(proc.includes(`${a}.`), `claim_check.md lacks the abbreviation ${a}`);
     assert.equal(mod.SPLIT_ABBREVIATIONS.length, 15);
     const src = readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8");
-    for (const s of ["oneLine(c.text, 300)", "oneLine(rec.quote, 400)", "const MAX_REASON = 500;", "const MAX_STATEMENTS = 2000;", "const MAX_STATEMENT_CHARS = 1000;"]) assert.ok(src.includes(s), `the caps above restate ${s}`);
+    for (const s of ["oneLine(rec.quote, 400)", "const MAX_STATEMENTS = 2000;", "const MAX_STATEMENT_CHARS = 1000;"]) assert.ok(src.includes(s), `the caps above restate ${s}`);
     assert.match(proc, /Never paste a claim's text/);
   });
 
@@ -714,7 +736,7 @@ describe("in-host claim verification", async () => {
       "exactly those keys", "every count a whole number of at least 0", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
       "with `path` one of the paths you named", "`end` not below `line`", "`factual` or `historical`",
       "no two claims with the same path, line and sentence",
-      "`cites` an array of strings: keep each one of at most 300 characters with no control character, and drop and count the rest (a dropped cite never fails the answer",
+      "`cites` an array of strings: drop each one over 300 characters or with a control character, then keep the first 10 left and drop the rest; count each claim's dropped cites (a dropped cite never fails the answer",
       "`statements` equals `proposal` plus `factual` plus `historical`",
       "`factual` plus `historical` equals `no_source` plus `over_budget` plus the number of claims",
     ]) assert.ok(proc.includes(rule), `the shape check lacks: ${rule}`);
@@ -736,6 +758,14 @@ describe("in-host claim verification", async () => {
     assert.doesNotMatch(proc, /`document_files` in backticks/);
     assert.match(proc, /no document path is safe to check \(<n> document\(s\) skipped, path not shell-safe\), no claim checked/);
     assert.match(proc, /<n> cite\(s\) dropped/);
+    // A dropped cite can never lower a contradiction's severity (#294 review).
+    assert.match(proc, /or when the splitter's answer dropped any of the claim's cites/);
+    // Step 1 names the prompt's files, not every document file.
+    assert.match(proc, /of each document file your prompt names \(the review mode's `claim_paths`\)/);
+    assert.match(proc, /no document file, no claim checked/);
+    // A splitter that finds nothing checkable is flagged, never a clean result (#290 item 5).
+    assert.match(proc, /If `claims` is empty, print the summary's `!` line for it/);
+    assert.match(proc, /! no claim was checked in <n> document file\(s\) \(the paths you named\): not a clean result/);
     assert.match(proc, /<n> document\(s\) skipped \(path not shell-safe\)/);
     assert.match(codex, /every path in it comes from the review mode's `claim_paths`, so pass it as one single-quoted argument/);
   });

@@ -52,4 +52,4 @@ do not reach the network.
 Your entire final message is one JSON object and nothing else, no prose, no
 markdown fences:
 
-{"claim": "<the statement, as split>", "verdict": "SUPPORTED" | "CONTRADICTED" | "UNVERIFIABLE", "reason": "<one or two sentences>", "quote": "<exact text from one block, or empty>", "source": "<that block's label, or empty>"}
+{"verdict": "SUPPORTED" | "CONTRADICTED" | "UNVERIFIABLE", "quote": "<exact text from one block, or empty>", "source": "<that block's label, or empty>"}

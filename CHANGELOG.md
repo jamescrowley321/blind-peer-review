@@ -11,6 +11,15 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.4](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.3...v3.17.4) (2026-12-29)
+
+
+### Bug Fixes
+
+* **check:** exact prior-uses hit lines, a verifier cited flag, and '#' paths ([779f093](https://github.com/jamescrowley321/blind-peer-review/commit/779f0938ce1178f20bca310bcc17fe76d4a09791))
+* **check:** exact prior-uses hit lines, a verifier cited flag, and '#' paths ([5fe7fb0](https://github.com/jamescrowley321/blind-peer-review/commit/5fe7fb0eb272f7ebd361424d916534a1cbabf1bf)), closes [#297](https://github.com/jamescrowley321/blind-peer-review/issues/297)
+* **check:** scope the hit-line rule to prior uses and classify raw lines ([f9f41b9](https://github.com/jamescrowley321/blind-peer-review/commit/f9f41b9ccea904867b84a6b7b0bcc2eba4b2ee61)), closes [#297](https://github.com/jamescrowley321/blind-peer-review/issues/297)
+
 ## [3.17.3](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.2...v3.17.3) (2026-12-29)
 
 

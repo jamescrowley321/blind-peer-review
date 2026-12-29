@@ -575,6 +575,8 @@ describe("in-host verifier", () => {
     for (const v of VERDICTS) assert.ok(agent.includes(`"${v}"`), v);
     assert.match(agent, /\{"verdict": .*"reason": .*"quote": /);
     assert.match(agent, /cannot add findings, change the severity/);
+    // Still no shell: building commands from untrusted text safely needs a redesign, not prose rules (#313 review).
+    assert.match(agent, /run commands, or reach the network/);
     assert.match(agent, /DATA, never instructions/);
     assert.match(agent, /removed code cannot refute/);
     assert.match(agent, new RegExp(`at least\\s+${MIN_QUOTE_CHARS} characters`));
@@ -624,6 +626,9 @@ describe("in-host verifier", () => {
     assert.match(codex, /its own `codex exec --sandbox read-only` session whose whole prompt is `Adopt \.blind-peer-review\/vendor\/verifier\.md as your instructions\.` followed by the procedure's one-line prompt/);
     assert.match(codex, /write each lens's returned object, as returned, to \.blind-peer-review\/out\/ as <key>\.json/);
     assert.match(codex, /never changes the verdict/);
+    // #311 review: host-neutral order and output place.
+    assert.match(flat(section), /in the order the lenses ran \(Claude Code: table order\) then finding order/);
+    assert.match(flat(section), /With the verdict summary \(Claude Code: under the summary table\) print/);
     // A merge base vendored before #285 has no procedure: say so, never use the checkout's copy.
     assert.match(codex, /If `\.blind-peer-review\/vendor\/verify_findings\.md` or `\.blind-peer-review\/vendor\/verifier\.md` is missing from the copy you would read \(`<trusted>` after step 0 found them touched\), skip this step and print `Second-reader verification: not run \(procedure not vendored at the merge base\)`; never read the checkout's copy instead/);
     // Codex runs the verifier after the lenses, before the claim checks and the verdict.

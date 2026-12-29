@@ -135,7 +135,9 @@ claim checked`, and stop:
 
 `<procedure>` is this file's path and `<source context>` the pinned source
 context's. Parse the answer, then check it without reading anything else: exactly those
-keys; every count a whole number of at least 0; every count at most 2000 (the split's own cap), `sentence` at most 50, `line` and `end` at most 1000000, and `end` at most 200 past `line`; `statements` equals
+keys; `statements`, `proposal`, `factual`, `historical`, `no_source` and
+`over_budget` each a whole number from 0 to 2000 (the split's own cap);
+`statements` equals
 `proposal` plus `factual` plus `historical`; `factual` plus `historical`
 equals `no_source` plus `over_budget` plus the number of claims; at most 10
 claims; each claim
@@ -148,7 +150,11 @@ answer; cites are only compared, never put in a prompt); no two
 claims with the same path, line and sentence. Anything else, or a splitter
 that could not run: print `Claim verification (in-host, same family): claim
 splitter failed, no claim checked` and stop. Use only these values from here
-on, numbered from 1 in order. If `claims` is empty, print the summary's `!`
+on, numbered from 1 in order.
+
+Then check each claim's lines against the patch. In
+`.blind-peer-review/out/review-diff.patch`, find the file section whose `+++ b/<path>` line names the claim's path (a renamed document's `diff --git` line names its old path too), and from each of its `@@ -<a>[,<b>] +<c>[,<d>] @@` lines take only `<c>` and `<d>` (`<d>` is 1 when absent); the range is `<c>` to `<c>+<d>-1`. Never read what follows the second `@@`: it
+is text the change wrote. A claim whose `sentence` is over 50, whose `end` is more than 200 past `line`, or whose `line` to `end` is not inside one new-file range of that path's hunks is dropped and counted, never sent; the rest of the answer stands. If no claim is left to send, print the summary's `!`
 line for it (step 5).
 
 ## 4. Verify
@@ -213,7 +219,7 @@ report, not to resolve.
 Under the table print, leaving out zero counts:
 
 ```
-Claim verification (in-host, same family): <n> statements, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source, <n> document(s) skipped (path not shell-safe), <n> cite(s) dropped
+Claim verification (in-host, same family): <n> statements, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source, <n> document(s) skipped (path not shell-safe), <n> cite(s) dropped, <n> claim(s) dropped (out of range or over a limit)
   classes: <n> proposal, <n> factual, <n> historical (proposals are never checked)
   <path>:<line> [<class>] <status>[ -> <severity>]
   ! no claim was checked in <n> document file(s) (the paths you named): not a clean result

@@ -43,6 +43,9 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    did not write, use the base branch's copy of this file, and pass a
    `--base` you control (with none, `origin/HEAD` comes first, and on a fork
    that may be the fork's own branch). Remove `<trusted>` when the review ends.
+   Any other vendored file a later step needs that `<trusted>` lacks is an error: stop, and never read the checkout's copy instead; only steps 4 and 5
+   skip and say so, because a merge base vendored before them has none of
+   their files.
 1. Run `node .blind-peer-review/vendor/scope-diff.mjs [--base <ref>]` from
    the repository root. Pass step 0's `--base <base>` to scope-diff and to
    review-mode, so both use step 0's merge base. It writes `.blind-peer-review/out/review-diff.patch` with
@@ -139,7 +142,10 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    review mode's `claim_paths`, so pass it as one single-quoted argument.
    Those sessions never saw step 0: after step 0 found them touched, put
    `<trusted>/` before every `.blind-peer-review/vendor/` path in those prompts,
-   the persona and the procedure alike (a `mktemp -d` path is shell-safe). Add
+   the persona and the procedure alike (a `mktemp -d` path is shell-safe). If
+   `.blind-peer-review/vendor/claim_check.md`, `.blind-peer-review/vendor/claim_splitter.md` or `.blind-peer-review/vendor/claim_verifier.md` is missing from the copy you would read (`<trusted>` after step 0 found them touched), skip this step and print `Claim verification: not run (procedure not vendored at the merge base)`; never read the checkout's copy instead. `claim_paths` never holds a path under `.blind-peer-review/`
+   (the review mode never counts one as a document), so the prefix never
+   touches a reviewed document. Add
    its Claim Check row to the verdict.
 
 6. Verdict: read the parsed `severity` fields — **BLOCK** if any finding is a MUST

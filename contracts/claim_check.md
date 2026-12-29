@@ -115,18 +115,22 @@ that made it cited (empty when it is not).
 Spawn the splitter, fresh, with only this prompt (a host that cannot load a
 persona as an agent puts `Adopt <persona file> as your instructions.` before
 this prompt or step 4's, and nothing else), naming each path of the review mode's
-`document_files` in backticks (leave out a path that has a backtick or a
-control character or is over 300 characters):
+`document_files` in backticks (leave out a path that does not match
+`^[A-Za-z0-9._/-]+$` or is over 300 characters, so no prompt can carry a
+quote, a space or a shell character):
 
 > Split the document files <paths> in `.blind-peer-review/out/review-diff.patch` as steps 1 to 3 of `<procedure>` say; the source context is `<source context>`.
 
 `<procedure>` is this file's path and `<source context>` the pinned source
 context's. Parse the answer, then check it without reading anything else: exactly those
-keys; every count a whole number of at least 0; at most 10 claims; each claim
+keys; every count a whole number of at least 0; `statements` equals
+`proposal` plus `factual` plus `historical`; `factual` plus `historical`
+equals `no_source` plus `over_budget` plus the number of claims; at most 10
+claims; each claim
 exactly those keys, with `path` one of the paths you named, `line`, `end` and
 `sentence` whole numbers of at least 1, `end` not below `line`, `class`
-`factual` or `historical`, and `cites` at most 10 strings of at most 300
-characters, none with whitespace, a backtick or a control character; no two
+`factual` or `historical`, and `cites` at most 10 strings of at most 300 characters, each matching that
+pattern; no two
 claims with the same path, line and sentence. Anything else, or a splitter
 that could not run: print `Claim verification (in-host, same family): claim
 splitter failed, no claim checked` and stop. Use only these values from here
@@ -137,7 +141,7 @@ on, numbered from 1 in order.
 For each claim sent, run one fresh claim verifier (`agents/claim_verifier.md`)
 with only this prompt, all in parallel:
 
-> Your claim is statement <sentence> of those that start on line <line> of `<path>`, split as steps 1 and 2 of `<procedure>` say; the source context is `<source context>`.
+> Your claim is statement <sentence> of those that start on line <line> of `<path>` in `.blind-peer-review/out/review-diff.patch`; it must end on line <end>. Split as steps 1 and 2 of `<procedure>` say; the source context is `<source context>`.
 
 Never paste a claim's text, or any lens output, into that prompt. The verifier
 returns `{"claim", "verdict", "reason", "quote", "source"}`. Apply it fail-closed:

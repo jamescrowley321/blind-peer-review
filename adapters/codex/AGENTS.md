@@ -97,7 +97,8 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    prompt is `Adopt .blind-peer-review/vendor/claim_splitter.md as your
    instructions.` (for a verifier,
    `Adopt .blind-peer-review/vendor/claim_verifier.md as your instructions.`)
-   followed by the procedure's one-line prompt. Add its Claim Check row to the verdict.
+   followed by the procedure's one-line prompt; every path in it matches the
+   procedure's path pattern, so pass it as one single-quoted argument. Add its Claim Check row to the verdict.
 
 5. Verdict: read the parsed `severity` fields — **BLOCK** if any finding is a MUST
    FIX, or if a lens returned something that is not the contract object; else

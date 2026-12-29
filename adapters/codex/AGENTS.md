@@ -143,8 +143,7 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    Those sessions never saw step 0: after step 0 found them touched, put
    `<trusted>/` before every `.blind-peer-review/vendor/` path in those prompts,
    the persona and the procedure alike (a `mktemp -d` path is shell-safe). If
-   `.blind-peer-review/vendor/claim_check.md`, `.blind-peer-review/vendor/claim_splitter.md` or `.blind-peer-review/vendor/claim_verifier.md` is missing from
-   that copy, skip this step and print `Claim verification: not run (procedure not vendored at the merge base)`. `claim_paths` never holds a path under `.blind-peer-review/`
+   `.blind-peer-review/vendor/claim_check.md`, `.blind-peer-review/vendor/claim_splitter.md` or `.blind-peer-review/vendor/claim_verifier.md` is missing from the copy you would read (`<trusted>` after step 0 found them touched), skip this step and print `Claim verification: not run (procedure not vendored at the merge base)`; never read the checkout's copy instead. `claim_paths` never holds a path under `.blind-peer-review/`
    (the review mode never counts one as a document), so the prefix never
    touches a reviewed document. Add
    its Claim Check row to the verdict.

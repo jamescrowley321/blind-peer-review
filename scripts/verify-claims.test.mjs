@@ -733,7 +733,9 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /A claim whose `sentence` is over 50, whose `end` is more than 200 past `line`, or whose `line` to `end` is not inside one new-file range of that path's hunks is dropped and counted, never sent; the rest of the answer stands/);
     // #303: line numbers must be real new-file lines of the patch, read from hunk-header numbers only.
     assert.match(proc, /from each of its `@@ -<a>\[,<b>\] \+<c>\[,<d>\] @@` lines take only `<c>` and `<d>` \(`<d>` is 1 when absent\); the range is `<c>` to `<c>\+<d>-1`\. Never read what follows the second `@@`/);
-    assert.match(proc, /<n> claim\(s\) dropped \(out of range\)/);
+    assert.match(proc, /<n> claim\(s\) dropped \(out of range or over a limit\)/);
+    // A renamed and edited document has `diff --git a/old b/new`: match the new side (#313 review).
+    assert.match(proc, /find the file section whose `\+\+\+ b\/<path>` line names the claim's path \(a renamed document's `diff --git` line names its old path too\)/);
     assert.ok(readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8").includes("const MAX_STATEMENTS = 2000;"));
     // #288 leftover: a '#' path is shown cut, and marked as cut, never with the anchor.
     assert.match(proc, /`<p>` is followed by `…` when the label's path part holds a `#`/);

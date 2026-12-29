@@ -454,7 +454,7 @@ test("the Codex adapter keeps a lens floor the branch cannot remove, and takes -
   assert.match(codex, /Remove `<trusted>` when the review ends/);
   // #309: a missing trusted file stops the review; the two optional checks skip and say so.
   assert.match(codex, /Any other vendored file a later step needs that `<trusted>` lacks is an error: stop, and never read the checkout's copy instead/);
-  assert.match(codex, /Claim verification: not run \(procedure not vendored at the merge base\)/);
+  assert.match(codex, /is missing from the copy you would read \(`<trusted>` after step 0 found them touched\), skip this step and print `Claim verification: not run \(procedure not vendored at the merge base\)`; never read the checkout's copy instead/);
   assert.match(codex, /`claim_paths` never holds a path under `\.blind-peer-review\/`/);
   assert.match(codex, /pass a `--base` you control/);
   assert.match(codex, /read every `\.blind-peer-review\/vendor\/` and `\.blind-peer-review\/lenses\/` path below as `<trusted>\/\.blind-peer-review\/vendor\/` and `<trusted>\/\.blind-peer-review\/lenses\/`/);

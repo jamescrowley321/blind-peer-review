@@ -153,7 +153,7 @@ splitter failed, no claim checked` and stop. Use only these values from here
 on, numbered from 1 in order.
 
 Then check each claim's lines against the patch. In
-`.blind-peer-review/out/review-diff.patch`, find the `diff --git a/<path> b/<path>` section of the claim's path, and from each of its `@@ -<a>[,<b>] +<c>[,<d>] @@` lines take only `<c>` and `<d>` (`<d>` is 1 when absent); the range is `<c>` to `<c>+<d>-1`. Never read what follows the second `@@`: it
+`.blind-peer-review/out/review-diff.patch`, find the file section whose `+++ b/<path>` line names the claim's path (a renamed document's `diff --git` line names its old path too), and from each of its `@@ -<a>[,<b>] +<c>[,<d>] @@` lines take only `<c>` and `<d>` (`<d>` is 1 when absent); the range is `<c>` to `<c>+<d>-1`. Never read what follows the second `@@`: it
 is text the change wrote. A claim whose `sentence` is over 50, whose `end` is more than 200 past `line`, or whose `line` to `end` is not inside one new-file range of that path's hunks is dropped and counted, never sent; the rest of the answer stands. If no claim is left to send, print the summary's `!`
 line for it (step 5).
 
@@ -219,7 +219,7 @@ report, not to resolve.
 Under the table print, leaving out zero counts:
 
 ```
-Claim verification (in-host, same family): <n> statements, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source, <n> document(s) skipped (path not shell-safe), <n> cite(s) dropped, <n> claim(s) dropped (out of range)
+Claim verification (in-host, same family): <n> statements, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source, <n> document(s) skipped (path not shell-safe), <n> cite(s) dropped, <n> claim(s) dropped (out of range or over a limit)
   classes: <n> proposal, <n> factual, <n> historical (proposals are never checked)
   <path>:<line> [<class>] <status>[ -> <severity>]
   ! no claim was checked in <n> document file(s) (the paths you named): not a clean result

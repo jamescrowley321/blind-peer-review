@@ -544,6 +544,15 @@ test("CLI: claim_paths holds only shell-safe document paths, and claim_skipped t
   assert.ok(out.warnings.some((w) => w.includes("3 document path(s) are not shell-safe")), out.warnings.join("\n"));
 });
 
+test("CLI: code mode fills no claim paths and gives no claim warning (claim checks never run there)", (t) => {
+  const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n3\n4\n5\n", "docs/c++.md": "x\n" }, commitChange: true });
+  const out = JSON.parse(cli(["--diff", patch, "--repo", repo], repo).stdout);
+  assert.equal(out.mode, "code");
+  assert.deepEqual(out.claim_paths, []);
+  assert.deepEqual(out.claim_skipped, []);
+  assert.ok(!out.warnings.some((w) => w.includes("claim check")), out.warnings.join("\n"));
+});
+
 test("claimPaths: the shell-safe pattern", async () => {
   const { claimPaths, CLAIM_PATH } = await import("./review-mode.cjs");
   for (const ok of ["docs/adr/0003-x.md", "README.md", "a/b_c.d/e.markdown"]) assert.ok(CLAIM_PATH.test(ok), ok);

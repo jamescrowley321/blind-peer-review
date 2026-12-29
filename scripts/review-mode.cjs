@@ -468,7 +468,8 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
     if (sel.mode === "documents" && sel.nonDocumentFiles.length) {
       warnings.push(`review mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${sel.nonDocumentFiles.slice(0, 20).join(", ")}${sel.nonDocumentFiles.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
     }
-    const claim = claimPaths(sel.documentFiles);
+    // Claim checks run in documents or mixed mode only: code mode gets no claim paths.
+    const claim = claimPaths(sel.mode === "code" ? [] : sel.documentFiles);
     if (claim.skipped.length) warnings.push(`claim checks: ${claim.skipped.length} document path(s) are not shell-safe and get no claim check`);
     stdout.write(`${JSON.stringify({
       mode: sel.mode, source: sel.source, reason: sel.reason, lenses: lensesForMode({ manifest, mode: sel.mode, documents: cfg.documents }),

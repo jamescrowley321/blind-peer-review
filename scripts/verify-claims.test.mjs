@@ -714,7 +714,7 @@ describe("in-host claim verification", async () => {
       "exactly those keys", "every count a whole number of at least 0", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
       "with `path` one of the paths you named", "`end` not below `line`", "`factual` or `historical`",
       "no two claims with the same path, line and sentence",
-      "`cites` an array of strings: keep the first 10 that are at most 300 characters with no whitespace, backtick or control character, and drop the rest (a dropped cite never fails the answer)",
+      "`cites` an array of strings: keep each one of at most 300 characters with no control character, and drop and count the rest (a dropped cite never fails the answer",
       "`statements` equals `proposal` plus `factual` plus `historical`",
       "`factual` plus `historical` equals `no_source` plus `over_budget` plus the number of claims",
     ]) assert.ok(proc.includes(rule), `the shape check lacks: ${rule}`);
@@ -734,7 +734,8 @@ describe("in-host claim verification", async () => {
     assert.ok(proc.includes(`\`${CLAIM_PATH.source}\``), "the procedure states review-mode's pattern");
     assert.match(proc, /naming each path of the review mode's `claim_paths` in backticks/);
     assert.doesNotMatch(proc, /`document_files` in backticks/);
-    assert.match(proc, /no document path is safe to check, no claim checked/);
+    assert.match(proc, /no document path is safe to check \(<n> document\(s\) skipped, path not shell-safe\), no claim checked/);
+    assert.match(proc, /<n> cite\(s\) dropped/);
     assert.match(proc, /<n> document\(s\) skipped \(path not shell-safe\)/);
     assert.match(codex, /every path in it comes from the review mode's `claim_paths`, so pass it as one single-quoted argument/);
   });

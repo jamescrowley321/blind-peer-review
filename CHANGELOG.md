@@ -11,6 +11,14 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.1](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.0...v3.17.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **check:** shell-safe claim paths and no statement drift in the claim check ([81b4801](https://github.com/jamescrowley321/blind-peer-review/commit/81b48014f038027d2a3622d41d987d9d2f683675))
+* **check:** shell-safe claim paths and no statement drift in the claim check ([bf51e19](https://github.com/jamescrowley321/blind-peer-review/commit/bf51e198e3427be56054fbd02b68fff4d6d491a3)), closes [#290](https://github.com/jamescrowley321/blind-peer-review/issues/290)
+
 ## [3.17.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.16.0...v3.17.0) (2026-12-29)
 
 

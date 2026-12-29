@@ -105,12 +105,14 @@ test("each local agent tells the model to emit its manifest name", () => {
 
 // agents/ holds the lens agents plus non-lens helpers the skill spawns. A new
 // file there is either a manifest lens or named here; the verifier is never a lens.
-const NON_LENS_AGENTS = ["verifier"];
+const NON_LENS_AGENTS = ["verifier", "claim_splitter", "claim_verifier"];
 test("every agents/*.md is a manifest lens or a named non-lens agent", async () => {
   const { readdirSync } = await import("node:fs");
   const files = readdirSync(new URL("../agents/", import.meta.url)).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)).sort();
   assert.deepEqual(files, [...lenses.map((l) => l.key), ...NON_LENS_AGENTS].sort());
   for (const k of NON_LENS_AGENTS) assert.ok(!lenses.some((l) => l.key === k), `${k} must not be in lenses/manifest.json`);
-  const verifier = readFileSync(new URL("../agents/verifier.md", import.meta.url), "utf8");
-  assert.doesNotMatch(verifier, /"lens": "/, "the verifier emits a verdict, not a lens envelope");
+  for (const k of NON_LENS_AGENTS) {
+    const agent = readFileSync(new URL(`../agents/${k}.md`, import.meta.url), "utf8");
+    assert.doesNotMatch(agent, /"lens": "/, `${k} emits a verdict, not a lens envelope`);
+  }
 });

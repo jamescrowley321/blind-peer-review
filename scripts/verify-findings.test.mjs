@@ -561,7 +561,7 @@ describe("dispatch.mjs --verify-blockers", () => {
 describe("in-host verifier", () => {
   const agent = readFileSync(join(ROOT, "agents/verifier.md"), "utf8");
   const skill = readFileSync(join(ROOT, "skills/check/SKILL.md"), "utf8");
-  const start = skill.indexOf("### Verify each MUST FIX"), end = skill.indexOf("### Report");
+  const start = skill.indexOf("### Verify each MUST FIX"), end = skill.indexOf("\n### ", start + 1);
   assert.ok(start >= 0 && end > start, "SKILL.md §5 lost its Verify or Report heading");
   const section = skill.slice(start, end);
 

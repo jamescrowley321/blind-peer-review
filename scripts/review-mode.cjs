@@ -316,7 +316,9 @@ function templateFor(p, documents = {}) {
 // ───────────────────────────── the base-commit config ─────────────────────────────
 
 const CONFIG_PATH = ".blind-peer-review/config.json";
-const DEFAULT_BASES = ["origin/HEAD", "origin/main", "main", "origin/master", "master"];
+// The same order scope-diff.mjs tries, so the patch and its mode, config and
+// source context come from one merge base when no --base is given (#284).
+const DEFAULT_BASES = ["origin/HEAD", "origin/main", "origin/master", "main", "master"];
 
 /** The validated `documents` object of a parsed repo config; {} when absent. */
 function documentsFromConfig(config, manifest, source = CONFIG_PATH) {
@@ -487,6 +489,6 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
 if (require.main === module) process.exitCode = cli(process.argv.slice(2));
 
 module.exports = {
-  MODES, DEFAULT_THRESHOLD, CLAIM_PATH, claimPaths, SECURITY_LENSES, parseModeFlag, globToRegExp, matchesAny, isDocumentPath, fileStats, selectReviewMode,
+  MODES, DEFAULT_THRESHOLD, DEFAULT_BASES, CLAIM_PATH, claimPaths, SECURITY_LENSES, parseModeFlag, globToRegExp, matchesAny, isDocumentPath, fileStats, selectReviewMode,
   documentLensKeys, lensesForMode, validateDocumentsConfig, templateFor, documentsFromConfig, resolveMergeBase, readBaseDocumentsConfig, cli, run,
 };

@@ -728,7 +728,12 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /the verifier returns an enum, a boolean, a `source` that must equal a BEGIN line's label and a quote that must match an evidence block/);
     assert.match(proc, /cites that are only compared, never printed; the numbers are capped in step 3a/);
     // The splitter's numbers are bounded, so they cannot carry encoded text (#302 review, LLM02).
-    assert.match(proc, /every count at most 2000 \(the split's own cap\), `sentence` at most 50, `line` and `end` at most 1000000, and `end` at most 200 past `line`/);
+    // #303: the 2000 cap names the count keys; per-claim limits drop one claim, never the whole answer.
+    assert.match(proc, /`statements`, `proposal`, `factual`, `historical`, `no_source` and `over_budget` each a whole number from 0 to 2000 \(the split's own cap\)/);
+    assert.match(proc, /A claim whose `sentence` is over 50, whose `end` is more than 200 past `line`, or whose `line` to `end` is not inside one new-file range of that path's hunks is dropped and counted, never sent; the rest of the answer stands/);
+    // #303: line numbers must be real new-file lines of the patch, read from hunk-header numbers only.
+    assert.match(proc, /from each of its `@@ -<a>\[,<b>\] \+<c>\[,<d>\] @@` lines take only `<c>` and `<d>` \(`<d>` is 1 when absent\); the range is `<c>` to `<c>\+<d>-1`\. Never read what follows the second `@@`/);
+    assert.match(proc, /<n> claim\(s\) dropped \(out of range\)/);
     assert.ok(readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8").includes("const MAX_STATEMENTS = 2000;"));
     // #288 leftover: a '#' path is shown cut, and marked as cut, never with the anchor.
     assert.match(proc, /`<p>` is followed by `…` when the label's path part holds a `#`/);
@@ -759,7 +764,7 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /> Split the document files <paths> in `\.blind-peer-review\/out\/review-diff\.patch` as steps 1 to 3 of `<procedure>` say; the source context is `<source context>`\./);
     assert.match(proc, /"claims": \[\{"path": "<path>", "line": <n>, "end": <n>, "sentence": <k>, "class": "factual" \| "historical", "cites": \["<path>", \.\.\.\]\}\]/);
     for (const rule of [
-      "exactly those keys", "every count a whole number of at least 0", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
+      "exactly those keys", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
       "with `path` one of the paths you named", "`end` not below `line`", "`factual` or `historical`",
       "no two claims with the same path, line and sentence",
       "`cites` an array of strings: drop each one over 300 characters or with a control character, then keep the first 10 left and drop the rest; count each claim's dropped cites (a dropped cite never fails the answer",
@@ -790,7 +795,7 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /of each document file your prompt names \(the review mode's `claim_paths`\)/);
     assert.match(proc, /no document file, no claim checked/);
     // A splitter that finds nothing checkable is flagged, never a clean result (#290 item 5).
-    assert.match(proc, /If `claims` is empty, print the summary's `!` line for it/);
+    assert.match(proc, /If no claim is left to send, print the summary's `!` line for it/);
     assert.match(proc, /! no claim was checked in <n> document file\(s\) \(the paths you named\): not a clean result/);
     assert.match(proc, /<n> document\(s\) skipped \(path not shell-safe\)/);
     assert.match(codex, /every path in it comes from the review mode's `claim_paths`, so pass it as one single-quoted argument/);

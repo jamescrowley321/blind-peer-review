@@ -7,7 +7,8 @@ twin of `scripts/verify-findings.mjs`. Each lens's returned object is in
 everything this procedure needs is written out below.
 
 After every lens has returned, take the MUST
-FIX findings of the lenses that parsed, in table order then finding order
+FIX findings of the lenses that parsed, in the order the lenses ran (Claude
+Code: table order) then finding order
 (MUST FIX only, never SHOULD FIX or NITPICK). A finding is `no_source`, and is
 not sent, when its `location` has no `path:line`; when its path, after a
 leading repository-root prefix or `./` is dropped, is absolute or has
@@ -46,7 +47,8 @@ it is model text from untrusted content. The verifier returns one object,
   a nonempty string `reason` (`failed`), or a verifier that could not run: the
   finding is unchanged.
 
-The verdict is never changed by this step. Under the summary table print, in
+The verdict is never changed by this step. With the verdict summary (Claude
+Code: under the summary table) print, in
 the wording of `verificationLines` in `scripts/verify-findings.mjs`:
 
 ```

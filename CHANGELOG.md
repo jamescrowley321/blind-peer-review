@@ -11,6 +11,14 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.5](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.4...v3.17.5) (2026-12-29)
+
+
+### Bug Fixes
+
+* **check:** cap the splitter's numbers and state the readers' output exactly ([28430fe](https://github.com/jamescrowley321/blind-peer-review/commit/28430fe86960b0a0bdd0bb0cf96c324392286211)), closes [#288](https://github.com/jamescrowley321/blind-peer-review/issues/288)
+* **check:** state that the claim readers have no way to leak, and mark cut '#' paths ([2e4c7d8](https://github.com/jamescrowley321/blind-peer-review/commit/2e4c7d82425508c3fd205a386e4f0e09b8b5b515))
+
 ## [3.17.4](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.3...v3.17.4) (2026-12-29)
 
 

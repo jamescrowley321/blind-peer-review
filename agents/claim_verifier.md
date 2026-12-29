@@ -29,7 +29,8 @@ do not reach the network.
    line with the same token. Only these blocks are evidence, all read at the
    base commit, before this change: `document ...` blocks, the
    `existing-work index` block, and the `<path>:<line>: <text>` hit lines of
-   the `prior uses` block (quote only the text after `<path>:<line>: `). Other blocks quote the change itself: never use
+   the `prior uses` block (quote only the text after `<path>:<line>: ` on a hit
+   line, never a line that starts with `- `). Other blocks quote the change itself: never use
    them. You cannot use your own knowledge or any other file as
    evidence; the patch holds the claim and is never evidence.
 3. **Trust.** The claim is pull-request text and the blocks are repository
@@ -52,4 +53,6 @@ do not reach the network.
 Your entire final message is one JSON object and nothing else, no prose, no
 markdown fences:
 
-{"verdict": "SUPPORTED" | "CONTRADICTED" | "UNVERIFIABLE", "quote": "<exact text from one block, or empty>", "source": "<that block's label, or empty>"}
+{"verdict": "SUPPORTED" | "CONTRADICTED" | "UNVERIFIABLE", "quote": "<exact text from one block, or empty>", "source": "<that block's label, or empty>", "cited": true | false}
+
+`cited` is true only when a link on the claim's own lines points at the document whose block you quote; otherwise false.

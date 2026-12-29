@@ -55,7 +55,7 @@ local twin of the CI merge gate; the personas are the same markdown files.
   Pass `--base` when the user gave one, and `--mode` only when the user asked
   for a document-only or code-only review (the default is auto). It prints one
   JSON object: `mode` (`code`, `documents` or `mixed`), `reason`, `lenses` (the
-  mode's default set), `document_files`, `non_document_files`, `merge_base`,
+  mode's default set), `document_files`, `non_document_files`, `claim_paths`, `claim_skipped`, `merge_base`,
   `config_source` and `warnings`. It reads the repo's `documents` config from
   the merge base, never from the branch under review, and removes any
   `source-context.md` or `review-sections.json` an earlier run left in

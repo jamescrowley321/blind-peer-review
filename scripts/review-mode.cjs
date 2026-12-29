@@ -41,6 +41,13 @@ const { spawnSync } = require("node:child_process");
 const { parseDiffFiles } = require("./doc-sections.cjs");
 
 const MODES = ["auto", "code", "documents"];
+// The in-host claim check (contracts/claim_check.md) names document paths in
+// its prompts, and a Codex host passes those on a command line: only these
+// shell-safe paths may appear there, enforced here and not by a model (#290).
+const CLAIM_PATH = /^[A-Za-z0-9._/-]{1,300}$/;
+function claimPaths(files) {
+  return { safe: files.filter((p) => CLAIM_PATH.test(p)), skipped: files.filter((p) => !CLAIM_PATH.test(p)) };
+}
 const DEFAULT_THRESHOLD = 0.8;
 const DOCUMENT_EXTENSIONS = /\.(md|markdown)$/i;
 // The only extensions a configured `paths` glob can add: prose formats.
@@ -461,9 +468,12 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
     if (sel.mode === "documents" && sel.nonDocumentFiles.length) {
       warnings.push(`review mode documents: no code lens reviews these non-document files (only the document and security lenses run): ${sel.nonDocumentFiles.slice(0, 20).join(", ")}${sel.nonDocumentFiles.length > 20 ? ", …" : ""}. Drop --mode documents to code-review them.`);
     }
+    const claim = claimPaths(sel.documentFiles);
+    if (claim.skipped.length) warnings.push(`claim checks: ${claim.skipped.length} document path(s) are not shell-safe and get no claim check`);
     stdout.write(`${JSON.stringify({
       mode: sel.mode, source: sel.source, reason: sel.reason, lenses: lensesForMode({ manifest, mode: sel.mode, documents: cfg.documents }),
       document_files: sel.documentFiles, non_document_files: sel.nonDocumentFiles,
+      claim_paths: claim.safe, claim_skipped: claim.skipped,
       merge_base: cfg.commit ?? resolveMergeBase(repo, opt.base), config_source: cfg.source, warnings,
     }, null, 2)}\n`);
     return 0;
@@ -476,6 +486,6 @@ function cli(argv, { stdout = process.stdout, stderr = process.stderr, cwd = pro
 if (require.main === module) process.exitCode = cli(process.argv.slice(2));
 
 module.exports = {
-  MODES, DEFAULT_THRESHOLD, SECURITY_LENSES, parseModeFlag, globToRegExp, matchesAny, isDocumentPath, fileStats, selectReviewMode,
+  MODES, DEFAULT_THRESHOLD, CLAIM_PATH, claimPaths, SECURITY_LENSES, parseModeFlag, globToRegExp, matchesAny, isDocumentPath, fileStats, selectReviewMode,
   documentLensKeys, lensesForMode, validateDocumentsConfig, templateFor, documentsFromConfig, resolveMergeBase, readBaseDocumentsConfig, cli, run,
 };

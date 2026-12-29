@@ -530,6 +530,27 @@ test("CLI: a documents-only patch prints the documents mode and its lens set, se
   assert.equal(out.merge_base, mainSha);
 });
 
+test("CLI: claim_paths holds only shell-safe document paths, and claim_skipped the rest (#290)", (t) => {
+  const { repo, patch } = cliRepo(t, {
+    base: { "docs/a.md": "# A\n" },
+    change: { "docs/a.md": "# A\n\nMore.\n", "docs/a b.md": "x\n", "docs/c++.md": "y\n", "docs/q'$(id).md": "z\n" },
+    commitChange: true,
+  });
+  const r = cli(["--diff", patch, "--repo", repo], repo);
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.claim_paths, ["docs/a.md"]);
+  assert.deepEqual([...out.claim_skipped].sort(), ["docs/a b.md", "docs/c++.md", "docs/q'$(id).md"].sort());
+  assert.ok(out.warnings.some((w) => w.includes("3 document path(s) are not shell-safe")), out.warnings.join("\n"));
+});
+
+test("claimPaths: the shell-safe pattern", async () => {
+  const { claimPaths, CLAIM_PATH } = await import("./review-mode.cjs");
+  for (const ok of ["docs/adr/0003-x.md", "README.md", "a/b_c.d/e.markdown"]) assert.ok(CLAIM_PATH.test(ok), ok);
+  for (const bad of ['docs/a"$(id>/tmp/p)".md', "docs/a b.md", "docs/a'b.md", "docs/a;b.md", "docs/a`b`.md", "docs/a\nb.md", "docs/$HOME.md", "x".repeat(301)]) assert.ok(!CLAIM_PATH.test(bad), bad);
+  assert.deepEqual(claimPaths(["a.md", "b c.md"]), { safe: ["a.md"], skipped: ["b c.md"] });
+});
+
 test("CLI: a code patch is code mode with the manifest's default set", (t) => {
   const { repo, patch } = cliRepo(t, { base: { "src/a.js": "1\n" }, change: { "src/a.js": "2\n" } });
   const out = JSON.parse(cli(["--diff", patch, "--repo", repo], repo).stdout);

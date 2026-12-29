@@ -11,6 +11,15 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.2](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.1...v3.17.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **check:** enforce shell-safe claim paths in code and report skipped documents ([d7f825e](https://github.com/jamescrowley321/blind-peer-review/commit/d7f825ebc986872d1b3c850d69ca734b6c13296a))
+* **check:** enforce shell-safe claim paths in code and report skipped documents ([a77be59](https://github.com/jamescrowley321/blind-peer-review/commit/a77be59a445c334b8ebad2a999a091ca317d9cba)), closes [#290](https://github.com/jamescrowley321/blind-peer-review/issues/290)
+* **check:** never downgrade a cited contradiction over a dropped cite ([9468aa0](https://github.com/jamescrowley321/blind-peer-review/commit/9468aa08476c1cd79aace3a56c15b06fc3af8b87)), closes [#290](https://github.com/jamescrowley321/blind-peer-review/issues/290)
+
 ## [3.17.1](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.0...v3.17.1) (2026-12-29)
 
 

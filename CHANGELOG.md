@@ -11,6 +11,14 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.7](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.6...v3.17.7) (2026-12-29)
+
+
+### Bug Fixes
+
+* **codex:** checkable trusted extraction, trusted claim-check paths, and a real manifest test ([dd83391](https://github.com/jamescrowley321/blind-peer-review/commit/dd83391b6a77461c3b7592bc959811a2e6831db9)), closes [#306](https://github.com/jamescrowley321/blind-peer-review/issues/306)
+* **codex:** pin trusted helpers from the merge base before running any of them ([5f8eb14](https://github.com/jamescrowley321/blind-peer-review/commit/5f8eb143db197b74ae88ecfc6a48cb5992fbbaa2))
+
 ## [3.17.6](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.5...v3.17.6) (2026-12-29)
 
 

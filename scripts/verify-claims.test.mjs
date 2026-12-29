@@ -658,7 +658,7 @@ describe("in-host claim verification", async () => {
   });
 
   test("the severity rules match verifyClaims", () => {
-    assert.match(proc, /MUST FIX when `source` is `document <p> @ <sha>` for a `<p>` in the claim's `cites`/);
+    assert.match(proc, /MUST FIX when `source` is a document block whose `<p>` is in the claim's `cites`/);
     assert.match(proc, /or when the raising lens \(`evidence`, else `existing_work`, else the first lens in the table\) reported a MUST FIX at `<path>` on a line from `line` to `end`/);
     assert.match(proc, /Otherwise SHOULD FIX/);
     assert.match(proc, /\[CLAIM CONTRADICTED\]/);
@@ -684,9 +684,14 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /> Your claim is statement <sentence> of those that start on line <line> of `<path>` in `\.blind-peer-review\/out\/review-diff\.patch`; it must end on line <end>\. Split as steps 1 and 2 of `<procedure>` say; the source context is `<source context>`\./);
     assert.match(proc, /returns `\{"verdict", "quote", "source"\}`/);
     assert.match(proc, /Output that is not exactly that object, or a verifier that could not run, is `failed`/);
-    assert.match(proc, /\[CLAIM CONTRADICTED\] The <class> claim at `<path>:<line>` is contradicted by <source>: "<quote>"\./);
-    assert.doesNotMatch(proc, /<reason>|<claim>/);
-    assert.match(proc, /you copy into a finding or the report only the verdict, a `source` that is a BEGIN line's label, and a quote that passed the literal check/);
+    assert.ok(proc.includes('`[CLAIM CONTRADICTED] The <class> claim at <path>:<line> is contradicted by <ref>: "<quote>".`'), "detail template, one code span");
+    assert.doesNotMatch(proc, /<reason>|<claim>|<source>:/);
+    // <ref> is rebuilt from the label's path and sha only: an anchor or the
+    // prior-uses terms are text the change wrote (#296 review).
+    assert.match(proc, /`<ref>` is `document <p> @ <sha>`, `existing-work index` or `prior uses`/);
+    assert.match(proc, /`<p>` the label's path before any `#` and `<sha>` the word after ` @ `/);
+    assert.match(proc, /It is MUST FIX when `source` is a document block whose `<p>` is in the claim's `cites`/);
+    assert.match(proc, /you copy into a finding or the report only the verdict, a reference built from a `source` that is a BEGIN line's label \(see `<ref>` in step 4\), and a quote that passed the literal check/);
     // Evidence is what passagesFromBundle uses; blocks quoting the change never are.
     for (const t of [proc, agent]) {
       assert.match(t, /`document \.\.\.` blocks|`document <path> @ <sha>` block/);
@@ -700,7 +705,6 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
     assert.match(proc, /the quote cut to one line of at most 400 characters/);
     assert.match(proc, /`no_source` and uses no budget/);
-
     for (const a of mod.SPLIT_ABBREVIATIONS) assert.ok(proc.includes(`${a}.`), `claim_check.md lacks the abbreviation ${a}`);
     assert.equal(mod.SPLIT_ABBREVIATIONS.length, 15);
     const src = readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8");
@@ -720,7 +724,7 @@ describe("in-host claim verification", async () => {
       "exactly those keys", "every count a whole number of at least 0", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
       "with `path` one of the paths you named", "`end` not below `line`", "`factual` or `historical`",
       "no two claims with the same path, line and sentence",
-      "`cites` an array of strings: keep the first 10 of at most 300 characters with no control character, and drop and count the rest (a dropped cite never fails the answer",
+      "`cites` an array of strings: drop each one over 300 characters or with a control character, then keep the first 10 left and drop the rest; count each claim's dropped cites (a dropped cite never fails the answer",
       "`statements` equals `proposal` plus `factual` plus `historical`",
       "`factual` plus `historical` equals `no_source` plus `over_budget` plus the number of claims",
     ]) assert.ok(proc.includes(rule), `the shape check lacks: ${rule}`);
@@ -748,7 +752,8 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /of each document file your prompt names \(the review mode's `claim_paths`\)/);
     assert.match(proc, /no document file, no claim checked/);
     // A splitter that finds nothing checkable is flagged, never a clean result (#290 item 5).
-    assert.match(proc, /! the splitter found no checkable statement in <n> document file\(s\): not a clean result/);
+    assert.match(proc, /If `claims` is empty, print the summary's `!` line for it/);
+    assert.match(proc, /! no claim was checked in <n> document file\(s\) \(the paths you named\): not a clean result/);
     assert.match(proc, /<n> document\(s\) skipped \(path not shell-safe\)/);
     assert.match(codex, /every path in it comes from the review mode's `claim_paths`, so pass it as one single-quoted argument/);
   });

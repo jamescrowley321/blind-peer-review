@@ -723,6 +723,11 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /done by a model, not by code/);
     assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
     // Term lines quote the change; only hit lines are base text (#297, CWE-74).
+    // #288 item 1: the readers can read widely, but nothing they return can carry other text out.
+    assert.match(proc, /Neither reader can carry other text out, whatever it reads/);
+    assert.match(proc, /cites that are only compared, never printed/);
+    // #288 leftover: a '#' path is shown cut, and marked as cut, never with the anchor.
+    assert.match(proc, /`<p>` is followed by `…` when the label's path part holds a `#`/);
     assert.match(proc, /already in the repository at the base commit or one of its ancestors \(an OLDER VERSION block\), never text the change wrote/);
     assert.match(proc, /In the `prior uses` block, and only there, a hit line is a raw line \(before any whitespace is collapsed\) that starts with exactly four spaces, then `<path>:<line>: ` with `<line>` a whole number; a line there that starts with `- ` names a term the change wrote and is never evidence/);
     assert.match(proc, /Collapsing whitespace applies only when matching the quote/);

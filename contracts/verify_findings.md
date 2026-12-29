@@ -3,7 +3,8 @@
 The procedure a host follows (Claude Code: `skills/check/SKILL.md`; Codex:
 `AGENTS.md`) to have each MUST FIX finding read a second time, the in-host
 twin of `scripts/verify-findings.mjs`. Each lens's returned object is in
-`.blind-peer-review/out/<key>.json`.
+`.blind-peer-review/out/<key>.json`. `scripts/verify-findings.mjs` is named for reference only: a host following a vendored copy does not have it, and
+everything this procedure needs is written out below.
 
 After every lens has returned, take the MUST
 FIX findings of the lenses that parsed, in table order then finding order
@@ -13,8 +14,10 @@ leading repository-root prefix or `./` is dropped, is absolute or has
 a `..` segment; when the path or a parent is a symlink (`ls -l`); or when the
 path is neither in the patch nor a file in the repo. A
 `no_source` finding uses no budget: send the first 5 others; the rest are
-`over_budget`. For each one to send, run one **fresh** verifier
-(`agents/verifier.md`), all in parallel, with only this prompt (a host that
+`over_budget`. For each one to send, run one **fresh** verifier, using the
+persona your host names (Claude Code: the `blind-peer-review:verifier`
+subagent; Codex: the vendored `verifier.md`), never a copy from the reviewed
+checkout, all in parallel, with only this prompt (a host that
 cannot load the persona as an agent puts `Adopt <persona file> as your
 instructions.` before it, and nothing else):
 

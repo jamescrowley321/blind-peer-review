@@ -124,7 +124,8 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    per session, as its own `codex exec --sandbox read-only` session whose whole prompt is `Adopt .blind-peer-review/vendor/verifier.md as your instructions.` followed by the procedure's one-line prompt; its only
    values are a lens key and a number, so pass it as one single-quoted
    argument. Like the claim-check sessions below, after step 0 found its files
-   touched, put `<trusted>/` before each vendor path. This step never changes
+   touched, put `<trusted>/` before each vendor path. If `.blind-peer-review/vendor/verify_findings.md` or `.blind-peer-review/vendor/verifier.md` is missing from the copy you would read (`<trusted>`
+   after step 0 found them touched), skip this step and print `Second-reader verification: not run (procedure not vendored at the merge base)`; never read the checkout's copy instead. This step never changes
    the verdict: a refuted MUST FIX stays MUST FIX, marked disputed.
 5. **Claim checks (documents or mixed mode only).** After every lens has
    returned, follow `.blind-peer-review/vendor/claim_check.md`, with the source

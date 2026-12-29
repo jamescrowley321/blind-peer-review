@@ -585,7 +585,10 @@ describe("in-host verifier", () => {
     assert.ok(section.startsWith("# In-host MUST FIX verification"), "contract missing");
     assert.match(skillSection, /`\$\{CLAUDE_PLUGIN_ROOT\}\/contracts\/verify_findings\.md`/);
     assert.match(skillSection, /`blind-peer-review:verifier`/);
-    assert.match(section, /run one \*\*fresh\*\* verifier\s+\(`agents\/verifier\.md`\)/);
+    // Path-neutral: each host names its own persona; agents/verifier.md may not exist in a consumer repo (#311 review).
+    assert.match(flat(section), /run one \*\*fresh\*\* verifier, using the persona your host names \(Claude Code: the `blind-peer-review:verifier` subagent; Codex: the vendored `verifier\.md`\), never a copy from the reviewed checkout/);
+    assert.doesNotMatch(section, /`agents\/verifier\.md`/);
+    assert.match(flat(section), /`scripts\/verify-findings\.mjs` is named for reference only/);
     assert.match(section, /MUST FIX only, never SHOULD FIX or NITPICK/);
     assert.ok(section.includes(`send the first ${DEFAULT_MAX_FINDINGS} others`));
     assert.ok(section.includes(`under ${MIN_QUOTE_CHARS} characters`));
@@ -621,6 +624,8 @@ describe("in-host verifier", () => {
     assert.match(codex, /its own `codex exec --sandbox read-only` session whose whole prompt is `Adopt \.blind-peer-review\/vendor\/verifier\.md as your instructions\.` followed by the procedure's one-line prompt/);
     assert.match(codex, /write each lens's returned object, as returned, to \.blind-peer-review\/out\/ as <key>\.json/);
     assert.match(codex, /never changes the verdict/);
+    // A merge base vendored before #285 has no procedure: say so, never use the checkout's copy.
+    assert.match(codex, /If `\.blind-peer-review\/vendor\/verify_findings\.md` or `\.blind-peer-review\/vendor\/verifier\.md` is missing from the copy you would read \(`<trusted>` after step 0 found them touched\), skip this step and print `Second-reader verification: not run \(procedure not vendored at the merge base\)`; never read the checkout's copy instead/);
     // Codex runs the verifier after the lenses, before the claim checks and the verdict.
     assert.ok(codex.indexOf("4. **Verify each MUST FIX") < codex.indexOf("5. **Claim checks") && codex.indexOf("5. **Claim checks") < codex.indexOf("6. Verdict"), "step order");
     // Vendored verbatim, so a consumer runs exactly this procedure and persona.

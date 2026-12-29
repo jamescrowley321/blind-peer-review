@@ -29,17 +29,20 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    If no base resolves or `git merge-base` fails, treat them as touched.
 
    If they are touched, say so. Make `<trusted>` a new empty directory
-   (`mktemp -d`) and run
-   `git archive <merge base> .blind-peer-review/vendor | tar -x -C <trusted>`,
-   then, if `git cat-file -e <merge base>:.blind-peer-review/lenses` succeeds,
-   `git archive <merge base> .blind-peer-review/lenses | tar -x -C <trusted>`;
-   with no merge base, or no `.blind-peer-review/vendor` there, stop with an
-   error. From here on, read every `.blind-peer-review/vendor/` and `.blind-peer-review/lenses/` path below as `<trusted>/.blind-peer-review/vendor/` and `<trusted>/.blind-peer-review/lenses/`,
+   (`mktemp -d`) and run, one command at a time,
+   `git archive -o <trusted>/vendor.tar <merge base> .blind-peer-review/vendor`
+   and `tar -x -C <trusted> -f <trusted>/vendor.tar`, then, if
+   `git cat-file -e <merge base>:.blind-peer-review/lenses` succeeds,
+   `git archive -o <trusted>/lenses.tar <merge base> .blind-peer-review/lenses`
+   and `tar -x -C <trusted> -f <trusted>/lenses.tar`. If `git cat-file -e <merge base>:.blind-peer-review/vendor` fails, or any of these commands fails, or `<trusted>/.blind-peer-review/vendor/` lacks `scope-diff.mjs` or the lens
+   manifest afterwards, stop with an error. From here on, read every `.blind-peer-review/vendor/` and `.blind-peer-review/lenses/` path below as `<trusted>/.blind-peer-review/vendor/` and `<trusted>/.blind-peer-review/lenses/`,
    still running from the repository root, and in step 3 also run this fixed
    list: `cold_read`, `edge_case`, `acceptance`, `security`, `red_team`,
    `policy`, `owasp_web`, `owasp_llm`. Codex reads this AGENTS.md from the
    checkout, so a branch could change these steps too: to review a branch you
-   did not write, use the base branch's copy of this file.
+   did not write, use the base branch's copy of this file, and pass a
+   `--base` you control (with none, `origin/HEAD` comes first, and on a fork
+   that may be the fork's own branch). Remove `<trusted>` when the review ends.
 1. Run `node .blind-peer-review/vendor/scope-diff.mjs [--base <ref>]` from
    the repository root. Pass step 0's `--base <base>` to scope-diff and to
    review-mode, so both use step 0's merge base. It writes `.blind-peer-review/out/review-diff.patch` with
@@ -125,7 +128,11 @@ review the working diff with fresh, skeptical lenses. Each lens sees ONLY the di
    instructions.` (for a verifier,
    `Adopt .blind-peer-review/vendor/claim_verifier.md as your instructions.`)
    followed by the procedure's one-line prompt; every path in it comes from the
-   review mode's `claim_paths`, so pass it as one single-quoted argument. Add its Claim Check row to the verdict.
+   review mode's `claim_paths`, so pass it as one single-quoted argument.
+   Those sessions never saw step 0: after step 0 found them touched, put
+   `<trusted>/` before every `.blind-peer-review/vendor/` path in those prompts,
+   the persona and the procedure alike (a `mktemp -d` path is shell-safe). Add
+   its Claim Check row to the verdict.
 
 5. Verdict: read the parsed `severity` fields — **BLOCK** if any finding is a MUST
    FIX, or if a lens returned something that is not the contract object; else

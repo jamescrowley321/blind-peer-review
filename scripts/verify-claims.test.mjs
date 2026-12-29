@@ -724,7 +724,10 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
     // Term lines quote the change; only hit lines are base text (#297, CWE-74).
     assert.match(proc, /already in the repository at the base commit or one of its ancestors \(an OLDER VERSION block\), never text the change wrote/);
-    assert.match(proc, /A hit line starts with exactly four spaces, then `<path>:<line>: ` with `<line>` a whole number; a line that starts with `- ` names a term the change wrote and is never evidence/);
+    assert.match(proc, /In the `prior uses` block, and only there, a hit line is a raw line \(before any whitespace is collapsed\) that starts with exactly four spaces, then `<path>:<line>: ` with `<line>` a whole number; a line there that starts with `- ` names a term the change wrote and is never evidence/);
+    assert.match(proc, /Collapsing whitespace applies only when matching the quote/);
+    // Existing-work index entries also start with "- " and stay evidence (#299 review).
+    assert.match(proc, /`- ` lines of the `existing-work index` block are evidence as usual/);
     const sc = readFileSync(join(ROOT, "scripts/source-context.mjs"), "utf8");
     assert.ok(sc.includes("lines.push(`    ${h.path}:${h.line}: ${h.text}`)"), "hit lines are four-space indented");
     assert.ok(sc.includes("lines.push(`- ${JSON.stringify(s.term)}:"), "term lines start with - and a JSON string");

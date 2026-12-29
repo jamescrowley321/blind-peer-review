@@ -160,10 +160,13 @@ returns `{"verdict", "quote", "source", "cited"}`. Apply it fail-closed:
   as a literal string (never as a pattern), all whitespace runs collapsed to one
   space, inside the evidence block (see **Blocks**) whose BEGIN line carries
   `source` as its label; in the `prior uses` block, within the text after
-  `<path>:<line>: ` on one hit line. A hit line starts with exactly four
-  spaces, then `<path>:<line>: ` with `<line>` a whole number; a line that
-  starts with `- ` names a term the change wrote and is never evidence. A
-  quote under 8 characters, one not in
+  `<path>:<line>: ` on one hit line. In the `prior uses` block, and only
+  there, a hit line is a raw line (before any whitespace is collapsed) that
+  starts with exactly four spaces, then `<path>:<line>: ` with `<line>` a
+  whole number; a line there that starts with `- ` names a term the change
+  wrote and is never evidence. The `- ` lines of the `existing-work index`
+  block are evidence as usual. Collapsing whitespace applies only when
+  matching the quote. A quote under 8 characters, one not in
   that block, or one from a block that is not evidence is `quote_mismatch`
   (read as `UNVERIFIABLE`).
 - Output that is not exactly that object, with `verdict` one of those three,

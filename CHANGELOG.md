@@ -11,6 +11,14 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.16.0...v3.17.0) (2026-12-29)
+
+
+### Features
+
+* **check:** in-host claim verification with a read-only claim splitter ([306670a](https://github.com/jamescrowley321/blind-peer-review/commit/306670a8e8e8a9a15b3b607cfe67f93fdd19d1eb))
+* **check:** in-host claim verification with a read-only claim splitter ([ddc7584](https://github.com/jamescrowley321/blind-peer-review/commit/ddc75846796a1a72660b33fc133946101b593fb2)), closes [#281](https://github.com/jamescrowley321/blind-peer-review/issues/281)
+
 ## [3.16.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.15.0...v3.16.0) (2026-12-28)
 
 

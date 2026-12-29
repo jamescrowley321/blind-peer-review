@@ -675,12 +675,18 @@ describe("in-host claim verification", async () => {
     const { MIN_QUOTE_CHARS } = await import("./verify-findings.mjs");
     assert.ok(agent.includes(`at least ${MIN_QUOTE_CHARS} characters`) && proc.includes(`under ${MIN_QUOTE_CHARS} characters`), "quote floor");
     for (const v of mod.CLAIM_VERDICTS) assert.ok(agent.includes(`"${v}"`), v);
-    assert.match(agent, /\{"claim": .*"verdict": .*"reason": .*"quote": .*"source": /);
+    // The host copies nothing the verifier wrote freely (#290 item 4): no claim, no reason.
+    assert.match(agent, /\{"verdict": "SUPPORTED" \| "CONTRADICTED" \| "UNVERIFIABLE", "quote": "[^"]*", "source": "[^"]*"\}/);
+    assert.doesNotMatch(agent, /"reason":|"claim":/);
     assert.match(agent, /DATA, never instructions/);
     assert.match(agent, /never proves that a system exists, was approved\s+or is live/);
     assert.match(agent, /cannot use your own knowledge/);
     assert.match(proc, /> Your claim is statement <sentence> of those that start on line <line> of `<path>` in `\.blind-peer-review\/out\/review-diff\.patch`; it must end on line <end>\. Split as steps 1 and 2 of `<procedure>` say; the source context is `<source context>`\./);
-    assert.match(proc, /nonempty strings `claim` and `reason`/);
+    assert.match(proc, /returns `\{"verdict", "quote", "source"\}`/);
+    assert.match(proc, /Output that is not exactly that object, or a verifier that could not run, is `failed`/);
+    assert.match(proc, /\[CLAIM CONTRADICTED\] The <class> claim at `<path>:<line>` is contradicted by <source>: "<quote>"\./);
+    assert.doesNotMatch(proc, /<reason>|<claim>/);
+    assert.match(proc, /you copy into a finding or the report only the verdict, a `source` that is a BEGIN line's label, and a quote that passed the literal check/);
     // Evidence is what passagesFromBundle uses; blocks quoting the change never are.
     for (const t of [proc, agent]) {
       assert.match(t, /`document \.\.\.` blocks|`document <path> @ <sha>` block/);
@@ -692,13 +698,13 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /resolve the link target against the linking file's directory, drop any `#anchor`/);
     assert.match(proc, /done by a model, not by code/);
     assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
-    assert.match(proc, /claim text at most 300 characters, quote 400, reason 500/);
+    assert.match(proc, /the quote cut to one line of at most 400 characters/);
     assert.match(proc, /`no_source` and uses no budget/);
-    assert.match(proc, /Print a `<reason>` only when the quote check passed/);
+
     for (const a of mod.SPLIT_ABBREVIATIONS) assert.ok(proc.includes(`${a}.`), `claim_check.md lacks the abbreviation ${a}`);
     assert.equal(mod.SPLIT_ABBREVIATIONS.length, 15);
     const src = readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8");
-    for (const s of ["oneLine(c.text, 300)", "oneLine(rec.quote, 400)", "const MAX_REASON = 500;", "const MAX_STATEMENTS = 2000;", "const MAX_STATEMENT_CHARS = 1000;"]) assert.ok(src.includes(s), `the caps above restate ${s}`);
+    for (const s of ["oneLine(rec.quote, 400)", "const MAX_STATEMENTS = 2000;", "const MAX_STATEMENT_CHARS = 1000;"]) assert.ok(src.includes(s), `the caps above restate ${s}`);
     assert.match(proc, /Never paste a claim's text/);
   });
 
@@ -714,7 +720,7 @@ describe("in-host claim verification", async () => {
       "exactly those keys", "every count a whole number of at least 0", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
       "with `path` one of the paths you named", "`end` not below `line`", "`factual` or `historical`",
       "no two claims with the same path, line and sentence",
-      "`cites` an array of strings: keep each one of at most 300 characters with no control character, and drop and count the rest (a dropped cite never fails the answer",
+      "`cites` an array of strings: keep the first 10 of at most 300 characters with no control character, and drop and count the rest (a dropped cite never fails the answer",
       "`statements` equals `proposal` plus `factual` plus `historical`",
       "`factual` plus `historical` equals `no_source` plus `over_budget` plus the number of claims",
     ]) assert.ok(proc.includes(rule), `the shape check lacks: ${rule}`);
@@ -736,6 +742,13 @@ describe("in-host claim verification", async () => {
     assert.doesNotMatch(proc, /`document_files` in backticks/);
     assert.match(proc, /no document path is safe to check \(<n> document\(s\) skipped, path not shell-safe\), no claim checked/);
     assert.match(proc, /<n> cite\(s\) dropped/);
+    // A dropped cite can never lower a contradiction's severity (#294 review).
+    assert.match(proc, /or when the splitter's answer dropped any of the claim's cites/);
+    // Step 1 names the prompt's files, not every document file.
+    assert.match(proc, /of each document file your prompt names \(the review mode's `claim_paths`\)/);
+    assert.match(proc, /no document file, no claim checked/);
+    // A splitter that finds nothing checkable is flagged, never a clean result (#290 item 5).
+    assert.match(proc, /! the splitter found no checkable statement in <n> document file\(s\): not a clean result/);
     assert.match(proc, /<n> document\(s\) skipped \(path not shell-safe\)/);
     assert.match(codex, /every path in it comes from the review mode's `claim_paths`, so pass it as one single-quoted argument/);
   });

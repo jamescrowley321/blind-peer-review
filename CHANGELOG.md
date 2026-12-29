@@ -11,6 +11,15 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.6](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.5...v3.17.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **codex:** a lens floor the branch cannot remove, one default-base order, user-only --mode ([b998318](https://github.com/jamescrowley321/blind-peer-review/commit/b998318646dbad9cb19223dfd78bc425c7313518))
+* **codex:** a lens floor the branch cannot remove, one default-base order, user-only --mode ([2984c5e](https://github.com/jamescrowley321/blind-peer-review/commit/2984c5e9ecc0637f51df45b396daeea08bf8bcbf)), closes [#284](https://github.com/jamescrowley321/blind-peer-review/issues/284)
+* **codex:** check persona overrides too, fail closed, and load trusted copies from the merge base ([3cf8567](https://github.com/jamescrowley321/blind-peer-review/commit/3cf8567c4f852c9520746f6d93dd3be22eaa2e0d)), closes [#284](https://github.com/jamescrowley321/blind-peer-review/issues/284)
+
 ## [3.17.5](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.4...v3.17.5) (2026-12-29)
 
 

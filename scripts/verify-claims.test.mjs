@@ -724,8 +724,12 @@ describe("in-host claim verification", async () => {
     assert.match(proc, /within the text after `<path>:<line>: ` on one hit line/);
     // Term lines quote the change; only hit lines are base text (#297, CWE-74).
     // #288 item 1: the readers can read widely, but nothing they return can carry other text out.
-    assert.match(proc, /Neither reader can carry other text out, whatever it reads/);
-    assert.match(proc, /cites that are only compared, never printed/);
+    assert.match(proc, /What either reader returns can carry little else out, whatever it reads/);
+    assert.match(proc, /the verifier returns an enum, a boolean, a `source` that must equal a BEGIN line's label and a quote that must match an evidence block/);
+    assert.match(proc, /cites that are only compared, never printed; the numbers are capped in step 3a/);
+    // The splitter's numbers are bounded, so they cannot carry encoded text (#302 review, LLM02).
+    assert.match(proc, /every count at most 2000 \(the split's own cap\), `sentence` at most 50, `line` and `end` at most 1000000, and `end` at most 200 past `line`/);
+    assert.ok(readFileSync(join(ROOT, "scripts/verify-claims.mjs"), "utf8").includes("const MAX_STATEMENTS = 2000;"));
     // #288 leftover: a '#' path is shown cut, and marked as cut, never with the anchor.
     assert.match(proc, /`<p>` is followed by `…` when the label's path part holds a `#`/);
     assert.match(proc, /already in the repository at the base commit or one of its ancestors \(an OLDER VERSION block\), never text the change wrote/);

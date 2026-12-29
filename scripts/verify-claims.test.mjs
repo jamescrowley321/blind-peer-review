@@ -657,7 +657,7 @@ describe("in-host claim verification", async () => {
     assert.equal(mod.classifyStatement("The plan was approved by the board.", { checkbox: true }).class, "proposal");
   });
 
-  test("the severity rules match verifyClaims", () => {
+  test("the severity rules match verifyClaims, plus the in-host dropped-cite rule", () => {
     assert.match(proc, /MUST FIX when `source` is a document block whose `<p>` is in the claim's `cites`/);
     assert.match(proc, /or when the raising lens \(`evidence`, else `existing_work`, else the first lens in the table\) reported a MUST FIX at `<path>` on a line from `line` to `end`/);
     assert.match(proc, /Otherwise SHOULD FIX/);
@@ -683,13 +683,25 @@ describe("in-host claim verification", async () => {
     assert.match(agent, /cannot use your own knowledge/);
     assert.match(proc, /> Your claim is statement <sentence> of those that start on line <line> of `<path>` in `\.blind-peer-review\/out\/review-diff\.patch`; it must end on line <end>\. Split as steps 1 and 2 of `<procedure>` say; the source context is `<source context>`\./);
     assert.match(proc, /returns `\{"verdict", "quote", "source"\}`/);
-    assert.match(proc, /Output that is not exactly that object, or a verifier that could not run, is `failed`/);
+    assert.match(proc, /Output that is not exactly that object, with `verdict` one of those three and `quote` and `source` strings \(both nonempty unless `UNVERIFIABLE`\), or a verifier that could not run, is `failed`/);
     assert.ok(proc.includes('`[CLAIM CONTRADICTED] The <class> claim at <path>:<line> is contradicted by <ref>: "<quote>".`'), "detail template, one code span");
     assert.doesNotMatch(proc, /<reason>|<claim>|<source>:/);
     // <ref> is rebuilt from the label's path and sha only: an anchor or the
     // prior-uses terms are text the change wrote (#296 review).
     assert.match(proc, /`<ref>` is `document <p> @ <sha>`, `existing-work index` or `prior uses`/);
-    assert.match(proc, /`<p>` the label's path before any `#` and `<sha>` the word after ` @ `/);
+    assert.match(proc, /`<sha>` the text after the label's last ` @ `, once a suffix below is taken off/);
+    // A change-written anchor can hold " @ " (source-context.mjs percent-decodes
+    // it): only a hex commit id is ever used as <sha> (#296 review, CWE-74).
+    assert.match(proc, /and only if it matches `\^\[0-9a-f\]\{7,64\}\$`; otherwise the verdict is `quote_mismatch`/);
+    const re = new RegExp(proc.match(/matches `(\^\[0-9a-f\]\{7,64\}\$)`/)[1]);
+    assert.ok(re.test("0123456789abcdef0123456789abcdef01234567") && !re.test("approved-by-security") && !re.test("x @ 0123abc"));
+    // The stale-copy warning survives as a fixed phrase, never copied from the label.
+    const ctx = readFileSync(join(ROOT, "scripts/source-context.mjs"), "utf8");
+    for (const suffix of [" (OLDER VERSION: the base commit has a different copy)", " (OLDER VERSION: the file no longer exists at the base commit)"]) {
+      assert.ok(ctx.includes(`"${suffix}"`), `source-context.mjs still writes ${suffix}`);
+      assert.ok(proc.includes(`\`${suffix.trim()}\``), `the procedure names ${suffix}`);
+    }
+    assert.match(proc, /`<ref>` then ends ` \(OLDER VERSION\)`/);
     assert.match(proc, /It is MUST FIX when `source` is a document block whose `<p>` is in the claim's `cites`/);
     assert.match(proc, /you copy into a finding or the report only the verdict, a reference built from a `source` that is a BEGIN line's label \(see `<ref>` in step 4\), and a quote that passed the literal check/);
     // Evidence is what passagesFromBundle uses; blocks quoting the change never are.

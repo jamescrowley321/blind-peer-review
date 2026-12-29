@@ -162,13 +162,21 @@ returns `{"verdict", "quote", "source"}`. Apply it fail-closed:
   `<path>:<line>: ` on one hit line. A quote under 8 characters, one not in
   that block, or one from a block that is not evidence is `quote_mismatch`
   (read as `UNVERIFIABLE`).
-- Output that is not exactly that object, or a verifier that could not run, is `failed`. `UNVERIFIABLE` and
+- Output that is not exactly that object, with `verdict` one of those three
+  and `quote` and `source` strings (both nonempty unless `UNVERIFIABLE`), or a
+  verifier that could not run, is `failed`. `UNVERIFIABLE` and
   `SUPPORTED` change nothing.
 - A `CONTRADICTED` claim becomes a finding in lane `claim_check`, named
   "Claim Check", at `<path>:<line>`. `<ref>` is `document <p> @ <sha>`,
   `existing-work index` or `prior uses`, after the kind of the `source`
-  block: for a document block, `<p>` the label's path before any `#` and
-  `<sha>` the word after ` @ `; nothing else of the label is used. It is MUST
+  block: for a document block, `<p>` the label's path before any `#`, and
+  `<sha>` the text after the label's last ` @ `, once a suffix below is taken
+  off, and only if it matches `^[0-9a-f]{7,64}$`; otherwise the verdict is
+  `quote_mismatch` (a link anchor is text the change wrote, and may itself
+  hold ` @ `). When the label ends with `(OLDER VERSION: the base commit has a
+  different copy)` or `(OLDER VERSION: the file no longer exists at the base
+  commit)`, take that suffix off first; `<ref>` then ends ` (OLDER VERSION)`.
+  Nothing else of the label is used. It is MUST
   FIX when `source` is a document block whose `<p>` is in the claim's `cites`,
   or when the splitter's answer dropped any of the claim's cites, or when the
   raising lens (`evidence`, else `existing_work`, else the first lens in the

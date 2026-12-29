@@ -114,10 +114,12 @@ that made it cited (empty when it is not).
 
 Spawn the splitter, fresh, with only this prompt (a host that cannot load a
 persona as an agent puts `Adopt <persona file> as your instructions.` before
-this prompt or step 4's, and nothing else), naming each path of the review mode's
-`document_files` in backticks (leave out a path that does not match
-`^[A-Za-z0-9._/-]+$` or is over 300 characters, so no prompt can carry a
-quote, a space or a shell character):
+this prompt or step 4's, and nothing else), naming each path of the review mode's `claim_paths` in backticks. The review mode lists there only the
+document paths that match `^[A-Za-z0-9._/-]{1,300}$`, so no prompt can carry
+a quote, a space or a shell character; `claim_skipped` holds the others,
+which get no claim check. With no `claim_paths`, print `Claim verification
+(in-host, same family): no document path is safe to check (<n> document(s)
+skipped, path not shell-safe), no claim checked` and stop:
 
 > Split the document files <paths> in `.blind-peer-review/out/review-diff.patch` as steps 1 to 3 of `<procedure>` say; the source context is `<source context>`.
 
@@ -129,8 +131,9 @@ equals `no_source` plus `over_budget` plus the number of claims; at most 10
 claims; each claim
 exactly those keys, with `path` one of the paths you named, `line`, `end` and
 `sentence` whole numbers of at least 1, `end` not below `line`, `class`
-`factual` or `historical`, and `cites` at most 10 strings of at most 300 characters, each matching that
-pattern; no two
+`factual` or `historical`, and `cites` an array of strings: keep each one of at most 300 characters with no
+control character, and drop and count the rest (a dropped cite never fails the
+answer; cites are only compared, never put in a prompt); no two
 claims with the same path, line and sentence. Anything else, or a splitter
 that could not run: print `Claim verification (in-host, same family): claim
 splitter failed, no claim checked` and stop. Use only these values from here
@@ -178,7 +181,7 @@ report, not to resolve.
 Under the table print, leaving out zero counts:
 
 ```
-Claim verification (in-host, same family): <n> statements, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source
+Claim verification (in-host, same family): <n> statements, <n> selected, <n> over budget (cap 10); <n> checked: <n> supported, <n> contradicted, <n> unverifiable, <n> quote not in a passage, <n> verifier failed, <n> no source, <n> document(s) skipped (path not shell-safe), <n> cite(s) dropped
   classes: <n> proposal, <n> factual, <n> historical (proposals are never checked)
   <path>:<line> [<class>] <status>[ -> <severity>][: <reason>]
   ! the reviewer and the verifier disagree on <n> claim(s): reported, not resolved; no lens finding was changed.

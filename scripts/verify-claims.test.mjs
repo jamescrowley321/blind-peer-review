@@ -714,8 +714,7 @@ describe("in-host claim verification", async () => {
       "exactly those keys", "every count a whole number of at least 0", `at most ${mod.DEFAULT_MAX_CLAIMS} claims`,
       "with `path` one of the paths you named", "`end` not below `line`", "`factual` or `historical`",
       "no two claims with the same path, line and sentence",
-      "leave out a path that does not match `^[A-Za-z0-9._/-]+$` or is over 300 characters",
-      "`cites` at most 10 strings of at most 300 characters, each matching that pattern",
+      "`cites` an array of strings: keep each one of at most 300 characters with no control character, and drop and count the rest (a dropped cite never fails the answer",
       "`statements` equals `proposal` plus `factual` plus `historical`",
       "`factual` plus `historical` equals `no_source` plus `over_budget` plus the number of claims",
     ]) assert.ok(proc.includes(rule), `the shape check lacks: ${rule}`);
@@ -730,16 +729,22 @@ describe("in-host claim verification", async () => {
   });
 
   test("only shell-safe paths reach a prompt (#290: a Codex host passes it on a command line)", () => {
-    const re = new RegExp(proc.match(/does not match `(\^\[A-Za-z0-9\._\/-\]\+\$)`/)[1]);
-    for (const ok of ["docs/adr/0003-x.md", "README.md", "a/b_c.d/e.markdown"]) assert.ok(re.test(ok), ok);
-    for (const bad of ['docs/a"$(id>/tmp/p)".md', "docs/a b.md", "docs/a'b.md", "docs/a;b.md", "docs/a`b`.md", "docs/a\nb.md", "docs/$HOME.md"]) assert.ok(!re.test(bad), bad);
-    assert.match(codex, /every path in it matches the procedure's path pattern, so pass it as one single-quoted argument/);
+    // The pattern is enforced in review-mode.cjs (claimPaths); the procedure names only its output.
+    const { CLAIM_PATH } = require("./review-mode.cjs");
+    assert.ok(proc.includes(`\`${CLAIM_PATH.source}\``), "the procedure states review-mode's pattern");
+    assert.match(proc, /naming each path of the review mode's `claim_paths` in backticks/);
+    assert.doesNotMatch(proc, /`document_files` in backticks/);
+    assert.match(proc, /no document path is safe to check \(<n> document\(s\) skipped, path not shell-safe\), no claim checked/);
+    assert.match(proc, /<n> cite\(s\) dropped/);
+    assert.match(proc, /<n> document\(s\) skipped \(path not shell-safe\)/);
+    assert.match(codex, /every path in it comes from the review mode's `claim_paths`, so pass it as one single-quoted argument/);
   });
 
   test("the verifier splits the same added lines the splitter did (#290: no drift onto unchanged prose)", () => {
     assert.match(agent, /Read that file's added lines in the patch, numbered as lines of the new file/);
     assert.match(agent, /If there is no such statement, or it does not end on the line your prompt names, answer UNVERIFIABLE/);
-    assert.match(agent, /read only the four files your prompt names/);
+    assert.match(agent, /Never open the document file itself/);
+    assert.match(agent, /the patch holds the claim and is never evidence/);
   });
 
   test("both hosts run the procedure, and claude.yml is not touched", () => {

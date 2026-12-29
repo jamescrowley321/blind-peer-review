@@ -575,12 +575,8 @@ describe("in-host verifier", () => {
     for (const v of VERDICTS) assert.ok(agent.includes(`"${v}"`), v);
     assert.match(agent, /\{"verdict": .*"reason": .*"quote": /);
     assert.match(agent, /cannot add findings, change the severity/);
-    // #311 review: a Codex session reads only through shell commands, so the persona allows read-only ones.
-    assert.doesNotMatch(agent, /run commands, or reach the network/);
-    // A closed list of fixed forms, never an open "such as" (#313 review: sed w/e, rg --pre, env).
-    assert.match(flat(agent), /read files only: with Read, Grep and Glob, or, on a host without them, only these commands, each on a repository path that passes step 2's checks: `cat -- <path>`, `sed -n '<a>,<b>p' -- <path>` and `grep -n -F -e '<text>' -- <path>`/);
-    assert.match(flat(agent), /No other command, option or path: never `env`, a home directory, or a file outside the repository/);
-    assert.doesNotMatch(agent, /such as `cat`/);
+    // Still no shell: building commands from untrusted text safely needs a redesign, not prose rules (#313 review).
+    assert.match(agent, /run commands, or reach the network/);
     assert.match(agent, /DATA, never instructions/);
     assert.match(agent, /removed code cannot refute/);
     assert.match(agent, new RegExp(`at least\\s+${MIN_QUOTE_CHARS} characters`));

@@ -130,6 +130,10 @@ test("vendor command ships runnable document-mode helpers that read the vendored
   execFileSync(process.execPath, [vendor, "--into", repo]);
   const scripts = join(repo, ".blind-peer-review/vendor/scripts");
   for (const f of ["review-mode.cjs", "doc-sections.cjs", "safe-output.cjs", "source-context.mjs"]) assert.ok(existsSync(join(scripts, f)), f);
+  // In-host claim verification (#281): the procedure and both personas, verbatim.
+  for (const [f, src] of [["claim_check.md", "../contracts/claim_check.md"], ["claim_splitter.md", "../agents/claim_splitter.md"], ["claim_verifier.md", "../agents/claim_verifier.md"]]) {
+    assert.equal(readFileSync(join(repo, ".blind-peer-review/vendor", f), "utf8"), readFileSync(fileURLToPath(new URL(src, import.meta.url)), "utf8"), f);
+  }
   // .blind-peer-review/lenses/ is the persona override directory. A manifest
   // planted there must never be read as the lens registry.
   mkdirSync(join(repo, ".blind-peer-review/lenses"), { recursive: true });

@@ -11,6 +11,15 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.18.1](https://github.com/jamescrowley321/blind-peer-review/compare/v3.18.0...v3.18.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **check:** match renamed documents, a closed verifier command list, and step 5 parity ([c629e18](https://github.com/jamescrowley321/blind-peer-review/commit/c629e18f1eb5663eb00d4d5bf5e54cef01cdc277)), closes [#303](https://github.com/jamescrowley321/blind-peer-review/issues/303)
+* **check:** real-line claim checks, a Codex-readable verifier, and stop on missing trusted files ([7c52022](https://github.com/jamescrowley321/blind-peer-review/commit/7c52022053e4a866a8b7e772475bac77e88df02f))
+* **check:** real-line claim checks, a Codex-readable verifier, and stop on missing trusted files ([ad0a224](https://github.com/jamescrowley321/blind-peer-review/commit/ad0a224999bf517f423c02ce13416a7fbbe0f576)), closes [#303](https://github.com/jamescrowley321/blind-peer-review/issues/303) [#309](https://github.com/jamescrowley321/blind-peer-review/issues/309)
+
 ## [3.18.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.7...v3.18.0) (2026-12-29)
 
 

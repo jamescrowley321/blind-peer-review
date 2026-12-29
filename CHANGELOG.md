@@ -11,6 +11,15 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.17.3](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.2...v3.17.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **check:** build the claim report only from trusted fields ([5e76285](https://github.com/jamescrowley321/blind-peer-review/commit/5e762850f871ea092534ca6c1e765caf5684827d))
+* **check:** rebuild the source reference from path and sha, and fix the detail template ([a5abfa4](https://github.com/jamescrowley321/blind-peer-review/commit/a5abfa462b52d342962ec916d8667f6c1d3a18b8)), closes [#290](https://github.com/jamescrowley321/blind-peer-review/issues/290)
+* **check:** take the sha from the label's last field and require hex ([3dd8684](https://github.com/jamescrowley321/blind-peer-review/commit/3dd86842a4c7764d8c4912d4f87b583175960db3)), closes [#290](https://github.com/jamescrowley321/blind-peer-review/issues/290)
+
 ## [3.17.2](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.1...v3.17.2) (2026-12-29)
 
 

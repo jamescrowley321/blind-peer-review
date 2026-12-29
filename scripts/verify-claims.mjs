@@ -155,9 +155,6 @@ const PROPOSAL = [
   /\b(?:maybe|perhaps|probably|might|could)\b/i,
 ];
 const STRONG_FACT = [/\d/, /\b(?:all|every|none|no|only|always|never)\b/i];
-/** The patterns above, for the in-host procedure's guard test (contracts/claim_check.md quotes each one). */
-
-
 /**
  * A statement's class: a hint, never proof. `checkbox` marks a Markdown task
  * item (an acceptance test). Returns {class, cues, strong}.

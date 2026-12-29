@@ -11,6 +11,19 @@ previous release and can be curated in the release PR before it is merged. See
 [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) for the flow. `[1.4.1]` and
 the older sections below it predate the automation and were written by hand.
 
+## [3.18.0](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.7...v3.18.0) (2026-12-29)
+
+
+### Features
+
+* **codex:** in-host MUST FIX second reader for the Codex adapter ([75b9306](https://github.com/jamescrowley321/blind-peer-review/commit/75b9306d009c15e6d048867aae26897756bd5869))
+* **codex:** in-host MUST FIX second reader for the Codex adapter ([99262dd](https://github.com/jamescrowley321/blind-peer-review/commit/99262ddc901c3d33c84e34d0ea83268b82cdcb22)), closes [#285](https://github.com/jamescrowley321/blind-peer-review/issues/285)
+
+
+### Bug Fixes
+
+* **check:** path-neutral verifier persona, and skip the second reader when it is not vendored ([97ef102](https://github.com/jamescrowley321/blind-peer-review/commit/97ef102f90d1f996b4bc855deb758a53afee0dab)), closes [#285](https://github.com/jamescrowley321/blind-peer-review/issues/285)
+
 ## [3.17.7](https://github.com/jamescrowley321/blind-peer-review/compare/v3.17.6...v3.17.7) (2026-12-29)
 
 

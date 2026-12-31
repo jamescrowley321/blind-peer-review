@@ -574,7 +574,7 @@ runs:
       id: pi_1
       if: inputs.mode == 'lens' && steps.probe_1.outputs.run == 'true'
       continue-on-error: true
-      uses: shaftoe/pi-coding-agent-action@63671c46f45edadc66938a67fa13c590773f803f # v2.31.0
+      uses: shaftoe/pi-coding-agent-action@2b1495961882c5f9982dd4eeb379f89852261ad1 # v2.32.0
       with:
         github_token: ${{ inputs.github_token }}
         provider: ${{ inputs.provider }}
@@ -647,7 +647,7 @@ runs:
       id: pi_2
       if: inputs.mode == 'lens' && !cancelled() && steps.validate_1.outputs.advance == 'true' && steps.probe_2.outputs.run == 'true'
       continue-on-error: true
-      uses: shaftoe/pi-coding-agent-action@63671c46f45edadc66938a67fa13c590773f803f # v2.31.0
+      uses: shaftoe/pi-coding-agent-action@2b1495961882c5f9982dd4eeb379f89852261ad1 # v2.32.0
       with:
         github_token: ${{ inputs.github_token }}
         provider: ${{ inputs.provider }}
@@ -707,7 +707,7 @@ runs:
       id: pi_3
       if: inputs.mode == 'lens' && !cancelled() && steps.validate_2.outputs.advance == 'true' && steps.probe_3.outputs.run == 'true'
       continue-on-error: true
-      uses: shaftoe/pi-coding-agent-action@63671c46f45edadc66938a67fa13c590773f803f # v2.31.0
+      uses: shaftoe/pi-coding-agent-action@2b1495961882c5f9982dd4eeb379f89852261ad1 # v2.32.0
       with:
         github_token: ${{ inputs.github_token }}
         provider: ${{ inputs.provider }}

@@ -26,6 +26,11 @@ The workflow accepts either, and uses the first one it finds. Until one is
 configured it falls back to `GITHUB_TOKEN` and behaves exactly as before —
 release PRs still need an admin merge, nothing breaks.
 
+Either credential goes in the `release-please` **environment**, which only a run
+on `main` can use. As a repository secret, a workflow on any branch could read
+it. In this repo the environment is managed in Terraform; in a fork, create it
+under Settings → Environments and limit its deployment branches to `main`.
+
 ## Option 1 — a PAT (one secret, simplest)
 
 Create a **fine-grained** token at
@@ -38,7 +43,7 @@ Create a **fine-grained** token at
 Then, from a checkout:
 
 ```bash
-gh secret set RELEASE_TOKEN --repo jamescrowley321/blind-peer-review
+gh secret set RELEASE_TOKEN --env release-please --repo jamescrowley321/blind-peer-review
 # paste the token, press Ctrl-D
 ```
 
@@ -74,7 +79,7 @@ it mints expires in an hour.
 
    ```bash
    gh variable set RELEASE_APP_ID --repo jamescrowley321/blind-peer-review --body "<numeric app id>"
-   gh secret set RELEASE_APP_PRIVATE_KEY --repo jamescrowley321/blind-peer-review < path/to/key.pem
+   gh secret set RELEASE_APP_PRIVATE_KEY --env release-please --repo jamescrowley321/blind-peer-review < path/to/key.pem
    ```
 
 5. **Delete the `.pem`.** It can be regenerated any time, and a key sitting in
@@ -97,7 +102,7 @@ collaborator waits for a human to approve it. That is what stops a stranger's
 pull request from spending the OpenRouter key or reaching any repo secret, and
 **nothing in the release automation touches it.**
 
-The release workflow runs only on `push` to `main` and manual dispatch. It never
+The release job runs only on `main`, on a push or a manual dispatch. It never
 runs on a `pull_request` event, so a fork can never reach the App token.
 
 Check it any time:

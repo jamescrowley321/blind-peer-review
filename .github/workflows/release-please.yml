@@ -33,6 +33,7 @@
 #        install, and the token it mints expires in an hour.
 #   Neither configured: falls back to GITHUB_TOKEN and behaves exactly as
 #   before — release PRs still need an admin merge, but nothing breaks.
+#   Both secrets belong to the `release-please` environment, not the repository.
 #   See docs/releases.md.
 #
 # Scope, deliberately: this workflow runs ONLY on push-to-main and manual
@@ -57,7 +58,11 @@ concurrency:
 
 jobs:
   release-please:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Holds the release credentials, for runs on main only (oss-admin). As a
+    # repository secret, any branch's workflow could read them.
+    environment: release-please
     permissions:
       contents: write # release commits, tags, GitHub Releases, and moving the major tag
       pull-requests: write # open / update the release PR
